@@ -1,0 +1,20 @@
+/build/
+/vcpkg_installed/
+
+# 本机路径与私有编译参数（Qt、vcpkg、PF_DEFAULT_SERVER_* 等），不进版本库
+CMakeUserPresets.json
+*.local.cmake
+
+# 本地运行生成的服务器密钥与数据文件
+server.key
+devices.tab
+service.conf
+/data/
+/srv_data/
+
+# IDE
+*.user
+.qtcreator/
+.vs/
+.vscode/
+.idea/

@@ -1,0 +1,34 @@
+{
+  "name": "playfast",
+  "version": "0.1.0",
+  "builtin-baseline": "9c147d5304087fe85104b776b019c45745fa9c11",
+  "dependencies": [
+    "sdl3",
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec"
+      ]
+    },
+    {
+      "name": "ngtcp2",
+      "features": [
+        "openssl"
+      ]
+    },
+    {
+      "name": "libvpl",
+      "platform": "(x64 | x86) & (windows | linux)"
+    },
+    {
+      "name": "ffnvcodec",
+      "platform": "(x64 | x86) & (windows | linux)"
+    },
+    {
+      "name": "amd-amf",
+      "platform": "(x64 | x86) & (windows | linux)"
+    },
+    "opus"
+  ]
+}

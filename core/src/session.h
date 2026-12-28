@@ -1,0 +1,51 @@
+// pf_session / pf_host 背后的实现接口。
+//   - Session：控制端。实现是 win/stream_client.cpp 的 RemoteSession；本机回环是"进程里起一个 Host，
+//     再用 RemoteSession 连它"。
+//   - Host：被控端。实现是 win/stream_host.cpp 的 StreamHost。
+#pragma once
+
+#include "playfast/core.h"
+
+#include <memory>
+#include <string>
+
+namespace pf {
+
+class Session {
+public:
+    virtual ~Session() = default;
+    virtual pf_result acquire_frame(uint32_t timeout_ms, pf_frame &frame) = 0;
+    virtual pf_result read_audio(float *out_pcm, uint32_t max_frames, uint32_t &out_frames) = 0;
+    virtual pf_result poll_cursor(uint64_t last_serial, pf_cursor_shape &out_cursor, uint8_t *out_rgba,
+                                  size_t out_rgba_cap) = 0;
+    virtual pf_result send_input(const pf_input_event &event) = 0;
+    virtual pf_result get_displays(pf_display_info *out_displays, uint32_t max_displays, uint32_t &out_count,
+                                   uint32_t &out_active_index) const = 0;
+    virtual pf_result select_display(uint32_t display_index) = 0;
+    virtual pf_result select_format(pf_codec codec, bool chroma_444) = 0;
+    virtual pf_result set_view_size(uint32_t width, uint32_t height) = 0;
+    virtual pf_result send_clipboard_text(const char *utf8_text, size_t byte_len) = 0;
+    virtual void stats(pf_session_stats &out) const = 0;
+    virtual const std::string &last_error() const = 0;
+};
+
+class Host {
+public:
+    virtual ~Host() = default;
+    // 出了恢复不了的错时返回 PF_ERR_DEVICE，并把说明放进 error。
+    virtual pf_result status(pf_host_status &out, std::string &error) const = 0;
+    virtual pf_result disconnect_client() = 0;
+};
+
+// config.loopback 决定是连远端还是本机回环。
+pf_result create_session(const pf_session_config &config, std::unique_ptr<Session> &session, std::string &error);
+
+// ephemeral_port：config.port 为 0 时让系统挑一个端口，而不是用 PF_DEFAULT_PORT（本机回环用）。
+pf_result create_host(const pf_host_config &config, bool ephemeral_port, std::unique_ptr<Host> &host,
+                      std::string &error);
+
+pf_result get_capture_output(uint32_t index, pf_output_info &info);
+pf_result can_decode_d3d11(void *d3d11_device, pf_codec codec, pf_chroma chroma);
+int64_t clock_now_us();
+
+} // namespace pf

@@ -1,0 +1,383 @@
+import QtQuick
+import QtTest
+import "../../app" as Client
+
+Item {
+    id: stage
+    width: 760
+    height: 320
+    SystemPalette { id: systemColors; colorGroup: SystemPalette.Active }
+
+    Component {
+        id: toolbarComponent
+        Client.RemoteToolbar {
+            width: stage.width
+            darkMode: true
+            accent: systemColors.accent
+            useWindowPopup: false
+        }
+    }
+
+    TestCase {
+        name: "RemoteToolbar"
+        when: windowShown
+        property var bar
+        property var selectedDisplays: []
+        property var selectedFormats: []
+        property int forceRelayCount: 0
+        property int restoreDirectCount: 0
+        property int oneToOneCount: 0
+        property int fullscreenCount: 0
+
+        function init() {
+            selectedDisplays = []
+            selectedFormats = []
+            forceRelayCount = 0
+            restoreDirectCount = 0
+            oneToOneCount = 0
+            fullscreenCount = 0
+            bar = createTemporaryObject(toolbarComponent, stage, {
+                remoteWidth: 1920,
+                remoteHeight: 1080,
+                resolutionText: "1920×1080",
+                latencyMs: 12.4,
+                rttMs: 2.1,
+                latencyText: "12 ms",
+                displays: [
+                    { index: 0, number: 1, width: 1920, height: 1080, primary: true, label: "显示器 1", resolution: "1920×1080" }
+                ],
+                activeDisplayIndex: 0,
+                displayCount: 1,
+                activeDisplayLabel: "显示器 1",
+                activeCodec: 2,
+                activeChroma444: false,
+                currentCodecSupports444: true,
+                currentCodecSupports420: true,
+                activeFormatLabel: "HEVC",
+                availableFormats: [
+                    { codec: 2, label: "HEVC", supports420: true, supports444: true },
+                    { codec: 1, label: "H.264", supports420: true, supports444: false }
+                ],
+                connectionMode: 1,
+                connectionDirectIp: false,
+                canForceRelay: true,
+                canRestoreDirect: false,
+                connectionSwitching: false,
+                connectionSwitchTarget: 0,
+                fullscreen: false
+            })
+            verify(bar !== null)
+            bar.displaySelected.connect((idx) => { selectedDisplays.push(idx) })
+            bar.formatSelected.connect((codec, c444) => { selectedFormats.push({ codec: codec, chroma444: c444 }) })
+            bar.forceRelayRequested.connect(() => { forceRelayCount += 1 })
+            bar.restoreDirectRequested.connect(() => { restoreDirectCount += 1 })
+            bar.oneToOneRequested.connect(() => { oneToOneCount += 1 })
+            bar.fullscreenToggleRequested.connect(() => { fullscreenCount += 1 })
+            waitForRendering(bar)
+        }
+
+        function control(name) {
+            const item = findChild(bar, name)
+            verify(item !== null, name)
+            return item
+        }
+
+        function test_orderAndDefaultReadouts() {
+            const res = control("toolbarResolution")
+            const lat = control("toolbarLatency")
+            const disp = control("toolbarDisplayButton")
+            const codec = control("toolbarCodecButton")
+            const chroma444 = control("toolbarChroma444Button")
+            const conn = control("toolbarConnectionButton")
+            const oneToOne = control("toolbarOneToOneButton")
+            const fs = control("toolbarFullscreenButton")
+
+            verify(res.x < lat.x)
+            verify(lat.x < disp.x)
+            verify(disp.x < codec.x)
+            verify(chroma444.visible)
+            verify(codec.x < chroma444.x)
+            verify(chroma444.x < conn.x)
+            verify(conn.x < oneToOne.x)
+            verify(oneToOne.x < fs.x)
+
+            compare(control("toolbarResolutionText").text, "1920×1080")
+            compare(control("toolbarLatencyText").text, "12 ms")
+            compare(control("toolbarDisplayText").text, "显示器 1")
+            compare(control("toolbarCodecText").text, "HEVC")
+            compare(control("toolbarConnectionText").text, "P2P直连")
+            compare(control("toolbarFullscreenText").text, "全屏")
+            compare(control("toolbarFullscreenIcon").glyph, "fullscreen")
+            verify(oneToOne.enabled)
+        }
+
+        function test_singleMonitorHasNoDropdownMultiMonitorSwitches() {
+            const dispBtn = control("toolbarDisplayButton")
+            const chevron = control("toolbarDisplayChevron")
+            const popup = control("toolbarDisplayPopup")
+
+            verify(!chevron.visible)
+            mouseClick(dispBtn)
+            verify(!popup.visible)
+
+            bar.displays = [
+                { index: 0, number: 1, width: 1920, height: 1080, primary: true, label: "显示器 1", resolution: "1920×1080" },
+                { index: 1, number: 2, width: 2560, height: 1440, primary: false, label: "显示器 2", resolution: "2560×1440" }
+            ]
+            bar.displayCount = 2
+            waitForRendering(bar)
+
+            verify(chevron.visible)
+            mouseClick(dispBtn)
+            tryVerify(() => popup.visible)
+
+            const opt1 = findChild(popup.contentItem, "toolbarDisplayOption-1")
+            verify(opt1 !== null, "toolbarDisplayOption-1")
+            mouseClick(opt1)
+            tryVerify(() => !popup.visible)
+            compare(selectedDisplays.length, 1)
+            compare(selectedDisplays[0], 1)
+        }
+
+        function test_codecDropdownSwitchesMutuallySupportedFormat() {
+            const codecBtn = control("toolbarCodecButton")
+            const chevron = control("toolbarCodecChevron")
+            const popup = control("toolbarCodecPopup")
+            const chroma444Btn = control("toolbarChroma444Button")
+
+            // 当前编码（HEVC）支持 4:4:4，按钮显示在编码切换右边并可独立开关
+            verify(chroma444Btn.visible)
+            mouseClick(chroma444Btn)
+            compare(selectedFormats.length, 1)
+            compare(selectedFormats[0].codec, 2)
+            compare(selectedFormats[0].chroma444, true)
+
+            bar.activeChroma444 = true
+            waitForRendering(bar)
+            mouseClick(chroma444Btn)
+            compare(selectedFormats.length, 2)
+            compare(selectedFormats[1].codec, 2)
+            compare(selectedFormats[1].chroma444, false)
+
+            // 处于 4:4:4 开启状态时，切换到不支持 4:4:4 的 H.264，自动回退 4:2:0
+            verify(chevron.visible)
+            mouseClick(codecBtn)
+            tryVerify(() => popup.visible)
+
+            const optH264 = findChild(popup.contentItem, "toolbarFormatOption-1")
+            verify(optH264 !== null, "toolbarFormatOption-1")
+            mouseClick(optH264)
+            tryVerify(() => !popup.visible)
+            compare(selectedFormats.length, 3)
+            compare(selectedFormats[2].codec, 1)
+            compare(selectedFormats[2].chroma444, false)
+
+            // 当前编码不支持 4:4:4 时，4:4:4 按钮自动隐藏
+            bar.activeCodec = 1
+            bar.activeChroma444 = false
+            bar.currentCodecSupports444 = false
+            waitForRendering(bar)
+            verify(!chroma444Btn.visible)
+
+            // 仅剩单个共同支持的编码时隐藏下拉箭头且不弹出菜单
+            bar.availableFormats = [{ codec: 1, label: "H.264", supports420: true, supports444: false }]
+            waitForRendering(bar)
+            verify(!chevron.visible)
+            mouseClick(codecBtn)
+            verify(!popup.visible)
+        }
+
+        function test_oneToOneAndFullscreenButtons() {
+            const oneToOne = control("toolbarOneToOneButton")
+            const fsBtn = control("toolbarFullscreenButton")
+
+            mouseClick(oneToOne)
+            compare(oneToOneCount, 1)
+
+            bar.remoteWidth = 0
+            bar.remoteHeight = 0
+            verify(!oneToOne.enabled)
+            mouseClick(oneToOne)
+            compare(oneToOneCount, 1)
+
+            mouseClick(fsBtn)
+            compare(fullscreenCount, 1)
+
+            bar.fullscreen = true
+            waitForRendering(bar)
+            compare(control("toolbarFullscreenText").text, "退出全屏")
+            compare(control("toolbarFullscreenIcon").glyph, "fullscreen-exit")
+        }
+
+        function test_latencyColorThresholds() {
+            const dot = control("toolbarLatencyDot")
+            bar.latencyMs = -1
+            const unknownColor = dot.color.toString()
+            bar.latencyMs = 15
+            const goodColor = dot.color.toString()
+            bar.latencyMs = 55
+            const midColor = dot.color.toString()
+            bar.latencyMs = 120
+            const highColor = dot.color.toString()
+
+            verify(goodColor !== unknownColor)
+            verify(midColor !== goodColor)
+            verify(highColor !== midColor)
+        }
+
+        function test_fullscreenSlideDownOverlayProperties() {
+            bar.floatingOverlay = true
+            bar.fullscreen = true
+            waitForRendering(bar)
+            compare(control("toolbarFullscreenText").text, "退出全屏")
+            compare(control("toolbarFullscreenIcon").glyph, "fullscreen-exit")
+            verify(!bar.popupOpen)
+
+            // 打开下拉菜单后 popupOpen 应为 true（阻止全屏工具栏自动收回）
+            mouseClick(control("toolbarCodecButton"))
+            tryVerify(() => bar.popupOpen)
+            bar.closePopups()
+            tryVerify(() => !bar.popupOpen)
+        }
+
+        function test_toolbarToolTipRoundedAndLightThemeColor() {
+            const tip = control("toolbarResolutionToolTip")
+            compare(tip.background.radius, 8)
+            compare(tip.background.color.toString(), "#232329")
+
+            bar.darkMode = false
+            compare(tip.background.radius, 8)
+            compare(tip.background.color.toString(), "#f4f5f7")
+            compare(tip.background.border.color.toString(), "#d5dae3")
+            compare(tip.contentItem.color.toString(), "#20252d")
+        }
+
+        function test_adaptiveEncodingResolutionVsPhysicalResolutionToolTip() {
+            const tip = control("toolbarResolutionToolTip")
+            const oneToOne = control("toolbarOneToOneButton")
+
+            // 编码分辨率与被控端物理分辨率一致（或尚未上报物理分辨率）时，提示文案为默认“当前远程分辨率”
+            compare(tip.text, "当前远程分辨率")
+            bar.remotePhysicalWidth = 1920
+            bar.remotePhysicalHeight = 1080
+            compare(tip.text, "当前远程分辨率")
+
+            // 控制端小窗口触发降分辨率编码时，提示明确展示“当前编码分辨率”与“被控端物理分辨率”
+            bar.remotePhysicalWidth = 2560
+            bar.remotePhysicalHeight = 1440
+            bar.remoteWidth = 1280
+            bar.remoteHeight = 720
+            bar.resolutionText = "1280×720"
+            waitForRendering(bar)
+            compare(control("toolbarResolutionText").text, "1280×720")
+            compare(tip.text, "当前编码分辨率 1280×720（被控端物理分辨率 2560×1440）")
+            verify(oneToOne.enabled)
+        }
+
+        function test_connectionModeAndForceRelayDropdown() {
+            const connBtn = control("toolbarConnectionButton")
+            const connText = control("toolbarConnectionText")
+            const connTip = control("toolbarConnectionToolTip")
+            const chevron = control("toolbarConnectionChevron")
+            const popup = control("toolbarConnectionPopup")
+
+            // 1. 当前为 P2P 直连且允许强制中继：显示“P2P直连”及下拉箭头，仅弹出“强制中继”选项
+            compare(connText.text, "P2P直连")
+            verify(chevron.visible)
+            mouseClick(connBtn)
+            tryVerify(() => popup.visible)
+            verify(bar.popupOpen)
+
+            const forceOpt = findChild(popup.contentItem, "toolbarForceRelayOption")
+            const restoreOpt = findChild(popup.contentItem, "toolbarRestoreDirectOption")
+            verify(forceOpt !== null && forceOpt.visible, "toolbarForceRelayOption")
+            verify(restoreOpt !== null && !restoreOpt.visible, "toolbarRestoreDirectOption hidden in P2P")
+            const forceOptText = findChild(popup.contentItem, "toolbarForceRelayOptionText")
+            verify(forceOptText !== null, "toolbarForceRelayOptionText")
+            compare(forceOptText.text, "强制中继")
+            mouseClick(forceOpt)
+            tryVerify(() => !popup.visible)
+            compare(forceRelayCount, 1)
+
+            // 2. 切换中状态（P2P -> Relay）：显示“切换中…”，隐藏下拉箭头，点击不弹出
+            bar.connectionSwitching = true
+            bar.connectionSwitchTarget = 2
+            bar.canForceRelay = false
+            waitForRendering(bar)
+            compare(connText.text, "切换中…")
+            compare(connTip.text, "正在切换为 UDP Relay 中继连接…")
+            verify(!chevron.visible)
+            mouseClick(connBtn)
+            verify(!popup.visible)
+
+            // 3. 从 P2P 切到 UDP Relay 后（canRestoreDirect=true）：显示“UDP Relay”与下拉箭头，可“切回直连”
+            bar.connectionSwitching = false
+            bar.connectionSwitchTarget = 0
+            bar.connectionMode = 2
+            bar.canForceRelay = false
+            bar.canRestoreDirect = true
+            waitForRendering(bar)
+            compare(connText.text, "UDP Relay")
+            verify(chevron.visible)
+            mouseClick(connBtn)
+            tryVerify(() => popup.visible)
+            verify(!forceOpt.visible)
+            verify(restoreOpt.visible)
+            const restoreOptText = findChild(popup.contentItem, "toolbarRestoreDirectOptionText")
+            verify(restoreOptText !== null, "toolbarRestoreDirectOptionText")
+            compare(restoreOptText.text, "切回直连")
+            mouseClick(restoreOpt)
+            tryVerify(() => !popup.visible)
+            compare(restoreDirectCount, 1)
+
+            // 4. 切换中状态（Relay -> P2P）：提示切回直连
+            bar.connectionSwitching = true
+            bar.connectionSwitchTarget = 1
+            bar.canRestoreDirect = false
+            waitForRendering(bar)
+            compare(connText.text, "切换中…")
+            compare(connTip.text, "正在切回 P2P 直连…")
+            verify(!chevron.visible)
+
+            // 5. 仅支持中继（canRestoreDirect=false）：只显示“UDP Relay”，无下拉菜单
+            bar.connectionSwitching = false
+            bar.connectionSwitchTarget = 0
+            bar.connectionMode = 2
+            bar.canForceRelay = false
+            bar.canRestoreDirect = false
+            waitForRendering(bar)
+            compare(connText.text, "UDP Relay")
+            verify(!chevron.visible)
+            mouseClick(connBtn)
+            verify(!popup.visible)
+
+            // 6. IP 直连模式：显示“IP直连”，无下拉菜单
+            bar.connectionMode = 1
+            bar.connectionDirectIp = true
+            bar.canForceRelay = false
+            waitForRendering(bar)
+            compare(connText.text, "IP直连")
+            verify(!chevron.visible)
+            mouseClick(connBtn)
+            verify(!popup.visible)
+
+            // 7. 未知状态：显示“--”，无下拉菜单
+            bar.connectionMode = 0
+            bar.connectionDirectIp = false
+            waitForRendering(bar)
+            compare(connText.text, "--")
+            verify(!chevron.visible)
+            mouseClick(connBtn)
+            verify(!popup.visible)
+
+            // 8. 下拉菜单打开时若不再允许切换，自动关闭
+            bar.connectionMode = 2
+            bar.canRestoreDirect = true
+            waitForRendering(bar)
+            mouseClick(connBtn)
+            tryVerify(() => popup.visible)
+            bar.canRestoreDirect = false
+            tryVerify(() => !popup.visible)
+        }
+    }
+}

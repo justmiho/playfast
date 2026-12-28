@@ -1,0 +1,87 @@
+import QtQuick
+
+QtObject {
+    property string localDeviceName: "X86"
+    property string localDeviceId: "482913075"
+    property string localAccessCode: "7W92AP68"
+    property string primaryAddress: "192.168.1.10"
+    property int hostPort: 36880
+    property string hostState: "ready"
+    property bool signalingOnline: true
+    property string serverAddress: "relay.example:36881"
+    property string serverKey: "pfk_testkey1234567890"
+    property bool hasBuiltinServer: false
+    readonly property bool hasServerConfig: hasBuiltinServer || serverAddress.length > 0
+    property int saveServerCalls: 0
+    property string themeMode: "system"
+    property string coreVersion: "0.1.0"
+    property string qtVersion: "6.12.1"
+    property bool updateCheckBusy: false
+    property string updateCheckStatus: ""
+    property bool serviceSupported: false
+    property bool serviceManaged: false
+    property string serviceInstallState: "not_installed"
+    property bool serviceActionBusy: false
+    property string serviceActionMessage: ""
+    property int installServiceCalls: 0
+    property int startServiceCalls: 0
+    property int stopServiceCalls: 0
+    property int uninstallServiceCalls: 0
+    property string openedUrl: ""
+    property var recentDevices: []
+    property string copied: ""
+    property string attemptedId: ""
+    property string attemptedCode: ""
+    property string recalled: ""
+    property string removedId: ""
+    property var removedIds: []
+    signal sessionError(string host, string message)
+    signal sessionAuthenticated(string deviceId)
+    signal remoteSessionClosed()
+    signal identityError(string message)
+    function copyText(value) { copied = value }
+    function refreshLocalAddresses() {}
+    function updatePairingCode(value) { localAccessCode = value.toUpperCase(); return true }
+    function rotatePairingCode() { return updatePairingCode("3K94W8HF") }
+    function connectTo(deviceId, code) { attemptedId = deviceId; attemptedCode = code }
+    function reconnectDevice(deviceId) { recalled = deviceId }
+    function removeDevice(deviceId) {
+        removedId = deviceId
+        removedIds = removedIds.concat([deviceId])
+        const next = []
+        for (let i = 0; i < recentDevices.length; ++i) {
+            if (recentDevices[i].deviceId !== deviceId)
+                next.push(recentDevices[i])
+        }
+        const changed = next.length !== recentDevices.length
+        recentDevices = next
+        return changed
+    }
+    function saveServerConfig(address, key) { saveServerCalls += 1; serverAddress = address.trim(); serverKey = key.trim() }
+    function checkForUpdates() { updateCheckStatus = "当前已是最新版本（v" + coreVersion + "）" }
+    function openExternalUrl(url) { openedUrl = url }
+    function installAndStartService() {
+        installServiceCalls += 1
+        serviceInstallState = "running"
+        serviceManaged = true
+        serviceActionMessage = "安装并启动 SYSTEM 服务完成"
+    }
+    function startSystemService() {
+        startServiceCalls += 1
+        serviceInstallState = "running"
+        serviceManaged = true
+        serviceActionMessage = "启动 SYSTEM 服务完成"
+    }
+    function stopSystemService() {
+        stopServiceCalls += 1
+        serviceInstallState = "stopped"
+        serviceManaged = false
+        serviceActionMessage = "停止 SYSTEM 服务完成"
+    }
+    function uninstallSystemService() {
+        uninstallServiceCalls += 1
+        serviceInstallState = "not_installed"
+        serviceManaged = false
+        serviceActionMessage = "卸载 SYSTEM 服务完成"
+    }
+}

@@ -1,0 +1,51 @@
+// Windows 输入桌面检测与线程桌面跟随工具。
+//
+// 当被控端以 SYSTEM 权限运行在交互会话（WinSta0）时，锁屏、登录界面（Winlogon）与 UAC 弹窗
+// 会切换到独立的安全桌面。调用 sync_thread_to_input_desktop() 可以把当前线程切换到系统最新的
+// 输入桌面，使 DXGI Desktop Duplication 与 SendInput 在锁屏/UAC 桌面下持续工作。
+#pragma once
+
+#ifndef NOMINMAX
+#  define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <cstdint>
+#include <string>
+
+namespace pf::win {
+
+// 将当前线程的桌面同步到系统当前活动输入桌面。
+//   - 若当前线程已在活动输入桌面，返回 false（无变化）。
+//   - 若成功切换到新桌面，返回 true，并在 out_desktop_name（若非空）写入新桌面名（例如 "Default" / "Winlogon"）。
+//   - 权限不足（普通用户尝试切换至 Winlogon 安全桌面）时静默返回 false，不破坏当前桌面。
+bool sync_thread_to_input_desktop(std::string *out_desktop_name = nullptr);
+
+// 获取当前输入桌面的名称（失败返回空串）。
+std::string current_input_desktop_name();
+
+// 获取调用线程当前所处桌面的名称（失败返回空串）。
+std::string current_thread_desktop_name();
+
+// 判断给定窗口是否为 Windows 桌面或任务栏宿主窗口（Progman / WorkerW / Shell_TrayWnd / Shell_SecondaryTrayWnd）。
+bool is_shell_desktop_window(HWND hwnd);
+
+// 将当前调用线程设为 Per-Monitor V2 DPI 感知，确保 DXGI 输出坐标、虚拟桌面边界、光标查询与 SendInput 严格处于同一物理像素坐标系。
+void ensure_thread_per_monitor_dpi_aware();
+
+// 查询当前虚拟桌面的实时物理像素边界矩形（优先汇总所有活动显示器的物理矩形，规避运行期改 DPI/热插拔后 GetSystemMetrics 的系统 DPI 缓存偏差）。
+RECT query_virtual_desktop_rect();
+
+// 返回当前进程的完整性级别 RID（例如 SECURITY_MANDATORY_MEDIUM_RID / HIGH_RID / SYSTEM_RID）。
+uint32_t current_process_integrity_rid();
+
+// 判断给定窗口所属进程的完整性级别是否高于当前进程且当前进程无 UIAccess 跨权注入能力。
+bool is_window_elevated_above_self(HWND hwnd);
+
+// 判断当前活动输入桌面或当前前台窗口是否因 Windows UIPI / 安全桌面隔离而无法由本进程调用 SendInput 注入输入。
+bool is_foreground_uipi_blocked();
+
+} // namespace pf::win

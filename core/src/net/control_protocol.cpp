@@ -1,0 +1,923 @@
+#include "control_protocol.h"
+
+#include "cursor_shape.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace pf::net {
+
+namespace {
+
+void write_u8(std::vector<uint8_t> &buf, uint8_t v)
+{
+    buf.push_back(v);
+}
+
+void write_u16(std::vector<uint8_t> &buf, uint16_t v)
+{
+    buf.push_back(static_cast<uint8_t>(v >> 8));
+    buf.push_back(static_cast<uint8_t>(v & 0xff));
+}
+
+void write_u32(std::vector<uint8_t> &buf, uint32_t v)
+{
+    buf.push_back(static_cast<uint8_t>(v >> 24));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xff));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+    buf.push_back(static_cast<uint8_t>(v & 0xff));
+}
+
+void write_u64(std::vector<uint8_t> &buf, uint64_t v)
+{
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        buf.push_back(static_cast<uint8_t>((v >> shift) & 0xff));
+    }
+}
+
+void write_bytes(std::vector<uint8_t> &buf, const uint8_t *data, size_t len)
+{
+    buf.insert(buf.end(), data, data + len);
+}
+
+void write_str8(std::vector<uint8_t> &buf, const std::string &s)
+{
+    const size_t n = std::min<size_t>(s.size(), 255);
+    write_u8(buf, static_cast<uint8_t>(n));
+    write_bytes(buf, reinterpret_cast<const uint8_t *>(s.data()), n);
+}
+
+void write_str16(std::vector<uint8_t> &buf, const std::string &s)
+{
+    const size_t n = std::min<size_t>(s.size(), 1024);
+    write_u16(buf, static_cast<uint16_t>(n));
+    write_bytes(buf, reinterpret_cast<const uint8_t *>(s.data()), n);
+}
+
+std::vector<uint8_t> wrap_frame(ControlMessageType type, const std::vector<uint8_t> &payload)
+{
+    if (payload.size() > kMaxControlPayload) {
+        return {};
+    }
+    std::vector<uint8_t> out;
+    out.reserve(kControlFrameHeaderSize + payload.size());
+    const uint32_t len = static_cast<uint32_t>(payload.size());
+    write_u8(out, static_cast<uint8_t>(type));
+    write_u8(out, static_cast<uint8_t>((len >> 16) & 0x0Fu));
+    write_u16(out, static_cast<uint16_t>(len & 0xFFFFu));
+    write_bytes(out, payload.data(), payload.size());
+    return out;
+}
+
+class Reader {
+public:
+    Reader(const uint8_t *data, size_t len) : data_(data), len_(len) {}
+
+    bool read_u8(uint8_t &out)
+    {
+        if (pos_ + 1 > len_) {
+            return false;
+        }
+        out = data_[pos_++];
+        return true;
+    }
+
+    bool read_u16(uint16_t &out)
+    {
+        if (pos_ + 2 > len_) {
+            return false;
+        }
+        out = static_cast<uint16_t>((static_cast<uint16_t>(data_[pos_]) << 8) | data_[pos_ + 1]);
+        pos_ += 2;
+        return true;
+    }
+
+    bool read_u32(uint32_t &out)
+    {
+        if (pos_ + 4 > len_) {
+            return false;
+        }
+        out = (static_cast<uint32_t>(data_[pos_]) << 24) | (static_cast<uint32_t>(data_[pos_ + 1]) << 16)
+            | (static_cast<uint32_t>(data_[pos_ + 2]) << 8) | data_[pos_ + 3];
+        pos_ += 4;
+        return true;
+    }
+
+    bool read_u64(uint64_t &out)
+    {
+        if (pos_ + 8 > len_) {
+            return false;
+        }
+        uint64_t v = 0;
+        for (size_t i = 0; i < 8; ++i) {
+            v = (v << 8) | data_[pos_ + i];
+        }
+        pos_ += 8;
+        out = v;
+        return true;
+    }
+
+    bool read_bytes(uint8_t *out, size_t n)
+    {
+        if (pos_ + n > len_) {
+            return false;
+        }
+        std::memcpy(out, data_ + pos_, n);
+        pos_ += n;
+        return true;
+    }
+
+    bool read_str8(std::string &out)
+    {
+        uint8_t n = 0;
+        if (!read_u8(n) || pos_ + n > len_) {
+            return false;
+        }
+        out.assign(reinterpret_cast<const char *>(data_ + pos_), n);
+        pos_ += n;
+        return true;
+    }
+
+    bool read_str16(std::string &out)
+    {
+        uint16_t n = 0;
+        if (!read_u16(n) || pos_ + n > len_) {
+            return false;
+        }
+        out.assign(reinterpret_cast<const char *>(data_ + pos_), n);
+        pos_ += n;
+        return true;
+    }
+
+    bool at_end() const { return pos_ == len_; }
+
+private:
+    const uint8_t *data_;
+    size_t len_;
+    size_t pos_ = 0;
+};
+
+} // namespace
+
+uint32_t codec_to_bit(pf_codec codec)
+{
+    switch (codec) {
+    case PF_CODEC_H264:
+        return kCodecBitH264;
+    case PF_CODEC_HEVC:
+        return kCodecBitHevc;
+    case PF_CODEC_AV1:
+        return kCodecBitAv1;
+    }
+    return 0;
+}
+
+uint32_t codec_to_bit_444(pf_codec codec)
+{
+    return codec_to_bit(codec) << 3;
+}
+
+uint32_t effective_host_codec_mask(uint32_t host_codec_mask, pf_codec host_pinned, pf_chroma host_chroma)
+{
+    uint32_t mask = host_codec_mask & kCodecMaskAll;
+    if (host_pinned != 0) {
+        mask &= (codec_to_bit(host_pinned) | codec_to_bit_444(host_pinned));
+    }
+    if (host_chroma == PF_CHROMA_444_STRICT) {
+        mask &= kCodecMask444;
+    }
+    return mask;
+}
+
+const char *codec_name(pf_codec codec)
+{
+    switch (codec) {
+    case PF_CODEC_H264:
+        return "H.264";
+    case PF_CODEC_HEVC:
+        return "HEVC";
+    case PF_CODEC_AV1:
+        return "AV1";
+    }
+    return "none";
+}
+
+const char *chroma_name(pf_chroma chroma)
+{
+    switch (chroma) {
+    case PF_CHROMA_420:
+        return "4:2:0";
+    case PF_CHROMA_444:
+        return "4:4:4";
+    case PF_CHROMA_444_STRICT:
+        return "4:4:4-strict";
+    }
+    return "unknown";
+}
+
+std::string format_name(pf_codec codec, bool chroma_444)
+{
+    std::string s = codec_name(codec);
+    if (codec != 0 && chroma_444) {
+        s += " 4:4:4";
+    }
+    return s;
+}
+
+std::string codec_mask_to_string(uint32_t mask)
+{
+    std::string out;
+    auto append = [&](const char *name) {
+        if (!out.empty()) {
+            out += ", ";
+        }
+        out += name;
+    };
+    if ((mask & kCodecBitAv1) != 0) {
+        append("AV1");
+    }
+    if ((mask & kCodecBitHevc) != 0) {
+        append("HEVC");
+    }
+    if ((mask & kCodecBitH264) != 0) {
+        append("H.264");
+    }
+    if ((mask & kCodecBitAv1_444) != 0) {
+        append("AV1(4:4:4)");
+    }
+    if ((mask & kCodecBitHevc_444) != 0) {
+        append("HEVC(4:4:4)");
+    }
+    if ((mask & kCodecBitH264_444) != 0) {
+        append("H.264(4:4:4)");
+    }
+    return out.empty() ? "none" : out;
+}
+
+pf_codec negotiate_codec(uint32_t host_mask, uint32_t client_mask, pf_codec host_pinned, pf_codec client_preferred)
+{
+    uint32_t effective_host = host_mask & kCodecMask420;
+    if (host_pinned != 0) {
+        effective_host &= codec_to_bit(host_pinned);
+    }
+    const uint32_t common = effective_host & (client_mask & kCodecMask420);
+    if (common == 0) {
+        return static_cast<pf_codec>(0);
+    }
+    if (client_preferred != 0) {
+        const uint32_t bit = codec_to_bit(client_preferred);
+        return (bit != 0 && (common & bit) != 0) ? client_preferred : static_cast<pf_codec>(0);
+    }
+    // 默认优先级：AV1 > HEVC > H.264。
+    if ((common & kCodecBitAv1) != 0) {
+        return PF_CODEC_AV1;
+    }
+    if ((common & kCodecBitHevc) != 0) {
+        return PF_CODEC_HEVC;
+    }
+    if ((common & kCodecBitH264) != 0) {
+        return PF_CODEC_H264;
+    }
+    return static_cast<pf_codec>(0);
+}
+
+NegotiatedStreamFormat negotiate_stream_format(uint32_t host_mask, uint32_t client_mask, pf_codec host_pinned,
+                                               pf_chroma host_chroma, pf_codec client_preferred,
+                                               pf_chroma client_chroma)
+{
+    const bool strict_444 = (host_chroma == PF_CHROMA_444_STRICT) || (client_chroma == PF_CHROMA_444_STRICT);
+    const bool want_444 = strict_444 || (host_chroma == PF_CHROMA_444) || (client_chroma == PF_CHROMA_444);
+
+    if (want_444) {
+        const pf_codec c444 = negotiate_codec((host_mask & kCodecMask444) >> 3, (client_mask & kCodecMask444) >> 3,
+                                              host_pinned, client_preferred);
+        if (c444 != 0) {
+            return {c444, true};
+        }
+        if (strict_444) {
+            return {static_cast<pf_codec>(0), false};
+        }
+    }
+
+    const pf_codec c420 = negotiate_codec(host_mask & kCodecMask420, client_mask & kCodecMask420, host_pinned,
+                                          client_preferred);
+    return {c420, false};
+}
+
+EncodeDimensions compute_target_encode_size(uint32_t capture_w, uint32_t capture_h, uint32_t view_w, uint32_t view_h,
+                                            uint32_t min_dim)
+{
+    if (capture_w == 0 || capture_h == 0) {
+        return {};
+    }
+    if (view_w == 0 || view_h == 0) {
+        return {capture_w, capture_h};
+    }
+
+    const double scale_x = static_cast<double>(view_w) / static_cast<double>(capture_w);
+    const double scale_y = static_cast<double>(view_h) / static_cast<double>(capture_h);
+    double scale = std::min(scale_x, scale_y);
+    if (scale >= 0.995) {
+        return {capture_w, capture_h};
+    }
+
+    if (min_dim > 0) {
+        if (capture_w <= min_dim || capture_h <= min_dim) {
+            return {capture_w, capture_h};
+        }
+        const double min_scale = std::max(static_cast<double>(min_dim) / static_cast<double>(capture_w),
+                                          static_cast<double>(min_dim) / static_cast<double>(capture_h));
+        scale = std::max(scale, min_scale);
+    }
+
+    const uint32_t min_even = std::max<uint32_t>((min_dim + 1u) & ~1u, 2u);
+    const uint32_t cap_even_w = std::max<uint32_t>(capture_w & ~1u, 2u);
+    const uint32_t cap_even_h = std::max<uint32_t>(capture_h & ~1u, 2u);
+
+    uint32_t out_w = static_cast<uint32_t>(std::lround(static_cast<double>(capture_w) * scale * 0.5)) * 2u;
+    uint32_t out_h = static_cast<uint32_t>(std::lround(static_cast<double>(capture_h) * scale * 0.5)) * 2u;
+    out_w = std::clamp(out_w, std::min(min_even, cap_even_w), cap_even_w);
+    out_h = std::clamp(out_h, std::min(min_even, cap_even_h), cap_even_h);
+
+    if (view_w >= min_even && out_w > view_w && out_w >= min_even + 2u) {
+        out_w -= 2u;
+    }
+    if (view_h >= min_even && out_h > view_h && out_h >= min_even + 2u) {
+        out_h -= 2u;
+    }
+    if (out_w >= capture_w && out_h >= capture_h) {
+        return {capture_w, capture_h};
+    }
+    return {out_w, out_h};
+}
+
+uint32_t scale_bitrate_for_resolution(uint32_t base_bitrate_kbps, uint32_t capture_w, uint32_t capture_h,
+                                      uint32_t encode_w, uint32_t encode_h, uint32_t min_bitrate_kbps)
+{
+    if (base_bitrate_kbps == 0) {
+        return 0;
+    }
+    const uint64_t cap_area = static_cast<uint64_t>(capture_w) * static_cast<uint64_t>(capture_h);
+    const uint64_t enc_area = static_cast<uint64_t>(encode_w) * static_cast<uint64_t>(encode_h);
+    if (cap_area == 0 || enc_area == 0 || enc_area >= cap_area) {
+        return base_bitrate_kbps;
+    }
+    const uint32_t floor_kbps = std::min(base_bitrate_kbps, min_bitrate_kbps != 0 ? min_bitrate_kbps : 1500u);
+    const double area_ratio = static_cast<double>(enc_area) / static_cast<double>(cap_area);
+    const double scaled = static_cast<double>(base_bitrate_kbps) * std::pow(area_ratio, 0.75);
+    return std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(scaled)), floor_kbps, base_bitrate_kbps);
+}
+
+pf_result auth_status_to_pf_result(AuthStatus status)
+{
+    switch (status) {
+    case AuthStatus::ok:
+        return PF_OK;
+    case AuthStatus::no_common_codec:
+        return PF_ERR_UNSUPPORTED;
+    case AuthStatus::device_error:
+        return PF_ERR_DEVICE;
+    case AuthStatus::bad_version:
+    case AuthStatus::invalid_message:
+        return PF_ERR_CONNECTION;
+    case AuthStatus::busy:
+    case AuthStatus::device_id_mismatch:
+    case AuthStatus::rate_limited:
+    case AuthStatus::auth_failed:
+        return PF_ERR_AUTH;
+    }
+    return PF_ERR_AUTH;
+}
+
+const char *auth_status_string(AuthStatus status)
+{
+    switch (status) {
+    case AuthStatus::ok:
+        return "ok";
+    case AuthStatus::bad_version:
+        return "control protocol version mismatch";
+    case AuthStatus::busy:
+        return "host is busy serving another client";
+    case AuthStatus::device_id_mismatch:
+        return "device ID mismatch";
+    case AuthStatus::rate_limited:
+        return "too many failed authentication attempts; try again later";
+    case AuthStatus::no_common_codec:
+        return "no common hardware codec between host and client";
+    case AuthStatus::invalid_message:
+        return "invalid control message";
+    case AuthStatus::auth_failed:
+        return "invalid access code or authentication failed";
+    case AuthStatus::device_error:
+        return "host capture or encoder error";
+    }
+    return "authentication failed";
+}
+
+std::vector<uint8_t> encode_auth_init(const AuthInitMsg &msg)
+{
+    std::vector<uint8_t> p;
+    p.reserve(64 + msg.expected_device_id.size());
+    write_u16(p, msg.control_version);
+    write_u32(p, msg.client_codec_mask);
+    write_u8(p, static_cast<uint8_t>(msg.preferred_codec));
+    write_u8(p, static_cast<uint8_t>(msg.preferred_chroma));
+    write_u32(p, msg.preferred_bitrate_kbps);
+    write_u32(p, msg.media_client_id);
+    write_str8(p, msg.expected_device_id);
+    write_bytes(p, msg.spake_pa.data(), msg.spake_pa.size());
+    return wrap_frame(ControlMessageType::auth_init, p);
+}
+
+bool decode_auth_init(const uint8_t *payload, size_t len, AuthInitMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t pref = 0;
+    uint8_t chroma = 0;
+    if (!r.read_u16(out.control_version) || !r.read_u32(out.client_codec_mask) || !r.read_u8(pref)
+        || !r.read_u8(chroma) || !r.read_u32(out.preferred_bitrate_kbps) || !r.read_u32(out.media_client_id)
+        || !r.read_str8(out.expected_device_id) || !r.read_bytes(out.spake_pa.data(), out.spake_pa.size())
+        || !r.at_end()) {
+        return false;
+    }
+    if (chroma > static_cast<uint8_t>(PF_CHROMA_444_STRICT)) {
+        return false;
+    }
+    out.preferred_codec = static_cast<pf_codec>(pref);
+    out.preferred_chroma = static_cast<pf_chroma>(chroma);
+    return true;
+}
+
+std::vector<uint8_t> encode_auth_challenge(const AuthChallengeMsg &msg)
+{
+    std::vector<uint8_t> p;
+    p.reserve(96 + msg.host_device_id.size() + msg.reason.size());
+    write_u8(p, static_cast<uint8_t>(msg.status));
+    write_u32(p, msg.host_codec_mask);
+    write_u8(p, static_cast<uint8_t>(msg.negotiated_codec));
+    write_u8(p, msg.negotiated_chroma_444 ? 1u : 0u);
+    write_u32(p, msg.negotiated_bitrate_kbps);
+    write_u8(p, msg.reference_window);
+    write_u8(p, msg.can_recover ? 1u : 0u);
+    write_u32(p, msg.stream_id);
+    write_str8(p, msg.host_device_id);
+    write_bytes(p, msg.spake_pb.data(), msg.spake_pb.size());
+    write_bytes(p, msg.confirm_host.data(), msg.confirm_host.size());
+    write_str8(p, msg.reason);
+    return wrap_frame(ControlMessageType::auth_challenge, p);
+}
+
+bool decode_auth_challenge(const uint8_t *payload, size_t len, AuthChallengeMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t st = 0;
+    uint8_t codec = 0;
+    uint8_t c444 = 0;
+    uint8_t can_rec = 0;
+    if (!r.read_u8(st) || !r.read_u32(out.host_codec_mask) || !r.read_u8(codec) || !r.read_u8(c444)
+        || !r.read_u32(out.negotiated_bitrate_kbps) || !r.read_u8(out.reference_window) || !r.read_u8(can_rec)
+        || !r.read_u32(out.stream_id) || !r.read_str8(out.host_device_id)
+        || !r.read_bytes(out.spake_pb.data(), out.spake_pb.size())
+        || !r.read_bytes(out.confirm_host.data(), out.confirm_host.size()) || !r.read_str8(out.reason) || !r.at_end()) {
+        return false;
+    }
+    out.status = static_cast<AuthStatus>(st);
+    out.negotiated_codec = static_cast<pf_codec>(codec);
+    out.negotiated_chroma_444 = c444 != 0;
+    out.can_recover = can_rec != 0;
+    return true;
+}
+
+std::vector<uint8_t> encode_auth_verify(const AuthVerifyMsg &msg)
+{
+    std::vector<uint8_t> p(msg.confirm_client.begin(), msg.confirm_client.end());
+    return wrap_frame(ControlMessageType::auth_verify, p);
+}
+
+bool decode_auth_verify(const uint8_t *payload, size_t len, AuthVerifyMsg &out)
+{
+    out = {};
+    if (len != out.confirm_client.size()) {
+        return false;
+    }
+    std::memcpy(out.confirm_client.data(), payload, len);
+    return true;
+}
+
+std::vector<uint8_t> encode_auth_result(const AuthResultMsg &msg)
+{
+    std::vector<uint8_t> p;
+    p.reserve(16 + msg.reason.size() + msg.host_name.size() + msg.host_platform.size());
+    write_u8(p, static_cast<uint8_t>(msg.status));
+    write_u32(p, msg.stream_id);
+    write_u8(p, static_cast<uint8_t>(msg.negotiated_codec));
+    write_u8(p, msg.negotiated_chroma_444 ? 1u : 0u);
+    write_str8(p, msg.reason);
+    if (!msg.host_name.empty() || !msg.host_platform.empty()) {
+        write_str8(p, msg.host_name);
+        if (!msg.host_platform.empty()) {
+            write_str8(p, msg.host_platform);
+        }
+    }
+    return wrap_frame(ControlMessageType::auth_result, p);
+}
+
+bool decode_auth_result(const uint8_t *payload, size_t len, AuthResultMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t st = 0;
+    uint8_t codec = 0;
+    uint8_t c444 = 0;
+    if (!r.read_u8(st) || !r.read_u32(out.stream_id) || !r.read_u8(codec) || !r.read_u8(c444)
+        || !r.read_str8(out.reason)) {
+        return false;
+    }
+    if (!r.at_end()) {
+        if (!r.read_str8(out.host_name)) {
+            return false;
+        }
+        if (!r.at_end()) {
+            if (!r.read_str8(out.host_platform) || !r.at_end()) {
+                return false;
+            }
+        }
+    }
+    out.status = static_cast<AuthStatus>(st);
+    out.negotiated_codec = static_cast<pf_codec>(codec);
+    out.negotiated_chroma_444 = c444 != 0;
+    return true;
+}
+
+std::vector<uint8_t> encode_keepalive(uint64_t seq)
+{
+    std::vector<uint8_t> p;
+    p.reserve(8);
+    write_u64(p, seq);
+    return wrap_frame(ControlMessageType::keepalive, p);
+}
+
+bool decode_keepalive(const uint8_t *payload, size_t len, uint64_t &seq)
+{
+    Reader r(payload, len);
+    return r.read_u64(seq) && r.at_end();
+}
+
+std::vector<uint8_t> encode_host_error(const HostErrorMsg &msg)
+{
+    std::vector<uint8_t> p;
+    p.reserve(8 + msg.reason.size());
+    write_u32(p, static_cast<uint32_t>(msg.error_code));
+    write_str16(p, msg.reason);
+    return wrap_frame(ControlMessageType::host_error, p);
+}
+
+bool decode_host_error(const uint8_t *payload, size_t len, HostErrorMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint32_t code = 0;
+    if (!r.read_u32(code) || !r.read_str16(out.reason) || !r.at_end()) {
+        return false;
+    }
+    out.error_code = static_cast<int32_t>(code);
+    return true;
+}
+
+std::vector<uint8_t> encode_cursor_shape(const CursorShapeMsg &msg)
+{
+    std::vector<uint8_t> p;
+    p.reserve(24 + (msg.has_image ? msg.pixel_data.size() : 0));
+    uint8_t flags = 0;
+    if (msg.visible) {
+        flags |= kCursorFlagVisible;
+    }
+    if (msg.relative_mode) {
+        flags |= kCursorFlagRelative;
+    }
+    if (msg.has_image) {
+        flags |= kCursorFlagHasImage;
+        if (msg.rle_compressed) {
+            flags |= kCursorFlagRle;
+        }
+    }
+    write_u8(p, flags);
+    write_u64(p, msg.shape_hash);
+    if (msg.has_image) {
+        write_u16(p, msg.width);
+        write_u16(p, msg.height);
+        write_u16(p, msg.hotspot_x);
+        write_u16(p, msg.hotspot_y);
+        write_u32(p, static_cast<uint32_t>(msg.pixel_data.size()));
+        if (!msg.pixel_data.empty()) {
+            write_bytes(p, msg.pixel_data.data(), msg.pixel_data.size());
+        }
+    }
+    return wrap_frame(ControlMessageType::cursor_shape, p);
+}
+
+bool decode_cursor_shape(const uint8_t *payload, size_t len, CursorShapeMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t flags = 0;
+    if (!r.read_u8(flags) || !r.read_u64(out.shape_hash)) {
+        return false;
+    }
+    out.visible = (flags & kCursorFlagVisible) != 0;
+    out.relative_mode = (flags & kCursorFlagRelative) != 0;
+    out.has_image = (flags & kCursorFlagHasImage) != 0;
+    out.rle_compressed = out.has_image && ((flags & kCursorFlagRle) != 0);
+    if (out.has_image) {
+        uint32_t pixel_len = 0;
+        if (!r.read_u16(out.width) || !r.read_u16(out.height) || !r.read_u16(out.hotspot_x)
+            || !r.read_u16(out.hotspot_y) || !r.read_u32(pixel_len)) {
+            return false;
+        }
+        if (out.width == 0 || out.height == 0 || out.width > kMaxCursorDimension || out.height > kMaxCursorDimension
+            || pixel_len == 0 || pixel_len > static_cast<uint32_t>(kMaxControlPayload)) {
+            return false;
+        }
+        out.pixel_data.resize(pixel_len);
+        if (!r.read_bytes(out.pixel_data.data(), pixel_len)) {
+            out.pixel_data.clear();
+            return false;
+        }
+    }
+    return r.at_end();
+}
+
+std::vector<uint8_t> encode_input_state(const InputStateMsg &msg)
+{
+    std::vector<uint8_t> p;
+    p.reserve(8);
+    write_u8(p, msg.remote_blocked ? 1u : 0u);
+    write_u8(p, static_cast<uint8_t>(msg.reason));
+    write_u16(p, 0);
+    write_u32(p, msg.remaining_ms);
+    return wrap_frame(ControlMessageType::input_state, p);
+}
+
+bool decode_input_state(const uint8_t *payload, size_t len, InputStateMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t flags = 0;
+    uint8_t reason = 0;
+    uint16_t reserved = 0;
+    if (!r.read_u8(flags) || !r.read_u8(reason) || !r.read_u16(reserved) || !r.read_u32(out.remaining_ms)
+        || !r.at_end()) {
+        return false;
+    }
+    out.remote_blocked = (flags & 0x01u) != 0;
+    if (reason <= static_cast<uint8_t>(InputBlockReason::uipi_elevated)) {
+        out.reason = static_cast<InputBlockReason>(reason);
+    } else {
+        out.reason = InputBlockReason::none;
+    }
+    return true;
+}
+
+std::vector<uint8_t> encode_clipboard(const ClipboardMsg &msg)
+{
+    if (msg.format != ClipboardFormat::utf8_text || msg.text.size() > kMaxClipboardBytes) {
+        return {};
+    }
+    std::vector<uint8_t> p;
+    p.reserve(6 + msg.text.size());
+    write_u8(p, static_cast<uint8_t>(msg.format));
+    write_u8(p, 0);
+    write_u32(p, static_cast<uint32_t>(msg.text.size()));
+    if (!msg.text.empty()) {
+        write_bytes(p, reinterpret_cast<const uint8_t *>(msg.text.data()), msg.text.size());
+    }
+    return wrap_frame(ControlMessageType::clipboard, p);
+}
+
+bool decode_clipboard(const uint8_t *payload, size_t len, ClipboardMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t fmt = 0;
+    uint8_t reserved = 0;
+    uint32_t text_len = 0;
+    if (!r.read_u8(fmt) || !r.read_u8(reserved) || !r.read_u32(text_len)) {
+        return false;
+    }
+    if (fmt != static_cast<uint8_t>(ClipboardFormat::utf8_text) || text_len > kMaxClipboardBytes) {
+        return false;
+    }
+    out.format = ClipboardFormat::utf8_text;
+    out.text.resize(text_len);
+    if (text_len > 0 && !r.read_bytes(reinterpret_cast<uint8_t *>(out.text.data()), text_len)) {
+        out.text.clear();
+        return false;
+    }
+    return r.at_end();
+}
+
+std::vector<uint8_t> encode_display_list(const DisplayListMsg &msg)
+{
+    const size_t count = std::min(msg.displays.size(), kMaxDisplayCount);
+    std::vector<uint8_t> p;
+    p.reserve(6 + count * 48);
+    write_u32(p, msg.active_index);
+    write_u16(p, static_cast<uint16_t>(count));
+    for (size_t i = 0; i < count; ++i) {
+        const DisplayItem &item = msg.displays[i];
+        write_u32(p, item.index);
+        write_u32(p, static_cast<uint32_t>(item.x));
+        write_u32(p, static_cast<uint32_t>(item.y));
+        write_u32(p, item.width);
+        write_u32(p, item.height);
+        write_u8(p, item.primary ? 1u : 0u);
+        write_str8(p, item.name);
+    }
+    return wrap_frame(ControlMessageType::display_list, p);
+}
+
+bool decode_display_list(const uint8_t *payload, size_t len, DisplayListMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint16_t count = 0;
+    if (!r.read_u32(out.active_index) || !r.read_u16(count) || count > kMaxDisplayCount) {
+        return false;
+    }
+    out.displays.reserve(count);
+    for (uint16_t i = 0; i < count; ++i) {
+        DisplayItem item{};
+        uint32_t ux = 0;
+        uint32_t uy = 0;
+        uint8_t flags = 0;
+        if (!r.read_u32(item.index) || !r.read_u32(ux) || !r.read_u32(uy) || !r.read_u32(item.width)
+            || !r.read_u32(item.height) || !r.read_u8(flags) || !r.read_str8(item.name)) {
+            out.displays.clear();
+            return false;
+        }
+        item.x = static_cast<int32_t>(ux);
+        item.y = static_cast<int32_t>(uy);
+        item.primary = (flags & 0x01u) != 0;
+        out.displays.push_back(std::move(item));
+    }
+    return r.at_end();
+}
+
+std::vector<uint8_t> encode_select_display(const SelectDisplayMsg &msg)
+{
+    std::vector<uint8_t> p;
+    p.reserve(4);
+    write_u32(p, msg.display_index);
+    return wrap_frame(ControlMessageType::select_display, p);
+}
+
+bool decode_select_display(const uint8_t *payload, size_t len, SelectDisplayMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    return r.read_u32(out.display_index) && r.at_end();
+}
+
+std::vector<uint8_t> encode_select_format(const SelectFormatMsg &msg)
+{
+    if (msg.codec != PF_CODEC_H264 && msg.codec != PF_CODEC_HEVC && msg.codec != PF_CODEC_AV1) {
+        return {};
+    }
+    std::vector<uint8_t> p;
+    p.reserve(2);
+    write_u8(p, static_cast<uint8_t>(msg.codec));
+    write_u8(p, msg.chroma_444 ? 1u : 0u);
+    return wrap_frame(ControlMessageType::select_format, p);
+}
+
+bool decode_select_format(const uint8_t *payload, size_t len, SelectFormatMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t codec = 0;
+    uint8_t c444 = 0;
+    if (!r.read_u8(codec) || !r.read_u8(c444) || !r.at_end()) {
+        return false;
+    }
+    if (codec != PF_CODEC_H264 && codec != PF_CODEC_HEVC && codec != PF_CODEC_AV1) {
+        return false;
+    }
+    if (c444 > 1u) {
+        return false;
+    }
+    out.codec = static_cast<pf_codec>(codec);
+    out.chroma_444 = c444 != 0;
+    return true;
+}
+
+std::vector<uint8_t> encode_stream_capabilities(const StreamCapabilitiesMsg &msg)
+{
+    if (msg.active_codec != 0 && msg.active_codec != PF_CODEC_H264 && msg.active_codec != PF_CODEC_HEVC
+        && msg.active_codec != PF_CODEC_AV1) {
+        return {};
+    }
+    std::vector<uint8_t> p;
+    p.reserve(6);
+    write_u32(p, msg.host_codec_mask & kCodecMaskAll);
+    write_u8(p, static_cast<uint8_t>(msg.active_codec));
+    write_u8(p, msg.active_chroma_444 ? 1u : 0u);
+    return wrap_frame(ControlMessageType::stream_capabilities, p);
+}
+
+bool decode_stream_capabilities(const uint8_t *payload, size_t len, StreamCapabilitiesMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint32_t mask = 0;
+    uint8_t codec = 0;
+    uint8_t c444 = 0;
+    if (!r.read_u32(mask) || !r.read_u8(codec) || !r.read_u8(c444) || !r.at_end()) {
+        return false;
+    }
+    if (codec != 0 && codec != PF_CODEC_H264 && codec != PF_CODEC_HEVC && codec != PF_CODEC_AV1) {
+        return false;
+    }
+    if (c444 > 1u) {
+        return false;
+    }
+    out.host_codec_mask = mask & kCodecMaskAll;
+    out.active_codec = static_cast<pf_codec>(codec);
+    out.active_chroma_444 = c444 != 0;
+    return true;
+}
+
+std::vector<uint8_t> encode_set_view_size(const SetViewSizeMsg &msg)
+{
+    if ((msg.width == 0) != (msg.height == 0)) {
+        return {};
+    }
+    std::vector<uint8_t> p;
+    p.reserve(8);
+    write_u32(p, msg.width);
+    write_u32(p, msg.height);
+    return wrap_frame(ControlMessageType::set_view_size, p);
+}
+
+bool decode_set_view_size(const uint8_t *payload, size_t len, SetViewSizeMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    if (!r.read_u32(out.width) || !r.read_u32(out.height) || !r.at_end()) {
+        return false;
+    }
+    if ((out.width == 0) != (out.height == 0)) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+bool ControlFrameDecoder::feed(const uint8_t *data, size_t len)
+{
+    if (len == 0) {
+        return true;
+    }
+    if (buffer_.size() + len > kMaxBufferedBytes) {
+        return false;
+    }
+    buffer_.insert(buffer_.end(), data, data + len);
+    return true;
+}
+
+bool ControlFrameDecoder::next(DecodedControlFrame &out, bool &protocol_error)
+{
+    protocol_error = false;
+    if (buffer_.size() < kControlFrameHeaderSize) {
+        return false;
+    }
+    const uint8_t type = buffer_[0];
+    const uint8_t flags = buffer_[1];
+    if ((flags & 0xF0u) != 0) {
+        protocol_error = true;
+        return false;
+    }
+    const uint32_t payload_len = (static_cast<uint32_t>(flags & 0x0Fu) << 16)
+        | (static_cast<uint32_t>(buffer_[2]) << 8) | static_cast<uint32_t>(buffer_[3]);
+    if (payload_len > kMaxControlPayload) {
+        protocol_error = true;
+        return false;
+    }
+    const size_t total = kControlFrameHeaderSize + payload_len;
+    if (buffer_.size() < total) {
+        return false;
+    }
+    out.type = static_cast<ControlMessageType>(type);
+    out.flags = flags;
+    out.payload.assign(buffer_.begin() + kControlFrameHeaderSize, buffer_.begin() + total);
+    buffer_.erase(buffer_.begin(), buffer_.begin() + total);
+    // 消费完大控制帧（如 256 KiB 剪贴板文本或大光标）后释放高水位容量，避免永久滞留数百 KiB。
+    if (buffer_.empty() && buffer_.capacity() > 16384u) {
+        std::vector<uint8_t>().swap(buffer_);
+    }
+    return true;
+}
+
+} // namespace pf::net

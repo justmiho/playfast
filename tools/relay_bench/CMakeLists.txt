@@ -1,0 +1,5 @@
+add_executable(playfast-relay-bench main.cpp)
+target_link_libraries(playfast-relay-bench PRIVATE playfast_server_lib)
+if(WIN32)
+    target_link_libraries(playfast-relay-bench PRIVATE ws2_32)
+endif()
