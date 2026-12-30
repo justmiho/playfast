@@ -21,6 +21,7 @@ option(PLAYFAST_BUILD_SERVER "Build standalone signaling & high-PPS UDP relay se
 option(PLAYFAST_SERVER_ONLY "Build only playfast-server (minimal dependencies: OpenSSL + OS sockets, ideal for Linux VPS)" OFF)
 option(PLAYFAST_BUILD_TESTS "Build tests" ON)
 option(PLAYFAST_BUILD_TOOLS "Build developer tools (playfast-probe)" ON)
+option(PLAYFAST_BUILD_INSTALLER "Build Windows native single-file installer (playfast-setup)" ON)
 set(PF_DEFAULT_SERVER_PORT "36881" CACHE STRING "Default single UDP port for playfast-server (signaling + relay)")
 set(PF_DEFAULT_SERVER_ADDRESS "" CACHE STRING "Built-in default signaling & relay server address for client (e.g. relay.example.com:36881; empty = disabled)")
 set(PF_DEFAULT_SERVER_KEY "" CACHE STRING "Built-in default signaling & relay server key for client (e.g. pfk_...; empty = disabled)")
@@ -157,6 +158,10 @@ if(NOT PLAYFAST_SERVER_ONLY)
 
     # 唯一面向用户的可执行文件：playfast（Windows: playfast.exe），按子命令动态加载角色模块。
     add_subdirectory(launcher)
+
+    if(WIN32 AND PLAYFAST_BUILD_INSTALLER)
+        add_subdirectory(installer)
+    endif()
 
     if(PLAYFAST_BUILD_TOOLS AND WIN32)
         add_subdirectory(tools/probe)

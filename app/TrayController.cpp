@@ -90,6 +90,13 @@ struct TrayController::Win32State {
         if (self == nullptr || self->m_win == nullptr) {
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
+        if (msg == WM_CLOSE) {
+            if (!self->m_win->quitting) {
+                self->m_win->quitting = true;
+                QMetaObject::invokeMethod(self, [self] { emit self->quitRequested(); }, Qt::QueuedConnection);
+            }
+            return 0;
+        }
         if (self->m_win->taskbarCreatedMsg != 0 && msg == self->m_win->taskbarCreatedMsg) {
             if (!self->m_win->quitting) {
                 self->m_win->iconAdded = false;
