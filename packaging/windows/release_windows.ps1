@@ -270,12 +270,26 @@ if (-not $SkipAiCore) {
         $aiUpDst = Join-Path $aiStage "upstream"
         New-Item -ItemType Directory -Force -Path $aiPyDst, (Join-Path $aiUpDst "src") | Out-Null
 
-        # 复制嵌入式 Python，但排除 sherpa_onnx（归离线语音包单独管理）和 __pycache__
+        # 复制嵌入式 Python，但排除 sherpa_onnx（归离线语音包单独管理）和开发/测试残留
         & robocopy.exe $AiPythonDir $aiPyDst /E /R:2 /W:1 /NFL /NDL /NJH /NJS `
-            /XD "__pycache__" "sherpa_onnx" "sherpa_onnx-*.dist-info" "tests" | Out-Null
+            /XD "__pycache__" "sherpa_onnx" "sherpa_onnx-*.dist-info" "tests" "testing" "f2py" "include" "doc" "typing" | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "复制 AI Python 运行时失败（robocopy exit=$LASTEXITCODE）" }
         Get-ChildItem (Join-Path $aiPyDst "Lib\site-packages") -Directory -Filter "sherpa_onnx*" -ErrorAction SilentlyContinue |
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+        # 1 档无侵入瘦身：移除未使用的 Pillow 编解码扩展、头文件/类型存根与未使用的 sqlite3
+        $pilDir = Join-Path $aiPyDst "Lib\site-packages\PIL"
+        if (Test-Path $pilDir) {
+            Get-ChildItem $pilDir -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^(_avif|_imagingft|_webp|_imagingcms|_imagingmorph|_imagingmath|_imagingtk)\..*\.pyd$' } |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        foreach ($unusedPyFile in @("sqlite3.dll", "_sqlite3.pyd")) {
+            Remove-Item (Join-Path $aiPyDst $unusedPyFile) -Force -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem (Join-Path $aiPyDst "Lib\site-packages") -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in @(".pyi", ".h", ".hpp", ".c", ".lib", ".a", ".pxd", ".pyx") } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
 
         # 复制 unmodified upstream/src 和 config.toml
         & robocopy.exe (Join-Path $repoRoot "third_party\miniskydive\src") (Join-Path $aiUpDst "src") /E /R:2 /W:1 /NFL /NDL /NJH /NJS /XD "__pycache__" | Out-Null
