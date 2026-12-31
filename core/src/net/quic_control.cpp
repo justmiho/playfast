@@ -60,6 +60,7 @@ constexpr uint64_t kAppErrNormal = 0;
 constexpr uint64_t kAppErrAuthFailed = 1;
 constexpr uint64_t kAppErrProtocol = 2;
 constexpr uint64_t kAppErrHostError = 3;
+constexpr uint64_t kAppErrBusy = 4;
 
 void ensure_ossl_crypto_init()
 {
@@ -749,6 +750,12 @@ struct QuicControlClient::Impl {
             }
             break;
         }
+        case ControlMessageType::agent_session: {
+            if (state == State::authenticated && config.on_agent_message) {
+                config.on_agent_message(std::move(frame.payload));
+            }
+            break;
+        }
         default:
             break;
         }
@@ -910,10 +917,11 @@ void QuicControlClient::on_packet(const Endpoint &from, const uint8_t *data, siz
                 if (ccerr != nullptr && ccerr->reason != nullptr && ccerr->reasonlen > 0) {
                     reason.assign(reinterpret_cast<const char *>(ccerr->reason), ccerr->reasonlen);
                 }
-                const bool rejected = ccerr != nullptr && ccerr->type == NGTCP2_CCERR_TYPE_APPLICATION
-                    && ccerr->error_code == kAppErrAuthFailed;
+                const bool application = ccerr != nullptr && ccerr->type == NGTCP2_CCERR_TYPE_APPLICATION;
+                const bool busy = application && ccerr->error_code == kAppErrBusy;
+                const bool rejected = busy || (application && ccerr->error_code == kAppErrAuthFailed);
                 impl_->state = State::closed;
-                impl_->error_result = rejected ? PF_ERR_AUTH : PF_ERR_CONNECTION;
+                impl_->error_result = busy ? PF_ERR_BUSY : (rejected ? PF_ERR_AUTH : PF_ERR_CONNECTION);
                 impl_->error_message = reason;
                 impl_->auth_rejected = rejected;
             }
@@ -1051,6 +1059,23 @@ bool QuicControlClient::send_set_view_size(const SetViewSizeMsg &msg, uint64_t n
         return false;
     }
     impl_->tx.enqueue(std::move(encoded));
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    return true;
+}
+
+bool QuicControlClient::send_agent_message(const uint8_t *payload, size_t len, uint64_t now_ns,
+                                           const SendDatagramFn &send)
+{
+    if (impl_->conn == nullptr || impl_->state != State::authenticated || impl_->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_agent_session(payload, len);
+    if (encoded.empty()) {
+        return false;
+    }
+    if (!impl_->tx.enqueue(std::move(encoded))) {
+        return false;
+    }
     flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
     return true;
 }
@@ -1246,7 +1271,7 @@ struct QuicControlHost::Impl {
             tx.enqueue(encode_auth_challenge(ch));
             phase = Phase::closing;
             closing_deadline_ns = now_ns + kRejectGraceNs;
-            close_app_err = kAppErrAuthFailed;
+            close_app_err = status == AuthStatus::busy ? kAppErrBusy : kAppErrAuthFailed;
             close_reason = reason;
             if (host->callbacks.on_rejected) {
                 host->callbacks.on_rejected(remote, reason);
@@ -1261,7 +1286,7 @@ struct QuicControlHost::Impl {
             tx.enqueue(encode_auth_result(res));
             phase = Phase::closing;
             closing_deadline_ns = now_ns + kRejectGraceNs;
-            close_app_err = kAppErrAuthFailed;
+            close_app_err = status == AuthStatus::busy ? kAppErrBusy : kAppErrAuthFailed;
             close_reason = reason;
             if (host->callbacks.on_rejected) {
                 host->callbacks.on_rejected(remote, reason);
@@ -1498,6 +1523,12 @@ struct QuicControlHost::Impl {
                     if (decode_set_view_size(frame.payload.data(), frame.payload.size(), msg)) {
                         host->callbacks.on_set_view_size(msg);
                     }
+                }
+                break;
+            }
+            case ControlMessageType::agent_session: {
+                if (phase == Phase::authenticated && is_active && host->callbacks.on_agent_message) {
+                    host->callbacks.on_agent_message(std::move(frame.payload));
                 }
                 break;
             }
@@ -1765,7 +1796,12 @@ void QuicControlHost::on_packet(const Endpoint &from, const uint8_t *data, size_
     }
 
     if (!sc->dead) {
-        flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+        if (impl_->callbacks.peer_current && sc == impl_->active_conn && !impl_->callbacks.peer_current(sc->remote)) {
+            sc->close_reason = "peer route retired";
+            sc->dead = true;
+        } else {
+            flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+        }
     }
     impl_->reap_dead_conns(now_ns, send);
 }
@@ -1908,6 +1944,25 @@ bool QuicControlHost::send_stream_capabilities(const StreamCapabilitiesMsg &msg,
         return false;
     }
     std::vector<uint8_t> encoded = encode_stream_capabilities(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    if (!sc->tx.enqueue(std::move(encoded), true)) {
+        return false;
+    }
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    return true;
+}
+
+bool QuicControlHost::send_agent_message(const uint8_t *payload, size_t len, uint64_t now_ns,
+                                         const SendDatagramFn &send)
+{
+    if (impl_->active_conn == nullptr || impl_->active_conn->phase != Impl::ServerConn::Phase::authenticated
+        || impl_->active_conn->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_agent_session(payload, len);
     if (encoded.empty()) {
         return false;
     }

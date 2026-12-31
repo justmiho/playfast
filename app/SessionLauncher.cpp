@@ -14,6 +14,7 @@
 
 #include "SessionLauncher.h"
 #include "ServerSettings.h"
+#include "../launcher/session_exit.h"
 
 #include "playfast/core.h"
 
@@ -339,15 +340,59 @@ QString buildServiceStreamSummary(const pf::svc::ServiceStatusSnapshot &snap)
     parts.push_back(snap.enable_clipboard ? SessionLauncher::tr("剪贴板同步") : SessionLauncher::tr("无剪贴板"));
     return parts.join(QStringLiteral(" · "));
 }
+
+bool detectInstalledBuild()
+{
+    const QString exeDir = QCoreApplication::applicationDirPath();
+    if (exeDir.isEmpty()) {
+        return false;
+    }
+    const QDir dir(exeDir);
+    // 兼容原生安装器写入的 .playfast_manifest 与传统 installed.marker
+    if (QFileInfo::exists(dir.filePath(QStringLiteral(".playfast_manifest")))
+        || QFileInfo::exists(dir.filePath(QStringLiteral("installed.marker")))) {
+        return true;
+    }
+    const QString curDir = QDir::cleanPath(QDir::fromNativeSeparators(exeDir));
+    for (HKEY root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\playfast", 0,
+                          KEY_READ | KEY_WOW64_64KEY, &key)
+            == ERROR_SUCCESS) {
+            wchar_t buf[MAX_PATH * 2]{};
+            DWORD type = 0;
+            DWORD size = sizeof(buf);
+            const LONG rc =
+                RegQueryValueExW(key, L"InstallLocation", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size);
+            RegCloseKey(key);
+            if (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ)) {
+                const QString regDir = QDir::cleanPath(QDir::fromNativeSeparators(QString::fromWCharArray(buf)));
+                if (!regDir.isEmpty() && regDir.compare(curDir, Qt::CaseInsensitive) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 #endif
 
 } // namespace
 
 SessionLauncher::SessionLauncher(QObject *parent)
     : QObject(parent)
+    , m_agent(new AgentController(this))
     , m_alive(std::make_shared<std::atomic<bool>>(true))
     , m_postMutex(std::make_shared<std::mutex>())
 {
+    m_agent->setSendCallback([this](const QByteArray &line) {
+        if (m_activeSessionProcess == nullptr || !m_activeSessionEmbedded
+            || m_activeSessionProcess->state() != QProcess::Running) {
+            return false;
+        }
+        m_activeSessionProcess->write(line);
+        return true;
+    });
     m_hostPort = PF_DEFAULT_PORT;
     {
         QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
@@ -358,7 +403,13 @@ SessionLauncher::SessionLauncher(QObject *parent)
             });
         }
         m_themeMode = normalizeThemeMode(settings.value(QStringLiteral("ui/themeMode")).toString());
+        m_serviceOnboardingDismissed = settings.value(QStringLiteral("service/onboardingDismissed"), false).toBool();
+        m_serviceOnboardingCompleted = settings.value(QStringLiteral("service/onboardingCompleted"), false).toBool();
     }
+#if defined(PF_HAS_WIN_SERVICE)
+    m_installedBuild = detectInstalledBuild();
+#endif
+    m_packages = new PackageManager(m_installedBuild, this);
     applyThemeMode(m_themeMode);
     reloadIdentity();
     refreshLocalAddresses();
@@ -368,11 +419,13 @@ SessionLauncher::SessionLauncher(QObject *parent)
 #if defined(PF_HAS_WIN_SERVICE)
         const auto scm = pf::svc::query_windows_service_state();
         m_serviceInstallState = serviceStateToString(scm);
+        m_serviceInitialProbeDone = true;
         pf::svc::ServiceStatusSnapshot snap{};
         std::string ipc_err;
         if ((scm == pf::svc::ServiceInstallState::running || scm == pf::svc::ServiceInstallState::start_pending)
             && pf::svc::ipc_query_status(pf::svc::kServicePipeNameW, snap, 300, ipc_err)) {
             m_serviceManaged = true;
+            markServiceOnboardingCompleted();
             m_hostEnabled = snap.enabled;
             m_allowRemoteInput = snap.inject_input;
             m_shareAudio = snap.enable_audio;
@@ -1061,8 +1114,20 @@ void SessionLauncher::stopActiveSessionProcess(bool emitClosed)
     });
 }
 
+bool SessionLauncher::agentSupported() const
+{
+#if defined(PF_AGENT_UI)
+    return true;
+#else
+    return false;
+#endif
+}
+
 void SessionLauncher::clearActiveSessionState(bool emitClosed)
 {
+    if (m_agent) {
+        m_agent->onRemoteDisconnected();
+    }
 #if defined(_WIN32)
     if (m_captureExcluded && m_hostWindow) {
         SetWindowDisplayAffinity(reinterpret_cast<HWND>(m_hostWindow->winId()), WDA_NONE);
@@ -2121,6 +2186,9 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                         }
                         emit remoteConnectionChanged();
                         emit remoteSessionChanged();
+                        if (m_agent) {
+                            m_agent->onRemoteConnected();
+                        }
                     }
                     emit sessionAuthenticated(target);
                 }
@@ -2166,6 +2234,31 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                     m_remoteMouseLocked = locked;
                     emit remoteSessionChanged();
                 }
+            } else if (trimmed == "PF_DESKTOP_BLOCKED 1" || trimmed == "PF_DESKTOP_BLOCKED 0") {
+                const bool blocked = trimmed.endsWith('1');
+                const QString nextStatus = blocked
+                    ? tr("被控端当前处于锁屏、屏保或 UAC 安全桌面，普通权限无法采集画面。\n请在被控端「设置 → 系统服务」中启用系统服务，或在被控端解锁后自动恢复。")
+                    : (m_remoteFrameReady ? tr("已连接") : tr("已认证，正在加载画面…"));
+                if (m_remoteSessionStatus != nextStatus) {
+                    m_remoteSessionStatus = nextStatus;
+                    emit remoteSessionChanged();
+                }
+            } else if (trimmed.startsWith("PF_AI_MSG ")) {
+                const QByteArray body = trimmed.mid(10);
+                const qsizetype sp = body.indexOf(' ');
+                if (sp > 0 && m_agent) {
+                    bool okKind = false;
+                    const quint32 kind = body.left(sp).toUInt(&okKind);
+                    if (okKind) {
+                        m_agent->onTunnelMessage(kind, body.mid(sp + 1));
+                    }
+                }
+            } else if (trimmed == "PF_AI_OPEN") {
+                emit openAgentRequested();
+            } else if (trimmed == "PF_AI_TOGGLE_MIC") {
+                if (m_agent) m_agent->toggleLive();
+            } else if (trimmed == "PF_AI_MIC_ERROR") {
+                if (m_agent) m_agent->onMicError();
             }
         }
     };
@@ -2232,9 +2325,10 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                 }
                 // 切换连接通路的重连被拒：多半是被控端还未释放旧连接（busy），稍后重试且不作废配对码。
                 const bool retryPathSwitch = (!*userClosed && process == m_activeSessionProcess
-                                              && status == QProcess::NormalExit && exitCode == 3
-                                              && !*authenticated && pathOverride != PathOverride::Default
-                                              && busyRetriesLeft > 0);
+                                              && status == QProcess::NormalExit
+                                              && pf::session_exit::retry_path_switch(
+                                                  exitCode, *authenticated, pathOverride != PathOverride::Default,
+                                                  busyRetriesLeft));
                 if (retryPathSwitch) {
                     detachActiveProcess();
                     process->deleteLater();
@@ -2262,8 +2356,11 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                                           pathOverride == PathOverride::ForceRelay
                                               ? tr("切换到 UDP 中继失败，请稍后重新连接")
                                               : tr("切回 P2P 直连失败，请稍后重新连接"));
-                    } else if (exitCode == 3) {
-                        if (!directIp && !fingerprint.isEmpty() && m_history.invalidateCode(target, fingerprint, code)) {
+                    } else if (exitCode == pf::session_exit::busy) {
+                        emit sessionError(target, tr("对方设备正忙，请稍后再连接。无需重新配对。"));
+                    } else if (exitCode == pf::session_exit::auth) {
+                        if (pf::session_exit::clear_code(exitCode, directIp) && !fingerprint.isEmpty()
+                            && m_history.invalidateCode(target, fingerprint, code)) {
                             QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
                             m_history.save(settings);
                         }
@@ -2352,6 +2449,7 @@ void SessionLauncher::startServicePollWorker()
                         const bool becameManaged = !m_serviceManaged;
                         if (becameManaged) {
                             m_serviceManaged = true;
+                            markServiceOnboardingCompleted();
                             // 停掉用户态 host，避免与 SYSTEM 服务 Worker 抢占同一端口。
                             stopLocalHost();
                             // 首次切换至 SYSTEM 服务托管时，在后台轮询线程同步本机自定义中转服务器配置（不阻塞 UI 线程）。
@@ -2655,6 +2753,48 @@ void SessionLauncher::uninstallSystemService()
     runElevatedServiceCommand(QStringLiteral("service uninstall"), tr("卸载 SYSTEM 服务"), false);
 }
 
+bool SessionLauncher::serviceOnboardingVisible() const
+{
+    if (!m_serviceInitialProbeDone || m_installedBuild || m_serviceManaged || m_serviceOnboardingDismissed
+        || m_serviceOnboardingCompleted) {
+        return false;
+    }
+    if (qEnvironmentVariableIntValue("PLAYFAST_NO_ONBOARDING") != 0) {
+        return false;
+    }
+    return true;
+}
+
+void SessionLauncher::markServiceOnboardingCompleted()
+{
+    if (m_serviceOnboardingCompleted) {
+        return;
+    }
+    m_serviceOnboardingCompleted = true;
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    settings.setValue(QStringLiteral("service/onboardingCompleted"), true);
+}
+
+void SessionLauncher::acceptServiceOnboarding()
+{
+    if (m_serviceInstallState == QStringLiteral("stopped")) {
+        startSystemService();
+    } else {
+        installAndStartService();
+    }
+}
+
+void SessionLauncher::dismissServiceOnboarding()
+{
+    if (m_serviceOnboardingDismissed) {
+        return;
+    }
+    m_serviceOnboardingDismissed = true;
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    settings.setValue(QStringLiteral("service/onboardingDismissed"), true);
+    emit serviceStateChanged();
+}
+
 void SessionLauncher::refreshServiceState()
 {
     pollSystemServiceAsync();
@@ -2678,6 +2818,10 @@ void SessionLauncher::installAndStartService() {}
 void SessionLauncher::startSystemService() {}
 void SessionLauncher::stopSystemService() {}
 void SessionLauncher::uninstallSystemService() {}
+bool SessionLauncher::serviceOnboardingVisible() const { return false; }
+void SessionLauncher::markServiceOnboardingCompleted() {}
+void SessionLauncher::acceptServiceOnboarding() {}
+void SessionLauncher::dismissServiceOnboarding() {}
 void SessionLauncher::refreshServiceState() {}
 void SessionLauncher::setWindowHiddenInTray(bool hidden)
 {

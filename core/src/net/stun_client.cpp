@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -21,9 +22,11 @@ constexpr uint16_t kStunBindingSuccessResponse = 0x0101u;
 constexpr uint16_t kStunAttrMappedAddress = 0x0001u;
 constexpr uint16_t kStunAttrXorMappedAddress = 0x0020u;
 
-constexpr size_t kMaxStunCandidates = 2;
+constexpr size_t kMaxStunCandidates = 4;
+constexpr size_t kMaxEndpointsPerStunHost = 4;
+constexpr size_t kMaxTotalStunProbes = 14;
 constexpr int64_t kClientProbeRetryUs = 80000;        // 80 ms 无回包则补发一次 STUN 请求
-constexpr int64_t kClientPostFirstReplyGraceUs = 25000; // 首包到达后再等 25 ms，方便第二个 STUN 回包检测双出口/对称 NAT
+constexpr int64_t kClientPostFirstReplyGraceUs = 60000; // 首包到达后再等 60 ms，确保双 WAN / ECMP 不同出口的 STUN 回包收齐
 constexpr int64_t kHostProbeRetryUs = 1000000;        // 被控端首次探测失败时 1 秒重试一次
 constexpr int64_t kHostRefreshIntervalUs = 25000000;  // 被控端每 25 秒刷新一次 STUN 反射地址并保活 NAT 映射
 constexpr int64_t kDnsCacheTtlSec = 300;
@@ -106,11 +109,12 @@ std::string read_env_stun_servers(bool &is_set)
 
 std::vector<StunTargetSpec> default_stun_specs()
 {
-    // 国内优先（在开启代理分流时优先命中直连出口，拿到真实 ISP 公网 IP），海外通用节点作兜底。
+    // 国内多运营商/多 ASN 节点优先（并发覆盖双 WAN / ECMP 不同出口路由），海外通用节点作兜底。
     return {
-        {"stun.miwifi.com", 3478, "stun.miwifi.com:3478"},
+        {"stun.douyucdn.cn", 18000, "stun.douyucdn.cn:18000"},
+        {"stun.hitv.com", 3478, "stun.hitv.com:3478"},
         {"stun.chat.bilibili.com", 3478, "stun.chat.bilibili.com:3478"},
-        {"stun.cloudflare.com", 3478, "stun.cloudflare.com:3478"},
+        {"stun.nextcloud.com", 3478, "stun.nextcloud.com:3478"},
         {"stun.l.google.com", 19302, "stun.l.google.com:19302"},
     };
 }
@@ -119,7 +123,7 @@ std::vector<StunTargetSpec> parse_stun_specs(std::string_view csv)
 {
     std::vector<StunTargetSpec> out;
     size_t start = 0;
-    while (start < csv.size() && out.size() < 6) {
+    while (start < csv.size() && out.size() < 8) {
         size_t comma = csv.find(',', start);
         if (comma == std::string_view::npos) {
             comma = csv.size();
@@ -149,7 +153,77 @@ std::vector<StunTargetSpec> parse_stun_specs(std::string_view csv)
     return out;
 }
 
-// 进程级异步 DNS 解析缓存：字面 IPv4 零延迟同步解析，域名在后台线程解析并缓存 5 分钟。
+// 从单个域名的多条 A 记录中挑选子网与哈希分布最分散的若干地址，确保多 WAN / ECMP 路由器能探测到全部公网出口。
+std::vector<Endpoint> select_diverse_endpoints(const std::vector<Endpoint> &all, size_t max_count)
+{
+    std::vector<Endpoint> picked;
+    if (all.empty() || max_count == 0) {
+        return picked;
+    }
+    picked.reserve(std::min(all.size(), max_count));
+    auto contains_ep = [&](const Endpoint &ep) {
+        for (const Endpoint &e : picked) {
+            if (e == ep) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto contains_prefix = [&](uint32_t mask) {
+        return [&, mask](const Endpoint &ep) {
+            const uint32_t pfx = endpoint_to_wire(ep).addr_be & mask;
+            for (const Endpoint &e : picked) {
+                if ((endpoint_to_wire(e).addr_be & mask) == pfx) {
+                    return true;
+                }
+            }
+            return false;
+        };
+    };
+
+    // Pass 1: 不同 /16 子网优先
+    auto has_slash16 = contains_prefix(0xFFFF0000u);
+    for (const Endpoint &ep : all) {
+        if (picked.size() >= max_count) {
+            return picked;
+        }
+        if (!has_slash16(ep)) {
+            picked.push_back(ep);
+        }
+    }
+    // Pass 2: 不同 /24 子网优先
+    auto has_slash24 = contains_prefix(0xFFFFFF00u);
+    for (const Endpoint &ep : all) {
+        if (picked.size() >= max_count) {
+            return picked;
+        }
+        if (!contains_ep(ep) && !has_slash24(ep)) {
+            picked.push_back(ep);
+        }
+    }
+    // Pass 3: 同一 /24 内首、尾、中分散采样以命中不同 ECMP 哈希桶
+    const size_t spread_indices[] = {all.size() - 1, all.size() / 2};
+    for (size_t idx : spread_indices) {
+        if (picked.size() >= max_count) {
+            return picked;
+        }
+        if (!contains_ep(all[idx])) {
+            picked.push_back(all[idx]);
+        }
+    }
+    for (const Endpoint &ep : all) {
+        if (picked.size() >= max_count) {
+            break;
+        }
+        if (!contains_ep(ep)) {
+            picked.push_back(ep);
+        }
+    }
+    return picked;
+}
+
+// 进程级并行增量异步 DNS 解析缓存：字面 IPv4 零延迟同步解析，多个域名独立并行解析并增量发布，
+// 避免单个慢域名拖慢首轮 STUN 探测；使用 shared_ptr 持有状态，进程退出时后台线程亦无析构竞态。
 class StunDnsCache {
 public:
     static StunDnsCache &instance()
@@ -159,8 +233,10 @@ public:
     }
 
     std::vector<ResolvedStunTarget> query_and_trigger(const std::string &cache_key,
-                                                      const std::vector<StunTargetSpec> &specs)
+                                                      const std::vector<StunTargetSpec> &specs,
+                                                      bool &out_dns_pending)
     {
+        out_dns_pending = false;
         std::vector<ResolvedStunTarget> immediate;
         std::vector<StunTargetSpec> need_dns;
         for (const StunTargetSpec &spec : specs) {
@@ -176,10 +252,11 @@ public:
         }
 
         const auto now = std::chrono::steady_clock::now();
-        bool spawn_worker = false;
+        bool spawn_workers = false;
+        uint64_t gen = 0;
         {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            Entry &entry = entries_[cache_key];
+            const std::lock_guard<std::mutex> lock(state_->mutex);
+            Entry &entry = state_->entries[cache_key];
             for (const ResolvedStunTarget &r : entry.resolved) {
                 immediate.push_back(r);
             }
@@ -187,29 +264,64 @@ public:
                 || std::chrono::duration_cast<std::chrono::seconds>(now - entry.updated_at).count() >= kDnsCacheTtlSec;
             if (!entry.in_flight && expired) {
                 entry.in_flight = true;
-                spawn_worker = true;
+                entry.pending_workers = need_dns.size();
+                entry.wrote_in_gen = false;
+                gen = ++entry.generation;
+                spawn_workers = true;
             }
+            out_dns_pending = entry.in_flight || !entry.has_resolved_once;
         }
 
-        if (spawn_worker) {
-            std::thread([this, cache_key, need_dns = std::move(need_dns)]() {
-                std::vector<ResolvedStunTarget> fresh;
-                for (const StunTargetSpec &spec : need_dns) {
-                    Endpoint ep{};
+        if (spawn_workers) {
+            std::shared_ptr<CacheState> state = state_;
+            for (const StunTargetSpec &spec : need_dns) {
+                std::thread([state, cache_key, spec, gen]() {
+                    std::vector<Endpoint> all_eps;
                     std::string err;
-                    if (resolve(spec.host, spec.port, ep, err)) {
-                        fresh.push_back({ep, spec.label});
+                    std::vector<Endpoint> picked;
+                    if (resolve_all(spec.host, spec.port, all_eps, err)) {
+                        picked = select_diverse_endpoints(all_eps, kMaxEndpointsPerStunHost);
                     }
-                }
-                const std::lock_guard<std::mutex> lock(mutex_);
-                Entry &entry = entries_[cache_key];
-                if (!fresh.empty()) {
-                    entry.resolved = std::move(fresh);
-                }
-                entry.has_resolved_once = true;
-                entry.updated_at = std::chrono::steady_clock::now();
-                entry.in_flight = false;
-            }).detach();
+
+                    const std::lock_guard<std::mutex> lock(state->mutex);
+                    Entry &entry = state->entries[cache_key];
+                    if (entry.generation != gen) {
+                        return;
+                    }
+                    if (!picked.empty()) {
+                        if (!entry.wrote_in_gen) {
+                            entry.resolved.clear();
+                            entry.wrote_in_gen = true;
+                        }
+                        for (const Endpoint &ep : picked) {
+                            if (entry.resolved.size() >= kMaxTotalStunProbes) {
+                                break;
+                            }
+                            bool dup = false;
+                            for (const ResolvedStunTarget &existing : entry.resolved) {
+                                if (existing.ep == ep) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                const std::string label = (all_eps.size() > 1)
+                                    ? (spec.host + "(" + to_string(ep) + ")")
+                                    : spec.label;
+                                entry.resolved.push_back({ep, label});
+                            }
+                        }
+                    }
+                    if (entry.pending_workers > 0) {
+                        --entry.pending_workers;
+                    }
+                    if (entry.pending_workers == 0) {
+                        entry.has_resolved_once = true;
+                        entry.updated_at = std::chrono::steady_clock::now();
+                        entry.in_flight = false;
+                    }
+                }).detach();
+            }
         }
         return immediate;
     }
@@ -217,13 +329,20 @@ public:
 private:
     struct Entry {
         std::vector<ResolvedStunTarget> resolved;
+        uint64_t generation = 0;
+        size_t pending_workers = 0;
+        bool wrote_in_gen = false;
         bool has_resolved_once = false;
         bool in_flight = false;
         std::chrono::steady_clock::time_point updated_at{};
     };
 
-    std::mutex mutex_;
-    std::unordered_map<std::string, Entry> entries_;
+    struct CacheState {
+        std::mutex mutex;
+        std::unordered_map<std::string, Entry> entries;
+    };
+
+    std::shared_ptr<CacheState> state_ = std::make_shared<CacheState>();
 };
 
 } // namespace
@@ -311,6 +430,7 @@ void StunGatherer::init(Mode mode, bool server_is_loopback)
     first_reply_us_ = 0;
     next_refresh_us_ = 0;
     enabled_ = false;
+    dns_pending_ = false;
     use_custom_servers_ = false;
     custom_spec_.clear();
 
@@ -340,8 +460,12 @@ void StunGatherer::sync_resolved_servers()
     }
     const std::vector<StunTargetSpec> specs = use_custom_servers_ ? parse_stun_specs(custom_spec_) : default_stun_specs();
     const std::string cache_key = use_custom_servers_ ? ("custom:" + custom_spec_) : "default";
-    const std::vector<ResolvedStunTarget> targets = StunDnsCache::instance().query_and_trigger(cache_key, specs);
+    const std::vector<ResolvedStunTarget> targets =
+        StunDnsCache::instance().query_and_trigger(cache_key, specs, dns_pending_);
     for (const ResolvedStunTarget &t : targets) {
+        if (probes_.size() >= kMaxTotalStunProbes) {
+            break;
+        }
         bool exists = false;
         for (const PendingProbe &p : probes_) {
             if (p.server_ep == t.ep) {
@@ -398,7 +522,7 @@ bool StunGatherer::client_ready_to_dial(int64_t now_us) const
     if (discovered_.empty() || first_reply_us_ == 0) {
         return false;
     }
-    bool all_responded = !probes_.empty();
+    bool all_responded = !dns_pending_ && !probes_.empty();
     for (const PendingProbe &p : probes_) {
         if (!p.responded) {
             all_responded = false;

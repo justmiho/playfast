@@ -9,7 +9,9 @@
 #include "archive_format.h"
 #include "ui_common.h"
 
+#include <aclapi.h>
 #include <compressapi.h>
+#include <sddl.h>
 #include <shobjidl.h>
 #include <winsvc.h>
 
@@ -669,6 +671,51 @@ void register_installation_and_control_panel(const fs::path &target_dir, uint64_
 
     if (use_hklm) {
         RegDeleteKeyExW(HKEY_CURRENT_USER, kUninstallRegSubkey, KEY_WOW64_64KEY, 0);
+    }
+
+    // 3. 管理员安装模式下默认预建可写共享数据包目录并注册/启动 PlayfastService（安装后即免手动点权限）
+    if (is_process_elevated() && fs::is_regular_file(main_exe, ec)) {
+        wchar_t prog_data[MAX_PATH * 2]{};
+        const DWORD pd_len = GetEnvironmentVariableW(L"ProgramData", prog_data, static_cast<DWORD>(std::size(prog_data)));
+        if (pd_len > 0 && pd_len < std::size(prog_data)) {
+            const fs::path pkg_dir = fs::path(prog_data) / L"playfast" / L"packages";
+            fs::create_directories(pkg_dir, ec);
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)", SDDL_REVISION_1, &sd, nullptr)
+                && sd != nullptr) {
+                BOOL dacl_present = FALSE;
+                BOOL dacl_defaulted = FALSE;
+                PACL dacl = nullptr;
+                if (GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) && dacl_present && dacl != nullptr) {
+                    std::wstring pkg_w = pkg_dir.wstring();
+                    SetNamedSecurityInfoW(pkg_w.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                          nullptr, nullptr, dacl, nullptr);
+                }
+                LocalFree(sd);
+            }
+        }
+
+        std::wstring svc_cmd = quote_cli_arg(main_exe.wstring()) + L" service install --start";
+        wchar_t local_app[MAX_PATH * 2]{};
+        const DWORD la_len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, static_cast<DWORD>(std::size(local_app)));
+        if (la_len > 0 && la_len < std::size(local_app)) {
+            const fs::path seed_dir = fs::path(local_app) / L"playfast";
+            if (fs::is_directory(seed_dir, ec)) {
+                svc_cmd += L" --seed-dir " + quote_cli_arg(seed_dir.wstring());
+            }
+        }
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(main_exe.c_str(), svc_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                           nullptr, norm_dir.c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            WaitForSingleObject(pi.hProcess, 25000);
+            CloseHandle(pi.hProcess);
+        }
     }
 }
 

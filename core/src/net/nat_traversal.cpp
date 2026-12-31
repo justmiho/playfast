@@ -7,6 +7,10 @@
 
 namespace pf::net {
 
+#if defined(PF_ROUTE_PROBE)
+void route_read_pause(); // isolated test copy only; never called by the product
+#endif
+
 namespace {
 
 constexpr int64_t kClientStunGatherTimeoutUs = 180000; // 客户端拨号前最多等 180 ms 收集 STUN 公网反射地址
@@ -139,65 +143,94 @@ std::string format_wire_endpoint_list(const std::vector<WireEndpoint> &eps)
 
 PeerRouteTable::PeerRouteTable() = default;
 
-void PeerRouteTable::clear()
+void PeerRouteTable::publish(const PeerRoute &route)
 {
-    const uint8_t next = static_cast<uint8_t>(active_.load(std::memory_order_relaxed) ^ 1u);
-    slots_[next] = {};
-    active_.store(next, std::memory_order_release);
+    // Single writer. Repeated packets on an unchanged relay need no stores.
+    if (route == snapshot()) return;
+    const auto next = generation_.load(std::memory_order_relaxed) + 1;
+    auto &bank = slots_[next & 1u];
+    bank.target.store(route.wire_target, std::memory_order_release);
+    bank.logical.store(route.logical_peer, std::memory_order_release);
+    bank.mode.store(route.mode, std::memory_order_release);
+    bank.direction.store(route.relay_dir_byte, std::memory_order_release);
+    bank.token.store(route.relay_slot_token24, std::memory_order_release);
+    generation_.store(next, std::memory_order_release);
 }
 
-void PeerRouteTable::set_direct(const Endpoint &peer)
+void PeerRouteTable::clear()
 {
-    const uint8_t next = static_cast<uint8_t>(active_.load(std::memory_order_relaxed) ^ 1u);
+    publish({});
+}
+
+void PeerRouteTable::set_direct(const Endpoint &peer, const Endpoint &logical)
+{
     PeerRoute r{};
     r.mode = PF_CONN_DIRECT;
     r.wire_target = peer;
-    slots_[next] = r;
-    active_.store(next, std::memory_order_release);
+    r.logical_peer = logical;
+    publish(r);
 }
 
-void PeerRouteTable::set_relay(const Endpoint &relay_server, uint8_t dir_byte, uint32_t slot_token24)
+void PeerRouteTable::set_relay(const Endpoint &relay_server, uint8_t dir_byte, uint32_t slot_token24, const Endpoint &logical)
 {
-    const uint8_t next = static_cast<uint8_t>(active_.load(std::memory_order_relaxed) ^ 1u);
     PeerRoute r{};
     r.mode = PF_CONN_RELAY;
     r.wire_target = relay_server;
     r.relay_dir_byte = dir_byte;
     r.relay_slot_token24 = slot_token24;
-    slots_[next] = r;
-    active_.store(next, std::memory_order_release);
+    r.logical_peer = logical;
+    publish(r);
 }
 
 pf_connection_mode PeerRouteTable::mode() const
 {
-    return slots_[active_.load(std::memory_order_acquire)].mode;
+    return snapshot().mode;
 }
 
 PeerRoute PeerRouteTable::snapshot() const
 {
-    return slots_[active_.load(std::memory_order_acquire)];
+    for (;;) {
+        const auto before = generation_.load(std::memory_order_acquire);
+        const auto &bank = slots_[before & 1u];
+        PeerRoute r;
+        r.wire_target = bank.target.load(std::memory_order_acquire);
+#if defined(PF_ROUTE_PROBE)
+        route_read_pause();
+#endif
+        r.logical_peer = bank.logical.load(std::memory_order_acquire);
+        r.mode = bank.mode.load(std::memory_order_acquire);
+        r.relay_dir_byte = bank.direction.load(std::memory_order_acquire);
+        r.relay_slot_token24 = bank.token.load(std::memory_order_acquire);
+        // Seeing any field from a reused bank also acquires the intervening
+        // publication, so the final read cannot still see 'before'.
+        if (before == generation_.load(std::memory_order_acquire)) return r;
+    }
+}
+
+PeerRoute PeerRouteTable::for_host_peer(const Endpoint &peer) const
+{
+    const auto r = snapshot();
+    if (r.matches(peer)) return r;
+    // Never treat an obsolete synthetic WAN destination as a LAN address.
+    const auto w = endpoint_to_wire(peer);
+    if ((w.addr_be & 0xff000001u) == 0xf0000001u && w.port_be >= 10000 && w.port_be < 60000) return {};
+    return {PF_CONN_DIRECT, peer};
 }
 
 bool PeerRouteTable::send(UdpSocket &socket, const uint8_t *data, size_t size) const
 {
-    const PeerRoute r = snapshot();
-    if (r.mode == PF_CONN_DIRECT) {
-        return socket.send_to(r.wire_target, data, size);
-    }
-    if (r.mode == PF_CONN_RELAY) {
-        uint8_t hdr4[kRelayHeaderSize];
-        write_relay_header(r.relay_dir_byte, r.relay_slot_token24, hdr4);
-        return socket.send_to_prefix4(r.wire_target, hdr4, data, size);
-    }
-    return false;
+    return snapshot().send(socket, data, size);
 }
 
-Endpoint make_wan_logical_peer(uint64_t offer_id)
+Endpoint make_wan_logical_peer(uint64_t ordinal)
 {
-    // 合成一个仅用于内部会话表/QUIC 状态机标识的唯一虚拟端点（240.0.x.x:port，不会与真实公网/私网 IP 冲突）。
+    // Reserve bit zero instead of discarding it from the input. Reject
+    // exhaustion rather than wrapping or truncating an external offer ID.
+    if (!ordinal || ordinal > kWanPeerLimit) return {};
+    const auto index = ordinal - 1;
     WireEndpoint w{};
-    w.addr_be = 0xF0000000u | (static_cast<uint32_t>(offer_id & 0x00FFFFFFu) | 1u);
-    w.port_be = static_cast<uint16_t>(10000u + ((offer_id >> 24) % 50000u));
+    w.addr_be = 0xF0000001u | (static_cast<uint32_t>(index & 0x007fffffu) << 1);
+    w.port_be = static_cast<uint16_t>(10000u + (index >> 23));
     return wire_to_endpoint(w);
 }
 
@@ -243,6 +276,8 @@ bool HostSignalingAgent::init(std::string_view server_address, std::string_view 
     pending_req_id_ = 0;
     last_heartbeat_req_id_ = 0;
     last_offer_id_ = 0;
+    last_offer_mac_ = {};
+    last_offer_accepted_ = false;
     next_reg_action_us_ = 0;
     last_server_ack_us_ = 0;
     offer_ = {};
@@ -262,7 +297,7 @@ std::vector<WireEndpoint> HostSignalingAgent::build_reported_candidates() const
 
 bool HostSignalingAgent::is_active_logical_peer(const Endpoint &ep) const
 {
-    return offer_.active && ep == offer_.logical_peer;
+    return route_.snapshot().matches(ep);
 }
 
 void HostSignalingAgent::clear_active_offer()
@@ -479,6 +514,8 @@ HostSignalingAgent::InboundAction HostSignalingAgent::on_datagram(const Endpoint
                 if (decode_host_register_ack(payload.data(), payload.size(), ack)) {
                     host_token_ = ack.host_token;
                     last_offer_id_ = 0;
+                    last_offer_mac_ = {};
+                    last_offer_accepted_ = false;
                     last_heartbeat_req_id_ = 0;
                     heartbeat_interval_ms_ = std::clamp<uint32_t>(ack.heartbeat_interval_ms, 5000u, 30000u);
                     if (hdr.status == SignalStatus::id_reassigned && ack.assigned_device_id != identity_.device_id) {
@@ -534,38 +571,51 @@ HostSignalingAgent::InboundAction HostSignalingAgent::on_datagram(const Endpoint
             if (!decode_and_verify_session_offer(payload.data(), payload.size(), host_token_, offer)) {
                 break;
             }
-            if (offer.offer_id == 0 || offer.offer_id <= last_offer_id_) {
+            if (offer.offer_id == 0 || offer.offer_id < last_offer_id_) {
                 break;
             }
-            last_offer_id_ = offer.offer_id;
-            last_server_ack_us_ = now_us;
             SignalSessionOfferAck ack{};
             ack.offer_id = offer.offer_id;
             ack.device_id = identity_.device_id;
-            ack.accepted = !host_busy;
-            send_signal(SignalOp::session_offer_ack, SignalStatus::ok, hdr.request_id,
-                        encode_session_offer_ack(ack, host_token_), now_us, socket);
-            if (host_busy) {
+            if (offer.offer_id == last_offer_id_) {
+                // Lost ACK: echo the current request ID but never infer a new
+                // decision from a later busy flag or repeat relay/punch work.
+                if (offer.host_mac != last_offer_mac_ || (last_offer_accepted_ && !offer_.active)) break;
+                ack.accepted = last_offer_accepted_;
+                send_signal(SignalOp::session_offer_ack, SignalStatus::ok, hdr.request_id,
+                            encode_session_offer_ack(ack, host_token_), now_us, socket);
                 break;
             }
-            if (offer_.active && offer_.offer_id == offer.offer_id) {
-                // 同一 offer 的信令重传：幂等刷新中继绑定与打洞探测，避免重置已有状态。
-                send_relay_bind(now_us, socket);
-                if (!offer_.force_relay) {
-                    send_punch_probes(now_us, socket);
-                }
+            last_offer_id_ = offer.offer_id;
+            last_offer_mac_ = offer.host_mac;
+            last_server_ack_us_ = now_us;
+            // Signaling may restart its counter. Only the very same active
+            // grant can keep its local peer after re-registration.
+            auto relay = wire_to_endpoint(offer.relay_endpoint);
+            if (!offer.relay_endpoint.addr_be) relay.addr = server_ep_.addr;
+            const bool refresh = offer_.active && offer_.offer_id == offer.offer_id
+                && offer_.session_nonce == offer.session_nonce && offer_.slot_token24 == offer.slot_token24
+                && offer_.relay_ep == relay && offer_.host_bind_key == offer.host_bind_key
+                && offer_.force_relay == offer.force_relay;
+            const auto logical = refresh ? offer_.logical_peer : host_busy ? Endpoint{} : peers_.next();
+            ack.accepted = logical != Endpoint{};
+            last_offer_accepted_ = ack.accepted;
+            send_signal(SignalOp::session_offer_ack, SignalStatus::ok, hdr.request_id,
+                        encode_session_offer_ack(ack, host_token_), now_us, socket);
+            if (!ack.accepted) {
+                break;
+            }
+            if (refresh) {
+                // Existing path and timers survive re-registration.
                 break;
             }
 
             offer_ = {};
             offer_.active = true;
             offer_.offer_id = offer.offer_id;
-            offer_.logical_peer = make_wan_logical_peer(offer.offer_id);
+            offer_.logical_peer = logical;
             offer_.session_nonce = offer.session_nonce;
-            offer_.relay_ep = wire_to_endpoint(offer.relay_endpoint);
-            if (offer.relay_endpoint.addr_be == 0) {
-                offer_.relay_ep.addr = server_ep_.addr;
-            }
+            offer_.relay_ep = relay;
             offer_.slot_token24 = offer.slot_token24;
             offer_.force_relay = offer.force_relay;
             offer_.host_bind_key = offer.host_bind_key;
@@ -576,7 +626,7 @@ HostSignalingAgent::InboundAction HostSignalingAgent::on_datagram(const Endpoint
             relay_max_kbps_.store(0, std::memory_order_release);
 
             // 初始路由先指向 Relay（随时接受直连 P2P 提名升级），并发发起 RelayBind + PunchProbe！
-            route_.set_relay(offer_.relay_ep, kWireRelayH2C, offer_.slot_token24);
+            route_.set_relay(offer_.relay_ep, kWireRelayH2C, offer_.slot_token24, offer_.logical_peer);
             send_relay_bind(now_us, socket);
             if (!offer_.force_relay) {
                 send_punch_probes(now_us, socket);
@@ -623,7 +673,7 @@ HostSignalingAgent::InboundAction HostSignalingAgent::on_datagram(const Endpoint
             socket.send_to(from, out, sizeof(out));
             if ((pkt.flags & kPunchFlagNominate) != 0) {
                 const bool was_relay = (route_.mode() == PF_CONN_RELAY);
-                route_.set_direct(from);
+                route_.set_direct(from, offer_.logical_peer);
                 offer_.direct_nominated = true;
                 log(PF_LOG_INFO, "host: %s direct P2P peer %s (offer #%llu)",
                     was_relay ? "upgraded live from relay to" : "selected", to_string(from).c_str(),
@@ -635,15 +685,11 @@ HostSignalingAgent::InboundAction HostSignalingAgent::on_datagram(const Endpoint
 
     // 4. 4 字节裸 UDP 中继数据帧（0x08 C2H）：剥离 4 字节头零拷贝交付给内层 QUIC / 媒体引擎！
     if (first == kWireRelayC2H && offer_.active && from == offer_.relay_ep) {
-        uint8_t dir_byte = 0;
-        uint32_t token24 = 0;
-        if (read_relay_header(data, size, dir_byte, token24) && token24 == offer_.slot_token24) {
+        if (relay_payload(data, size, kWireRelayC2H, offer_.slot_token24, out_inner, out_inner_size)) {
             if (!offer_.direct_nominated) {
-                route_.set_relay(offer_.relay_ep, kWireRelayH2C, offer_.slot_token24);
+                route_.set_relay(offer_.relay_ep, kWireRelayH2C, offer_.slot_token24, offer_.logical_peer);
             }
             out_logical_peer = offer_.logical_peer;
-            out_inner = data + kRelayHeaderSize;
-            out_inner_size = size - kRelayHeaderSize;
             return InboundAction::deliver_inner;
         }
         return InboundAction::consumed;
@@ -652,7 +698,7 @@ HostSignalingAgent::InboundAction HostSignalingAgent::on_datagram(const Endpoint
     // 5. 直连 P2P 打洞成功后的内层 QUIC / 媒体包：归一化为同一 logical_peer 以支持无感热切换！
     if (offer_.active && !is_wan_packet_byte(first) && is_verified_direct_peer(from)) {
         if (!offer_.direct_nominated) {
-            route_.set_direct(from);
+            route_.set_direct(from, offer_.logical_peer);
             offer_.direct_nominated = true;
             log(PF_LOG_INFO, "host: switched active route to direct P2P peer %s", to_string(from).c_str());
         }
@@ -696,14 +742,8 @@ bool ClientWanConnector::init(std::string_view server_address, std::string_view 
     lan_candidates_ = enumerate_local_ipv4_candidates(local_port_);
     stun_.init(StunGatherer::Mode::client, server_ep_.is_loopback());
     stun_start_us_ = 0;
-    state_ = State::idle;
     next_req_id_ = random_initial_req_id();
-    attempt_first_req_id_ = 0;
-    pending_req_id_ = 0;
-    permanent_rejection_ = false;
-    error_result_ = PF_OK;
-    error_message_.clear();
-    route_.clear();
+    retire_attempt();
 
     log(PF_LOG_INFO, "session: dialing device %s via server %s (key=%s, force_relay=%u, stun=%s)",
         target_device_id_.c_str(), to_string(server_ep_).c_str(), mask_server_key(key).c_str(),
@@ -721,25 +761,40 @@ void ClientWanConnector::begin_grant_request(int64_t now_us, UdpSocket &socket)
     state_ = State::requesting_grant;
     attempt_start_us_ = now_us;
     pending_req_id_ = next_req_id_++;
-    attempt_first_req_id_ = pending_req_id_;
     // 上报 STUN 公网候选 + 本机物理 LAN 候选；服务端会把 recvfrom 看到的源地址追加为备选。
     send_connect_req(now_us, socket);
 }
 
-void ClientWanConnector::start_attempt(int64_t now_us, UdpSocket &socket)
+void ClientWanConnector::retire_attempt()
 {
+    state_ = State::idle;
+    pending_req_id_ = 0;
+    authenticated_ = false;
+    offer_id_ = 0;
+    logical_peer_ = {};
+    host_cert_fp_hex_.clear();
+    session_nonce_.fill(0);
+    relay_ep_ = {};
+    slot_token24_ = 0;
+    client_bind_key_.fill(0);
     permanent_rejection_ = false;
     error_result_ = PF_OK;
     error_message_.clear();
-    attempt_start_us_ = now_us;
     grant_received_us_ = 0;
     relay_bound_ = false;
     have_best_direct_ = false;
+    best_direct_ep_ = {};
     best_direct_rtt_us_ = INT64_MAX;
     upgraded_from_relay_ = false;
     host_candidates_.clear();
     relay_max_kbps_.store(0, std::memory_order_release);
     route_.clear();
+}
+
+void ClientWanConnector::start_attempt(int64_t now_us, UdpSocket &socket)
+{
+    retire_attempt();
+    attempt_start_us_ = now_us;
     if (!force_relay_ && stun_.enabled()) {
         state_ = State::gathering_stun;
         stun_start_us_ = now_us;
@@ -754,6 +809,7 @@ void ClientWanConnector::send_connect_req(int64_t now_us, UdpSocket &socket)
     SignalClientConnectReq req{};
     req.target_device_id = target_device_id_;
     req.force_relay = force_relay_;
+    req.notify_busy = true;
     req.client_lan_candidates = build_reported_candidates();
 
     SignalHeader hdr{};
@@ -813,7 +869,7 @@ void ClientWanConnector::select_direct(const Endpoint &ep, int64_t now_us, UdpSo
     // 发两次提名包防单包丢失，让被控端同步原子切到直连路由。
     send_punch_probes(now_us, true, socket);
     send_punch_probes(now_us, true, socket);
-    route_.set_direct(ep);
+    route_.set_direct(ep, logical_peer_);
     state_ = State::ready;
     if (was_relay) {
         upgraded_from_relay_ = true;
@@ -828,7 +884,7 @@ void ClientWanConnector::select_direct(const Endpoint &ep, int64_t now_us, UdpSo
 void ClientWanConnector::select_relay(int64_t now_us)
 {
     (void)now_us;
-    route_.set_relay(relay_ep_, kWireRelayC2H, slot_token24_);
+    route_.set_relay(relay_ep_, kWireRelayC2H, slot_token24_, logical_peer_);
     state_ = State::ready;
     log(PF_LOG_INFO, "session: using 4B UDP relay %s (slot=%u, max_relay_kbps=%u)", to_string(relay_ep_).c_str(),
         slot_token24_, relay_max_kbps_.load(std::memory_order_relaxed));
@@ -920,25 +976,47 @@ ClientWanConnector::InboundAction ClientWanConnector::on_datagram(const Endpoint
         if (!open_signal_frame(data, size, auth_keys_.server_to_client, hdr, payload)) {
             return InboundAction::consumed;
         }
-        if (hdr.op == SignalOp::connect_grant && state_ == State::requesting_grant
-            && req_id_in_window(hdr.request_id, attempt_first_req_id_, pending_req_id_)) {
+        if (hdr.op == SignalOp::connect_grant && !authenticated_ && hdr.request_id == pending_req_id_) {
+            const bool waiting = state_ == State::requesting_grant;
+            if (hdr.status == SignalStatus::busy) {
+                // A bare busy is only a reply to a still outstanding request.
+                // A follow-up must match the selected offer as well as the attempt.
+                uint64_t rejected = 0;
+                if (!payload.empty() && !decode_busy_offer(payload.data(), payload.size(), rejected))
+                    return InboundAction::consumed;
+                if (!waiting && ((state_ != State::probing && state_ != State::ready) || !rejected || rejected != offer_id_))
+                    return InboundAction::consumed;
+                route_.clear();
+                relay_max_kbps_.store(0, std::memory_order_release);
+                state_ = State::failed;
+                permanent_rejection_ = true;
+                error_result_ = PF_ERR_BUSY;
+                error_message_ = "remote host is busy";
+                return InboundAction::consumed;
+            }
+            if (!waiting) return InboundAction::consumed;
             if (hdr.status != SignalStatus::ok) {
                 state_ = State::failed;
-                permanent_rejection_ = (hdr.status == SignalStatus::offline || hdr.status == SignalStatus::busy
-                                        || hdr.status == SignalStatus::auth_failed);
-                error_result_ = (hdr.status == SignalStatus::busy || hdr.status == SignalStatus::auth_failed)
-                    ? PF_ERR_AUTH
-                    : PF_ERR_CONNECTION;
+                permanent_rejection_ = hdr.status == SignalStatus::offline || hdr.status == SignalStatus::auth_failed;
+                error_result_ = hdr.status == SignalStatus::auth_failed ? PF_ERR_AUTH : PF_ERR_CONNECTION;
                 error_message_ = std::string("signaling rejected connection to device ") + target_device_id_ + ": "
                     + signal_status_string(hdr.status);
                 return InboundAction::consumed;
             }
             SignalConnectGrant grant{};
-            if (!decode_connect_grant(payload.data(), payload.size(), grant)) {
+            if (!decode_connect_grant(payload.data(), payload.size(), grant) || !grant.offer_id
+                || grant.host_device_id != target_device_id_) {
+                return InboundAction::consumed;
+            }
+            logical_peer_ = peers_.next();
+            if (logical_peer_ == Endpoint{}) {
+                state_ = State::failed;
+                permanent_rejection_ = true;
+                error_result_ = PF_ERR_CONNECTION;
+                error_message_ = "WAN logical peer namespace exhausted";
                 return InboundAction::consumed;
             }
             offer_id_ = grant.offer_id;
-            logical_peer_ = make_wan_logical_peer(offer_id_);
             host_cert_fp_hex_ = bytes32_to_hex(grant.host_cert_fingerprint);
             session_nonce_ = grant.session_nonce;
             relay_ep_ = wire_to_endpoint(grant.relay_endpoint);
@@ -970,7 +1048,7 @@ ClientWanConnector::InboundAction ClientWanConnector::on_datagram(const Endpoint
     }
 
     // 2. RelayBindAck (0x0B)
-    if (first == kWireRelayBindAck && state_ != State::idle && state_ != State::requesting_grant && from == relay_ep_) {
+    if (first == kWireRelayBindAck && (state_ == State::probing || state_ == State::ready) && from == relay_ep_) {
         RelayBindAckMsg ack{};
         if (parse_relay_bind_ack(data, size, ack) && ack.slot_token24 == slot_token24_
             && ack.status == RelayBindStatus::ok) {
@@ -1016,11 +1094,7 @@ ClientWanConnector::InboundAction ClientWanConnector::on_datagram(const Endpoint
 
     // 4. 4 字节裸 UDP 中继数据帧（0x09 H2C）：脱去 4 字节头零拷贝交付内层 QUIC / 媒体包！
     if (first == kWireRelayH2C && state_ == State::ready && from == relay_ep_) {
-        uint8_t dir_byte = 0;
-        uint32_t token24 = 0;
-        if (read_relay_header(data, size, dir_byte, token24) && token24 == slot_token24_) {
-            out_inner = data + kRelayHeaderSize;
-            out_inner_size = size - kRelayHeaderSize;
+        if (relay_payload(data, size, kWireRelayH2C, slot_token24_, out_inner, out_inner_size)) {
             return InboundAction::deliver_inner;
         }
         return InboundAction::consumed;

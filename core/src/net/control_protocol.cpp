@@ -382,6 +382,7 @@ pf_result auth_status_to_pf_result(AuthStatus status)
     case AuthStatus::invalid_message:
         return PF_ERR_CONNECTION;
     case AuthStatus::busy:
+        return PF_ERR_BUSY;
     case AuthStatus::device_id_mismatch:
     case AuthStatus::rate_limited:
     case AuthStatus::auth_failed:
@@ -673,7 +674,7 @@ bool decode_input_state(const uint8_t *payload, size_t len, InputStateMsg &out)
         return false;
     }
     out.remote_blocked = (flags & 0x01u) != 0;
-    if (reason <= static_cast<uint8_t>(InputBlockReason::uipi_elevated)) {
+    if (reason <= static_cast<uint8_t>(InputBlockReason::desktop_inaccessible)) {
         out.reason = static_cast<InputBlockReason>(reason);
     } else {
         out.reason = InputBlockReason::none;
@@ -873,6 +874,15 @@ bool decode_set_view_size(const uint8_t *payload, size_t len, SetViewSizeMsg &ou
         return false;
     }
     return true;
+}
+
+std::vector<uint8_t> encode_agent_session(const uint8_t *payload, size_t len)
+{
+    if (payload == nullptr || len == 0 || len > kMaxControlPayload) {
+        return {};
+    }
+    std::vector<uint8_t> body(payload, payload + len);
+    return wrap_frame(ControlMessageType::agent_session, body);
 }
 
 bool ControlFrameDecoder::feed(const uint8_t *data, size_t len)

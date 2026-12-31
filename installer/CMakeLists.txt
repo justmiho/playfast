@@ -123,6 +123,7 @@ add_custom_target(playfast-setup
         "-DOUTPUT_EXE=${_pf_setup_output}"
         "-DWINDEPLOYQT_EXE=${PF_WINDEPLOYQT_EXECUTABLE}"
         "-DQML_SOURCE_DIR=${CMAKE_SOURCE_DIR}/app"
+        "-DSOURCE_ROOT=${CMAKE_SOURCE_DIR}"
         "-DBUILD_CONFIG=$<CONFIG>"
         "-DMSVC_RUNTIME_LIBS=${_pf_msvc_runtime_pipe}"
         "-DPROJECT_VERSION=${PROJECT_VERSION}"

@@ -376,12 +376,14 @@ int cmd_install(const std::string &data_dir, const std::string &seed_dir, bool s
         return 1;
     }
 
+    bool existed = false;
     SC_HANDLE svc = CreateServiceW(scm, kServiceNameW, kServiceDisplayNameW, SERVICE_ALL_ACCESS,
                                    SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
                                    bin_path.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
     if (svc == nullptr) {
         const DWORD err = GetLastError();
         if (err == ERROR_SERVICE_EXISTS) {
+            existed = true;
             svc = OpenServiceW(scm, kServiceNameW, SERVICE_ALL_ACCESS);
             if (svc != nullptr) {
                 if (ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
@@ -429,6 +431,10 @@ int cmd_install(const std::string &data_dir, const std::string &seed_dir, bool s
     CloseServiceHandle(scm);
     std::fprintf(stdout, "PlayfastService installed successfully.\n");
     if (start_after) {
+        if (existed) {
+            // 若已有旧版/旧路径服务正在运行，先停服再以最新二进制路径拉起。
+            (void)cmd_stop();
+        }
         return cmd_start();
     }
     return 0;

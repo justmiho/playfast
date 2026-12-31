@@ -1,6 +1,7 @@
 // C API 薄封装（控制端 Session 与硬件解码能力探测）：唯一引入 FFmpeg 解码器的边界。
 
 #include "playfast/core.h"
+#include "playfast/agent.h"
 
 #include "log.h"
 #include "net/identity.h"
@@ -359,6 +360,35 @@ pf_result pf_session_send_clipboard_text(pf_session *session, const char *utf8_t
     }
     try {
         return session->impl->send_clipboard_text(utf8_text != nullptr ? utf8_text : "", byte_len);
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
+pf_result pf_session_agent_send(pf_session *session, uint32_t kind, const uint8_t *data, size_t size)
+{
+    if (session == nullptr || (data == nullptr && size != 0) || size > PF_AGENT_MAX_MESSAGE_BYTES) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        return session->impl->agent_send(kind, data, size);
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
+pf_result pf_session_agent_recv(pf_session *session, uint32_t *out_kind, uint8_t *out_buf, size_t capacity,
+                                size_t *out_size)
+{
+    if (session == nullptr || out_kind == nullptr || out_size == nullptr || (out_buf == nullptr && capacity != 0)) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        return session->impl->agent_recv(*out_kind, out_buf, capacity, *out_size);
     } catch (const std::bad_alloc &) {
         return PF_ERR_OUT_OF_MEMORY;
     } catch (...) {

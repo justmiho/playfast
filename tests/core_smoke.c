@@ -1,7 +1,9 @@
 /* C API 的参数检查。不碰显卡，哪台机器上都能跑；真正的采集 / 编解码在 loopback_smoke 里测。 */
 #include "playfast/core.h"
+#include "playfast/agent.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #define CHECK(cond)                                                        \
     do {                                                                   \
@@ -47,6 +49,7 @@ int main(void)
     CHECK(pf_version_string() != NULL && pf_version_string()[0] != '\0');
     CHECK(pf_result_string(PF_NO_FRAME) != NULL);
     CHECK(pf_result_string(PF_ERR_AUTH) != NULL);
+    CHECK(strcmp(pf_result_string(PF_ERR_BUSY), "remote host is busy") == 0);
     CHECK(pf_result_string((pf_result)-12345) != NULL);
 
     t0 = pf_clock_now_us();
@@ -57,6 +60,12 @@ int main(void)
 
     /* pf_session_create 的参数检查：这些都在碰设备之前就该被拒绝。 */
     CHECK(pf_session_create(NULL, &session) == PF_ERR_INVALID_ARGUMENT);
+    {
+        uint32_t kind = 0;
+        size_t out_size = 0;
+        CHECK(pf_session_agent_send(NULL, PF_AGENT_MSG_WS_JSON, NULL, 0) == PF_ERR_INVALID_ARGUMENT);
+        CHECK(pf_session_agent_recv(NULL, &kind, NULL, 0, &out_size) == PF_ERR_INVALID_ARGUMENT);
+    }
     CHECK(pf_session_create(&config, &session) == PF_ERR_INVALID_ARGUMENT); /* host 为空 */
     config.host = "test-host";
     CHECK(pf_session_create(&config, &session) == PF_ERR_INVALID_ARGUMENT); /* 没给设备 */
@@ -107,6 +116,7 @@ int main(void)
     _Static_assert(PF_DEFAULT_LOCAL_INPUT_HOLD_MS == 5000u, "default local input hold must be 5000ms");
     _Static_assert(PF_MAX_CURSOR_DIMENSION == 256u, "max cursor dimension must be 256");
     _Static_assert(PF_INPUT_BLOCK_LOCAL_USER != PF_INPUT_BLOCK_NONE, "local user block reason must be distinct");
+    _Static_assert(PF_INPUT_BLOCK_DESKTOP_INACCESSIBLE == 4, "desktop inaccessible block reason must be 4");
     CHECK(pf_session_last_error(NULL) != NULL);
     CHECK(pf_session_get_stats(NULL, &stats) == PF_ERR_INVALID_ARGUMENT);
     pf_session_destroy(NULL);

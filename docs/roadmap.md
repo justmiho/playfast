@@ -189,61 +189,33 @@ ctest --preset dev
 
 ### 打包发布
 
-打包脚本暂不入库，全文记在这里；产物统一放 `build\dist\`。
+Windows 统一打包与发布脚本已入库至 `packaging/windows/`（产物统一放 `build\dist\<版本>\`）：
 
-#### Windows 客户端便携包（`playfast-win64-<日期>.zip`）
+#### Windows 双形态主包 + 独立 AI/语音数据包（`packaging/windows/release_windows.ps1`）
 
-1. 清理编译：删掉 `build\dev-release` 下除 `vcpkg_installed` 以外的所有内容（保留它，免得 vcpkg 重新校验/安装依赖），然后按上面"构建和测试"进 MSVC 环境，跑 `cmake --preset dev-release`、`cmake --build --preset dev-release`、`ctest --preset dev-release`。
-2. 用下面的脚本组装并打 zip。**打包前先彻底退出从 `build\dist\playfast-win64-<当天日期>\` 里启动的 playfast（包括托盘），否则旧目录删不掉、脚本会中途失败。**
+一条命令支持两个核心能力：
+1. **打包到本地 `build\dist\<版本>\`**：从编译产物自动执行 `windeployqt`（保留 `--no-system-dxc-compiler` / `--no-system-d3d-compiler` / `--no-compiler-runtime` 裁剪）与 app-local VC143 CRT 组装，一次产出：
+   - **携带版主包**：`playfast-win64-<版本>-portable.zip`（纯净主体 + 32 KB `bridge\host_bridge.py`，无 `.playfast_manifest`，首次运行弹出权限引导并持久化记忆）
+   - **安装版主包**：`playfast-win64-<版本>-setup.exe`（基于原生 Win32/Direct2D 安装器 `installer/` 的 `playfast-setup` 目标，安装默认注册并启动 `PlayfastService`、写入 `.playfast_manifest` 并预建可写的 `%ProgramData%\playfast\packages`）
+   - **AI Core 数据包**：`playfast-ai-core-win64-<版本>.zip`（纯数据包：嵌入式 Python + 核心视觉/执行依赖 + `upstream/src`，剥离离线语音引擎）
+   - **离线语音数据包**：`playfast-voice-pack-win64-<版本>.zip`（纯数据包：`sherpa_onnx` 引擎 + 预置离线语音模型）
+   - **`manifest.json`**：记录各包文件名、字节大小与 SHA-256，供客户端「设置 → AI 助手」选源（GitHub 官方 / 国内镜像 / 自定义源）按需下载与校验。
+2. **发布到 GitHub Releases**：追加 `-Publish` 自动调用 `gh release create/upload` 将全套产物与 `manifest.json` 发布到 `justmiho/playfast`。
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-$root  = 'C:\lzy\playfast'
-$bin   = "$root\build\dev-release\bin"
-$dist  = "$root\build\dist"
-$name  = "playfast-win64-$(Get-Date -Format 'yyyyMMdd')"
-$stage = "$dist\$name"
-$zip   = "$dist\$name.zip"
+# 仅打包到本地 build\dist\0.1.0\
+.\packaging\windows\release_windows.ps1 -Version 0.1.0 -BuildDir build\dev-release
 
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-if (Test-Path $zip)   { Remove-Item $zip -Force }
-New-Item -ItemType Directory $stage | Out-Null
-
-# 1) 自己的二进制 + vcpkg 运行库（不带测试、开发工具和 pdb）
-$files = @('playfast.exe','playfast-server.exe','playfast_host.dll','playfast_service.dll','playfast_session.dll','playfast_ui.dll',
-           'avcodec-61.dll','avutil-59.dll','libcrypto-3-x64.dll','libssl-3-x64.dll','libvpl.dll',
-           'ngtcp2.dll','ngtcp2_crypto_ossl.dll','opus.dll','SDL3.dll')
-foreach ($f in $files) { Copy-Item "$bin\$f" $stage }
-# 以后 vcpkg 多出来的 DLL 也带上
-Get-ChildItem $bin -Filter *.dll | ? { -not (Test-Path "$stage\$($_.Name)") } | % { Write-Host "extra dll: $($_.Name)"; Copy-Item $_.FullName $stage }
-
-# 2) Qt 运行库
-& C:\Qt\6.12.1\msvc2022_64\bin\windeployqt.exe --release --qmldir "$root\app" --no-translations `
-    --no-system-d3d-compiler --no-system-dxc-compiler --no-opengl-sw --no-compiler-runtime `
-    --dir $stage "$stage\playfast_ui.dll" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
-
-# 3) MSVC 运行库（app-local，免装 VC++ 运行库）
-$vs  = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-$crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" -Directory | Sort-Object FullName -Descending | Select-Object -First 1
-Copy-Item "$($crt.FullName)\*.dll" $stage
-
-# 4) README 沿用上一版
-$prev = Get-ChildItem $dist -Directory -Filter 'playfast-win64-*' | ? { $_.Name -ne $name -and (Test-Path "$($_.FullName)\README.txt") } |
-        Sort-Object Name -Descending | Select-Object -First 1
-if ($prev) { Copy-Item "$($prev.FullName)\README.txt" $stage }
-
-# 5) 打 zip
-Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
-(Get-FileHash $zip -Algorithm SHA256).Hash
+# 打包并发布到 GitHub Releases（支持 -Draft / -Prerelease）
+.\packaging\windows\release_windows.ps1 -Version 0.1.0 -BuildDir build\dev-release -Publish
 ```
 
 要点：
 
 - `windeployqt` 必须带 `--no-system-dxc-compiler`。不带的话会从 Windows SDK 拷进 `dxcompiler.dll` / `dxil.dll`（约 20 MB），它们只在 Qt 走 D3D12 后端时才用；Qt Quick 在 Windows 上默认走 D3D11，`session` / `core` 的着色器都在构建期用 fxc 预编译。2026-12-08 实测运行中的 UI 进程和 host 进程都没有加载这两个 DLL。
 - `--no-system-d3d-compiler`：D3D11 运行时编着色器用的 `d3dcompiler_47.dll` 是 Windows 10+ 自带的，不用打包。
-- `--no-compiler-runtime` 加第 3 步：直接拷 VC143 CRT 的 DLL，而不是塞一个 `vc_redist.x64.exe`。
-- 2026-12-08 版：1398 个文件，zip 约 38 MB。
+- `--no-compiler-runtime` + app-local VC143 CRT：直接拷 VC143 CRT 的 DLL，而不是塞一个 `vc_redist.x64.exe`。
+- 主程序升级时，已按需下载的 `ai-core` / `voice-pack` 保存在共享数据包目录（安装版 `%ProgramData%\playfast\packages\`，携带版 `<exe_dir>\packages\`），原地复用免重下。
 
 #### Linux 服务器（`playfast-server-linux-x86_64|aarch64.tar.gz`）
 

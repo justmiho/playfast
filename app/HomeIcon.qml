@@ -40,6 +40,8 @@ Item {
             PathSvg {
                 path: {
                     switch (icon.normalizedGlyph) {
+                    case "assistant":
+                        return "M10 3 Q11 10 18 11 Q11 12 10 20 Q9 12 2 11 Q9 10 10 3Z M19 2V7 M16.5 4.5H21.5 M19 16V21 M16.5 18.5H21.5"
                     case "copy":
                         return "M10.5 8.5H18.5A2 2 0 0 1 20.5 10.5V18.5A2 2 0 0 1 18.5 20.5H10.5A2 2 0 0 1 8.5 18.5V10.5A2 2 0 0 1 10.5 8.5Z M5.5 15.5A2 2 0 0 1 3.5 13.5V5.5A2 2 0 0 1 5.5 3.5H13.5A2 2 0 0 1 15.5 5.5"
                     case "undo":

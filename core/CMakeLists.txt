@@ -96,6 +96,11 @@ add_library(playfast_net_common STATIC
     src/net/spake2.h
 )
 target_include_directories(playfast_net_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(TARGET playfast_agent)
+    # Keep the private QUIC headers consistent for both roles and protocol tests.
+    target_link_libraries(playfast_net_common PUBLIC playfast::agent)
+    target_compile_definitions(playfast_net_common PUBLIC PF_HAS_AGENT_SESSION=1)
+endif()
 target_link_libraries(playfast_net_common PUBLIC
     playfast::identity
     playfast::wan_proto

@@ -71,6 +71,7 @@ private:
 
     struct OnlineHost {
         std::string device_id;
+        uint64_t registration = 0;
         pf::net::WireEndpoint srflx{};
         std::vector<pf::net::WireEndpoint> lan_candidates;
         std::array<uint8_t, 32> cert_fingerprint{};
@@ -82,6 +83,10 @@ private:
     struct PendingOffer {
         uint64_t offer_id = 0;
         std::string host_device_id;
+        uint64_t registration = 0;
+        pf::net::WireEndpoint client{};
+        uint32_t request_id = 0;
+        bool notify_busy = false;
         uint32_t worker_index = 0;
         uint32_t slot_token24 = 0;
         uint64_t created_ms = 0;
@@ -108,6 +113,13 @@ private:
 
     struct CachedConnectGrant {
         uint64_t created_ms = 0;
+        uint64_t registration = 0;
+        uint32_t request_id = 0;
+        // Retain only request IDs and original creation times for superseded
+        // attempts, never their grants, candidates, nonces or bind keys.
+        std::vector<std::pair<uint32_t, uint64_t>> retired;
+        bool busy = false;
+        bool notify_busy = false;
         bool force_relay = false;
         pf::net::SignalSessionOffer offer{};
         pf::net::SignalConnectGrant grant{};
@@ -169,6 +181,7 @@ private:
     std::deque<std::pair<NonceKey, uint64_t>> recent_nonce_fifo_;
 
     uint64_t next_offer_id_ = 1;
+    uint64_t next_registration_ = 1;
     uint64_t last_cleanup_ms_ = 0;
     uint64_t last_registry_sweep_ms_ = 0;
     SignalingStats stats_{};

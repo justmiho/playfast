@@ -43,7 +43,13 @@ add_library(playfast_session SHARED
     ${shader_dir}/ayuv_ps.h
 )
 target_include_directories(playfast_session PRIVATE ${shader_dir})
-target_link_libraries(playfast_session PRIVATE playfast::session_core playfast::builtin_server SDL3::SDL3 d3d11 dxgi user32 gdi32 comctl32)
+target_link_libraries(playfast_session PRIVATE playfast::session_core playfast::builtin_server SDL3::SDL3 d3d11 dxgi user32 gdi32 comctl32 crypt32)
+if(MSVC AND PLAYFAST_BUILD_TESTS)
+    # SDL3's imported target may be scoped to this directory. Only dynamically
+    # linked builds expose individual capture/playback imports to the PE test.
+    get_target_property(_pf_sdl_type SDL3::SDL3 TYPE)
+    set_property(TARGET playfast_session PROPERTY PF_SDL_LINK_TYPE "${_pf_sdl_type}")
+endif()
 if(MSVC)
     target_link_libraries(playfast_session PRIVATE delayimp)
     target_link_options(playfast_session PRIVATE
@@ -52,6 +58,10 @@ if(MSVC)
     )
 endif()
 target_compile_definitions(playfast_session PRIVATE PF_SESSION_BUILDING)
+if(PLAYFAST_BUILD_MICROPHONE)
+    target_compile_definitions(playfast_session PRIVATE PF_VOICE_CAPTURE=1)
+    target_sources(playfast_session PRIVATE voice_capture.h)
+endif()
 set_target_properties(playfast_session PROPERTIES
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden

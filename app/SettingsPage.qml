@@ -16,18 +16,16 @@ FocusScope {
     readonly property string serviceInstallState: backend && backend.serviceInstallState ? String(backend.serviceInstallState) : "not_installed"
     readonly property bool serviceBusy: Boolean(backend && backend.serviceActionBusy)
     readonly property string serviceMessage: backend && backend.serviceActionMessage ? String(backend.serviceActionMessage) : ""
-    readonly property var tabs: showServiceTab
-        ? [
-            { id: "display", label: qsTr("显示"), glyph: "device" },
-            { id: "network", label: qsTr("网络"), glyph: "network" },
-            { id: "service", label: qsTr("系统服务"), glyph: "shield" },
-            { id: "about", label: qsTr("关于"), glyph: "info" }
-        ]
-        : [
-            { id: "display", label: qsTr("显示"), glyph: "device" },
-            { id: "network", label: qsTr("网络"), glyph: "network" },
-            { id: "about", label: qsTr("关于"), glyph: "info" }
-        ]
+    readonly property bool showAgentTab: Boolean(backend && backend.agentSupported)
+    readonly property var tabs: {
+        const items = [{ id: "display", label: qsTr("显示"), glyph: "device" },
+                       { id: "network", label: qsTr("网络"), glyph: "network" }]
+        if (showAgentTab) items.push({ id: "agent", label: qsTr("AI 助手"), glyph: "assistant" })
+        if (showServiceTab) items.push({ id: "service", label: qsTr("系统服务"), glyph: "shield" })
+        items.push({ id: "about", label: qsTr("关于"), glyph: "info" })
+        return items
+    }
+    onCurrentTabChanged: contentScroll.contentY = 0
 
     property bool serverKeyVisible: false
     property bool qtLicenseExpanded: false
@@ -824,6 +822,14 @@ FocusScope {
                         height: 1
                         color: page.line
                     }
+                }
+
+                Loader {
+                    objectName: "settingsPanel-agent"
+                    active: page.showAgentTab && page.currentTab === "agent"
+                    visible: active
+                    Layout.fillWidth: true
+                    sourceComponent: AgentSettingsPanel { theme: page; backend: page.backend }
                 }
 
                 // “系统服务” Tab 内容（Windows SYSTEM 后台被控服务）

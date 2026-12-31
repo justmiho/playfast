@@ -65,7 +65,7 @@ public:
     // 若发现新地址或地址变更，out_changed 置为 true。
     bool on_datagram(const Endpoint &from, const uint8_t *data, size_t size, int64_t now_us, bool &out_changed);
 
-    // 返回去重后的 STUN 公网反射候选（按优先顺序/最快响应排序，最多保留 2 个不同公网 IP）。
+    // 返回去重后的 STUN 公网反射候选（按优先顺序/最快响应排序，最多保留 4 个不同公网 IP 以覆盖多 WAN 出口）。
     const std::vector<WireEndpoint> &candidates() const { return discovered_; }
 
 private:
@@ -86,6 +86,7 @@ private:
 
     Mode mode_ = Mode::client;
     bool enabled_ = false;
+    bool dns_pending_ = false;
     bool use_custom_servers_ = false;
     std::string custom_spec_;
 

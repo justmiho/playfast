@@ -846,6 +846,69 @@ void test_stun_gatherer_and_connector_flow()
         CHECK(is_public_ipv4(decoded_hello.lan_candidates[1].addr_be));
     }
 
+    // 4. 多 WAN / ECMP 双公网出口验证：首个 STUN 在 5 ms 快速返回 WAN #2，第二个 STUN 在 45 ms 返回 WAN #1，
+    //    第 3 个慢节点未回包时，60 ms 宽限期能完整收齐两个不同公网 IP 后再发出 CONNECT_REQ，确保对端同时向双 WAN 打洞！
+    UdpSocket mw_stun_fast, mw_stun_second, mw_stun_slow, mw_client_sock, mw_srv_sink;
+    CHECK(mw_stun_fast.open("127.0.0.1", 0, err));
+    CHECK(mw_stun_second.open("127.0.0.1", 0, err));
+    CHECK(mw_stun_slow.open("127.0.0.1", 0, err));
+    CHECK(mw_client_sock.open("127.0.0.1", 0, err));
+    CHECK(mw_srv_sink.open("127.0.0.1", 0, err));
+    const std::string mw_env = to_string(mw_stun_fast.local_endpoint()) + ","
+        + to_string(mw_stun_second.local_endpoint()) + "," + to_string(mw_stun_slow.local_endpoint());
+    set_test_env("PF_STUN_SERVERS", mw_env.c_str());
+
+    ClientWanConnector mw_conn;
+    CHECK(mw_conn.init(to_string(mw_srv_sink.local_endpoint()), kTestServerKey, "123456789", mw_client_sock.port(),
+                       false, err));
+    mw_conn.start_attempt(4000000, mw_client_sock);
+    CHECK(mw_conn.state() == ClientWanConnector::State::gathering_stun);
+
+    // T=+5ms WAN #2 先回包；此时还有未响应的探测，应继续在 60ms 宽限窗口内等待 WAN #1。
+    CHECK(mw_stun_fast.receive(buf, sizeof(buf), 500, &from) == static_cast<int>(kStunHeaderSize));
+    const auto mw_r1 = build_mock_stun_response(buf, WireEndpoint{0x3D9D1015u, 47994u}, true); // 61.157.16.21:47994
+    CHECK(mw_stun_fast.send_to(from, mw_r1.data(), mw_r1.size()));
+    {
+        const int rn = mw_client_sock.receive(buf, sizeof(buf), 500, &from);
+        CHECK(rn > 0);
+        const uint8_t *inner = nullptr;
+        size_t inner_sz = 0;
+        CHECK(mw_conn.on_datagram(from, buf, static_cast<size_t>(rn), 4005000, mw_client_sock, inner, inner_sz)
+              == ClientWanConnector::InboundAction::consumed);
+    }
+    mw_conn.tick(4035000, mw_client_sock); // +30ms after first reply (< 60ms grace): 仍在等待第二个出口
+    CHECK(mw_conn.state() == ClientWanConnector::State::gathering_stun);
+
+    // T=+45ms WAN #1 回包（182.150.55.151:47994），双公网出口均被收录！
+    CHECK(mw_stun_second.receive(buf, sizeof(buf), 500, &from) == static_cast<int>(kStunHeaderSize));
+    const auto mw_r2 = build_mock_stun_response(buf, WireEndpoint{0xB6963797u, 47994u}, true); // 182.150.55.151:47994
+    CHECK(mw_stun_second.send_to(from, mw_r2.data(), mw_r2.size()));
+    {
+        const int rn = mw_client_sock.receive(buf, sizeof(buf), 500, &from);
+        CHECK(rn > 0);
+        const uint8_t *inner = nullptr;
+        size_t inner_sz = 0;
+        CHECK(mw_conn.on_datagram(from, buf, static_cast<size_t>(rn), 4045000, mw_client_sock, inner, inner_sz)
+              == ClientWanConnector::InboundAction::consumed);
+    }
+    CHECK(mw_conn.stun_candidates().size() == 2);
+
+    // T=+66ms 宽限期满，发出携带双 WAN 公网地址的 client_connect_req！
+    mw_conn.tick(4066000, mw_client_sock);
+    CHECK(mw_conn.state() == ClientWanConnector::State::requesting_grant);
+    {
+        const int msn = mw_srv_sink.receive(buf, sizeof(buf), 500, &from);
+        CHECK(msn > 0);
+        CHECK(open_signal_frame(buf, static_cast<size_t>(msn), auth.client_to_server, sh, sbody));
+        SignalClientConnectReq mw_req{};
+        CHECK(decode_client_connect_req(sbody.data(), sbody.size(), mw_req));
+        CHECK(mw_req.client_lan_candidates.size() >= 2);
+        if (mw_req.client_lan_candidates.size() >= 2) {
+            CHECK(mw_req.client_lan_candidates[0] == (WireEndpoint{0x3D9D1015u, 47994u}));
+            CHECK(mw_req.client_lan_candidates[1] == (WireEndpoint{0xB6963797u, 47994u}));
+        }
+    }
+
     set_test_env("PF_STUN_SERVERS", "");
 }
 

@@ -99,6 +99,7 @@ LocalInputKind classify_raw_input(const RAWINPUT &raw, RawMouseBaseline &baselin
         if (kb.VKey == 0xFF) {
             return LocalInputKind::none;
         }
+        if (kb.VKey == VK_PAUSE && !(kb.Flags & RI_KEY_BREAK)) return LocalInputKind::local_pause;
         return LocalInputKind::discrete;
     }
 

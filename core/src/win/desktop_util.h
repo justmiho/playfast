@@ -48,4 +48,35 @@ bool is_window_elevated_above_self(HWND hwnd);
 // 判断当前活动输入桌面或当前前台窗口是否因 Windows UIPI / 安全桌面隔离而无法由本进程调用 SendInput 注入输入。
 bool is_foreground_uipi_blocked();
 
+// 远程会话连入或桌面暂不可访问时唤醒息屏显示器，并在无密码保护的屏保桌面（Screen-saver）下自动退出屏保。
+void wake_display_for_remote_session();
+
+// 远程会话活跃期在持久线程（如采集线程）保持显示器常亮并阻止系统进入息屏或屏保；析构或 release() 时恢复默认策略。
+class DisplayAwakeGuard {
+public:
+    DisplayAwakeGuard() = default;
+    ~DisplayAwakeGuard() { release(); }
+    DisplayAwakeGuard(const DisplayAwakeGuard &) = delete;
+    DisplayAwakeGuard &operator=(const DisplayAwakeGuard &) = delete;
+
+    void acquire()
+    {
+        if (!active_) {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            active_ = true;
+        }
+    }
+
+    void release()
+    {
+        if (active_) {
+            SetThreadExecutionState(ES_CONTINUOUS);
+            active_ = false;
+        }
+    }
+
+private:
+    bool active_ = false;
+};
+
 } // namespace pf::win

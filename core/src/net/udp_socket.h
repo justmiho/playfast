@@ -34,6 +34,9 @@ std::string to_string(const Endpoint &endpoint); // "192.168.1.5:36880"
 // 文本里没写端口时用 default_port。会阻塞（名字要查 DNS）。
 bool resolve(const std::string &host, uint16_t default_port, Endpoint &out, std::string &error);
 
+// 解析主机名对应的全部去重 IPv4 地址（多 A 记录用于双 WAN / ECMP 多出口 STUN 探测）。
+bool resolve_all(const std::string &host, uint16_t default_port, std::vector<Endpoint> &out, std::string &error);
+
 class UdpSocket {
 public:
     UdpSocket() = default;

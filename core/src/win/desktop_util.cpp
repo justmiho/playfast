@@ -1,6 +1,8 @@
 #include "desktop_util.h"
 
 #include <cstring>
+#include <thread>
+#include <vector>
 
 namespace pf::win {
 
@@ -272,6 +274,122 @@ bool is_foreground_uipi_blocked()
     }
     const HWND fg = GetForegroundWindow();
     return fg != nullptr && is_window_elevated_above_self(fg);
+}
+
+namespace {
+
+BOOL CALLBACK close_screensaver_window_proc(HWND hwnd, LPARAM lparam)
+{
+    auto *wpe_pids = reinterpret_cast<std::vector<DWORD> *>(lparam);
+    wchar_t cls[128] = {};
+    if (GetClassNameW(hwnd, cls, static_cast<int>(sizeof(cls) / sizeof(cls[0]))) > 0) {
+        if (_wcsicmp(cls, L"IME") == 0 || _wcsicmp(cls, L"MSCTFIME UI") == 0) {
+            return TRUE;
+        }
+        if (wpe_pids != nullptr && wcsstr(cls, L"WPEEventWindowSC") != nullptr) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != 0) wpe_pids->push_back(pid);
+        }
+    }
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    return TRUE;
+}
+
+bool ends_with_icase(const wchar_t *s, const wchar_t *suffix)
+{
+    const size_t slen = wcslen(s);
+    const size_t suflen = wcslen(suffix);
+    return slen >= suflen && _wcsicmp(s + (slen - suflen), suffix) == 0;
+}
+
+void dismiss_unsecured_screensaver_desktop()
+{
+    BOOL is_secure = FALSE;
+    if (SystemParametersInfoW(SPI_GETSCREENSAVESECURE, 0, &is_secure, 0) && is_secure != FALSE) {
+        return; // 带密码保护的屏保属于锁屏安全策略，绝不强行关闭（由 SYSTEM 服务切入登录桌面解锁）。
+    }
+
+    // 在独立短生命周期线程上切入 Screen-saver 桌面发送输入与关闭消息，不污染采集/控制主线程的桌面绑定。
+    std::thread([] {
+        HDESK saver = OpenDesktopW(L"Screen-saver", 0, FALSE,
+                                   DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE
+                                       | DESKTOP_JOURNALPLAYBACK | DESKTOP_SWITCHDESKTOP);
+        if (saver == nullptr) {
+            saver = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE);
+        }
+        std::vector<DWORD> wpe_pids;
+        if (saver != nullptr) {
+            if (SetThreadDesktop(saver)) {
+                INPUT moves[2] = {};
+                moves[0].type = INPUT_MOUSE;
+                moves[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+                moves[0].mi.dx = 1;
+                moves[0].mi.dy = 0;
+                moves[1].type = INPUT_MOUSE;
+                moves[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+                moves[1].mi.dx = -1;
+                moves[1].mi.dy = 0;
+                SendInput(2, moves, sizeof(INPUT));
+            }
+            EnumDesktopWindows(saver, &close_screensaver_window_proc, reinterpret_cast<LPARAM>(&wpe_pids));
+            CloseDesktop(saver);
+        }
+
+        Sleep(120);
+        if (_stricmp(current_input_desktop_name().c_str(), "Screen-saver") != 0) {
+            return;
+        }
+
+        // 若无密码屏保进程（如 *.scr 或 Wallpaper Engine 屏保桥接窗口宿主）未响应 WM_CLOSE 仍占用 Screen-saver 桌面，安全清理屏保宿主。
+        for (DWORD pid : wpe_pids) {
+            if (HANDLE proc = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                TerminateProcess(proc, 0);
+                CloseHandle(proc);
+            }
+        }
+        HDESK check = OpenDesktopW(L"Screen-saver", 0, FALSE, DESKTOP_ENUMERATE | DESKTOP_READOBJECTS);
+        if (check != nullptr) {
+            EnumDesktopWindows(
+                check,
+                [](HWND hwnd, LPARAM) -> BOOL {
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(hwnd, &pid);
+                    if (pid != 0 && pid != GetCurrentProcessId()) {
+                        if (HANDLE proc = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                            wchar_t path[MAX_PATH] = {};
+                            DWORD sz = MAX_PATH;
+                            if (QueryFullProcessImageNameW(proc, 0, path, &sz) && ends_with_icase(path, L".scr")) {
+                                TerminateProcess(proc, 0);
+                            }
+                            CloseHandle(proc);
+                        }
+                    }
+                    return TRUE;
+                },
+                0);
+            CloseDesktop(check);
+        }
+    }).join();
+}
+
+} // namespace
+
+void wake_display_for_remote_session()
+{
+    SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+
+    // 零位移鼠标唤醒事件：点亮 DPMS 休眠显示器并重置系统屏保空闲计时，不改变当前光标像素坐标。
+    INPUT wake{};
+    wake.type = INPUT_MOUSE;
+    wake.mi.dwFlags = MOUSEEVENTF_MOVE;
+    wake.mi.dx = 0;
+    wake.mi.dy = 0;
+    SendInput(1, &wake, sizeof(wake));
+
+    if (_stricmp(current_input_desktop_name().c_str(), "Screen-saver") == 0) {
+        dismiss_unsecured_screensaver_desktop();
+    }
 }
 
 } // namespace pf::win

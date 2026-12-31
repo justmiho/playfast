@@ -340,6 +340,18 @@ void test_lru_sync_and_wire_protocol()
         CHECK(uipi_dec.remote_blocked == true);
         CHECK(uipi_dec.reason == pf::net::InputBlockReason::uipi_elevated);
         CHECK(uipi_dec.remaining_ms == 0);
+
+        pf::net::InputStateMsg inacc_st{};
+        inacc_st.remote_blocked = true;
+        inacc_st.reason = pf::net::InputBlockReason::desktop_inaccessible;
+        inacc_st.remaining_ms = 0;
+        const std::vector<uint8_t> inacc_framed = pf::net::encode_input_state(inacc_st);
+        pf::net::InputStateMsg inacc_dec{};
+        CHECK(pf::net::decode_input_state(inacc_framed.data() + pf::net::kControlFrameHeaderSize,
+                                          inacc_framed.size() - pf::net::kControlFrameHeaderSize, inacc_dec));
+        CHECK(inacc_dec.remote_blocked == true);
+        CHECK(inacc_dec.reason == pf::net::InputBlockReason::desktop_inaccessible);
+        CHECK(inacc_dec.remaining_ms == 0);
     }
 }
 

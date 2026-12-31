@@ -1,0 +1,204 @@
+import QtQuick
+import QtQuick.Controls
+
+// Click-through full-viewport overlay for upstream MiniSkydive ink annotations,
+// Virtual AI Cursor, click ripples, and bottom reply captions.
+Window {
+    id: overlay
+    objectName: "agentOverlayWindow"
+    required property var agent
+    required property bool darkMode
+
+    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+    color: "transparent"
+
+    readonly property bool hasVisuals: Boolean(
+        agent && (
+            agent.inkItems.length > 0
+            || agent.cursorVisible
+            || agent.ripples.length > 0
+            || agent.captionText.length > 0
+        )
+    )
+
+    // Ink & Ripple Canvas
+    Canvas {
+        id: inkCanvas
+        anchors.fill: parent
+        onPaint: {
+            const ctx = getContext("2d")
+            ctx.clearRect(0, 0, width, height)
+            if (!overlay.agent) return
+
+            const now = Date.now()
+            const items = overlay.agent.inkItems || []
+            for (let i = 0; i < items.length; ++i) {
+                const it = items[i]
+                const rem = (it.expiresAt || 0) - now
+                if (rem <= 0) continue
+                const alpha = Math.min(1.0, rem / 800.0)
+                const shape = it.shape || "pen"
+                const col = it.color || "#38BDF8"
+                const pts = it.points || []
+
+                ctx.save()
+                ctx.globalAlpha = shape === "marker" ? alpha * 0.45 : alpha
+                ctx.strokeStyle = col
+                ctx.fillStyle = col
+                ctx.lineCap = "round"
+                ctx.lineJoin = "round"
+                ctx.lineWidth = shape === "marker" ? Math.max(12, it.width || 16) : Math.max(3, it.width || 4)
+
+                if ((shape === "pen" || shape === "marker" || shape === "stroke") && pts.length >= 2) {
+                    ctx.beginPath()
+                    ctx.moveTo(pts[0].x * width, pts[0].y * height)
+                    for (let j = 1; j < pts.length; ++j) {
+                        ctx.lineTo(pts[j].x * width, pts[j].y * height)
+                    }
+                    ctx.stroke()
+                } else if ((shape === "rect" || shape === "box") && pts.length >= 2) {
+                    const x0 = pts[0].x * width, y0 = pts[0].y * height
+                    const x1 = pts[1].x * width, y1 = pts[1].y * height
+                    ctx.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0))
+                } else if ((shape === "circle" || shape === "ellipse") && pts.length >= 2) {
+                    const x0 = pts[0].x * width, y0 = pts[0].y * height
+                    const x1 = pts[1].x * width, y1 = pts[1].y * height
+                    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2
+                    const rx = Math.max(4, Math.abs(x1 - x0) / 2), ry = Math.max(4, Math.abs(y1 - y0) / 2)
+                    ctx.beginPath()
+                    ctx.ellipse(cx - rx, cy - ry, rx * 2, ry * 2)
+                    ctx.stroke()
+                } else if (shape === "arrow" && pts.length >= 2) {
+                    const x0 = pts[0].x * width, y0 = pts[0].y * height
+                    const x1 = pts[pts.length - 1].x * width, y1 = pts[pts.length - 1].y * height
+                    ctx.beginPath()
+                    ctx.moveTo(x0, y0)
+                    ctx.lineTo(x1, y1)
+                    ctx.stroke()
+                    const ang = Math.atan2(y1 - y0, x1 - x0)
+                    const head = 14
+                    ctx.beginPath()
+                    ctx.moveTo(x1, y1)
+                    ctx.lineTo(x1 - head * Math.cos(ang - 0.45), y1 - head * Math.sin(ang - 0.45))
+                    ctx.moveTo(x1, y1)
+                    ctx.lineTo(x1 - head * Math.cos(ang + 0.45), y1 - head * Math.sin(ang + 0.45))
+                    ctx.stroke()
+                } else if (shape === "label" && it.text) {
+                    const lx = (it.nx !== undefined ? it.nx : 0.5) * width
+                    const ly = (it.ny !== undefined ? it.ny : 0.5) * height
+                    ctx.font = "600 14px 'Segoe UI', 'Microsoft YaHei UI', sans-serif"
+                    const tw = ctx.measureText(it.text).width
+                    ctx.fillStyle = "rgba(20, 24, 34, 0.86)"
+                    ctx.fillRect(lx - 8, ly - 18, tw + 16, 26)
+                    ctx.fillStyle = col
+                    ctx.fillText(it.text, lx, ly)
+                }
+                ctx.restore()
+            }
+
+            // Click ripples
+            const rips = overlay.agent.ripples || []
+            for (let i = 0; i < rips.length; ++i) {
+                const r = rips[i]
+                const prog = Math.max(0, Math.min(1, (now - (r.startedAt || now)) / 650.0))
+                const rx = (r.nx || 0.5) * width
+                const ry = (r.ny || 0.5) * height
+                ctx.save()
+                ctx.globalAlpha = 1.0 - prog
+                ctx.strokeStyle = "#38BDF8"
+                ctx.lineWidth = 3
+                ctx.beginPath()
+                ctx.arc(rx, ry, 8 + prog * 30, 0, Math.PI * 2)
+                ctx.stroke()
+                ctx.restore()
+            }
+        }
+    }
+
+    Timer {
+        interval: 33
+        repeat: true
+        running: overlay.visible && Boolean(overlay.agent && (overlay.agent.inkItems.length > 0 || overlay.agent.ripples.length > 0))
+        onTriggered: inkCanvas.requestPaint()
+    }
+
+    Connections {
+        target: overlay.agent
+        function onOverlayChanged() { inkCanvas.requestPaint() }
+    }
+
+    // Virtual AI Cursor (smoothly animated)
+    Item {
+        id: virtualCursorItem
+        visible: Boolean(overlay.agent && overlay.agent.cursorVisible)
+        x: (overlay.agent ? overlay.agent.cursorNx : 0.5) * overlay.width
+        y: (overlay.agent ? overlay.agent.cursorNy : 0.5) * overlay.height
+        Behavior on x { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+        Behavior on y { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+
+        Rectangle {
+            width: 24; height: 24; radius: 12
+            x: -12; y: -12
+            color: Qt.alpha("#38BDF8", 0.25)
+            border.width: 2
+            border.color: "#38BDF8"
+        }
+        Rectangle {
+            width: 8; height: 8; radius: 4
+            x: -4; y: -4
+            color: "#FFFFFF"
+        }
+        Rectangle {
+            visible: Boolean(overlay.agent && overlay.agent.cursorVerb.length > 0)
+            x: 12; y: 10
+            radius: 8
+            implicitHeight: 20
+            implicitWidth: verbLbl.implicitWidth + 12
+            color: "#E0161B24"
+            border.width: 1
+            border.color: "#38BDF8"
+            Label {
+                id: verbLbl
+                anchors.centerIn: parent
+                text: overlay.agent ? overlay.agent.cursorVerb : ""
+                color: "#E0F2FE"
+                font.pixelSize: 11
+                font.weight: Font.DemiBold
+            }
+        }
+    }
+
+    // Bottom Reply Caption Pill (upstream-faithful translucent caption)
+    Rectangle {
+        visible: Boolean(overlay.agent && overlay.agent.captionText.length > 0)
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 92
+        radius: 20
+        width: Math.min(overlay.width - 64, capRow.implicitWidth + 32)
+        height: capRow.implicitHeight + 20
+        color: overlay.darkMode ? "#CC14161B" : "#E8FCFEFF"
+        border.width: 1
+        border.color: overlay.darkMode ? "#495064" : "#D9E3F1"
+
+        Row {
+            id: capRow
+            anchors.centerIn: parent
+            spacing: 10
+            Label {
+                text: "◉"
+                color: overlay.darkMode ? "#64F0FF" : "#067CA6"
+                font.pixelSize: 15
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Label {
+                width: Math.min(500, overlay.width - 120, implicitWidth)
+                text: overlay.agent ? overlay.agent.captionText : ""
+                textFormat: Text.PlainText
+                color: overlay.darkMode ? "#FFFFFF" : "#293F59"
+                font.pixelSize: 15
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+}

@@ -24,17 +24,39 @@ ApplicationWindow {
     }
 
     property bool settingsOpen: false
+    property string settingsInitialTab: "display"
+    property bool agentHistoryOpen: false
     property string activeTab: "home"
     property bool wasMaximizedBeforeFullscreen: false
     property bool fullscreenToolbarShown: false
     property bool quitting: false
     property bool closeRemoteConfirmOpen: false
     readonly property bool isRemotePage: !root.settingsOpen && root.activeTab === "remote" && launcher.hasActiveSession
+    readonly property bool agentBarOpen: Boolean(launcher.agent && launcher.agent.barVisible)
     readonly property bool remoteFullscreen: root.isRemotePage
         && (root.visibility === Window.FullScreen || windowChrome.fullscreen)
     readonly property bool remoteToolbarPopupOpen: remoteToolbarLoader.item ? remoteToolbarLoader.item.popupOpen : false
     readonly property bool fullscreenToolbarPopupOpen: fullscreenToolbarLoader.item ? fullscreenToolbarLoader.item.toolbarPopupOpen : false
     SystemPalette { id: systemColors; colorGroup: SystemPalette.Active }
+
+    function toggleAgentBar() {
+        if (!launcher.agentSupported || !launcher.agent) return
+        if (!launcher.agent.barVisible) {
+            launcher.agent.barVisible = true
+            Qt.callLater(() => {
+                if (agentFloatingLoader.item) agentFloatingLoader.item.focusInput()
+            })
+        } else {
+            launcher.agent.barVisible = false
+            Qt.callLater(launcher.focusRemoteSession)
+        }
+    }
+
+    function openAgentSettings() {
+        root.settingsInitialTab = "agent"
+        root.settingsOpen = true
+        if (settingsPageLoader.item) settingsPageLoader.item.currentTab = "agent"
+    }
 
     function closeRemoteToolbarPopups() {
         if (remoteToolbarLoader.item)
@@ -261,6 +283,7 @@ ApplicationWindow {
             postSessionReclaimTimer.restart()
         }
         onToggleFullscreenRequested: root.toggleRemoteFullscreen()
+        onOpenAgentRequested: root.toggleAgentBar()
         onRemoteSessionChanged: {
             if (launcher.remoteMouseLocked && root.fullscreenToolbarShown) {
                 root.closeFullscreenToolbarPopups()
@@ -368,6 +391,7 @@ ApplicationWindow {
                         canRestoreDirect: launcher.remoteCanRestoreDirect
                         connectionSwitching: launcher.remoteConnectionSwitching
                         connectionSwitchTarget: launcher.remoteConnectionSwitchTarget
+                        agentReady: launcher.agentSupported && launcher.remoteFrameReady && Boolean(launcher.agent && launcher.agent.hostAvailable)
                         fullscreen: true
 
                         Behavior on y {
@@ -409,8 +433,95 @@ ApplicationWindow {
                         onRestoreDirectRequested: launcher.restoreRemoteDirect()
                         onOneToOneRequested: root.requestRemoteOneToOne()
                         onFullscreenToggleRequested: root.toggleRemoteFullscreen()
+                        onAgentRequested: root.toggleAgentBar()
                     }
                 }
+            }
+        }
+    }
+
+    // MiniSkydive 同源透明叠加层（屏幕标注 ink / 虚拟 AI 光标 / 点击波纹 / 底部字幕，完全点击穿透）
+    Loader {
+        id: agentOverlayLoader
+        active: launcher.agentSupported && root.isRemotePage && launcher.remoteViewportVisible
+            && Boolean(launcher.agent && (launcher.agent.inkItems.length > 0 || launcher.agent.cursorVisible
+                                          || launcher.agent.ripples.length > 0 || launcher.agent.captionText.length > 0))
+        sourceComponent: Component {
+            AgentOverlayWindow {
+                id: agentOverlayWin
+                transientParent: root
+                agent: launcher.agent
+                darkMode: root.isDarkMode
+                visible: true
+
+                readonly property int viewportInset: (windowChrome.maximized || root.remoteFullscreen || root.visibility === Window.FullScreen) ? 0 : 4
+                readonly property point viewportOrigin: remoteViewport.mapToItem(root.contentItem, 0, 0)
+                readonly property real hostW: Math.max(1, remoteViewport.width - viewportInset * 2)
+                readonly property real hostH: Math.max(1, remoteViewport.height - viewportInset)
+                readonly property rect fittedVideoRect: {
+                    const fw = launcher.remoteVideoWidth
+                    const fh = launcher.remoteVideoHeight
+                    if (fw <= 0 || fh <= 0) {
+                        return Qt.rect(0, 0, hostW, hostH)
+                    }
+                    const scale = Math.min(hostW / fw, hostH / fh)
+                    let vw = fw * scale
+                    let vh = fh * scale
+                    if (fw <= hostW && fh <= hostH && Math.abs(vw - fw) <= 2 && Math.abs(vh - fh) <= 2) {
+                        vw = fw
+                        vh = fh
+                    } else {
+                        vw = Math.round(vw)
+                        vh = Math.round(vh)
+                    }
+                    vw = Math.max(1, vw)
+                    vh = Math.max(1, vh)
+                    const ox = Math.floor((hostW - vw) * 0.5)
+                    const oy = Math.floor((hostH - vh) * 0.5)
+                    return Qt.rect(ox, oy, vw, vh)
+                }
+
+                x: root.x + Math.round(viewportOrigin.x + viewportInset + fittedVideoRect.x)
+                y: root.y + Math.round(viewportOrigin.y + fittedVideoRect.y)
+                width: Math.max(1, Math.round(fittedVideoRect.width))
+                height: Math.max(1, Math.round(fittedVideoRect.height))
+            }
+        }
+    }
+
+    // MiniSkydive 同源底部悬浮条 + 快捷抽屉 + 回复卡片
+    Loader {
+        id: agentFloatingLoader
+        active: launcher.agentSupported && root.isRemotePage && launcher.remoteViewportVisible && root.agentBarOpen
+        sourceComponent: Component {
+            AgentFloatingWindow {
+                transientParent: root
+                agent: launcher.agent
+                darkMode: root.isDarkMode
+                accent: root.accentColor
+                quitting: root.quitting
+                visible: true
+                onOpenSettingsRequested: root.openAgentSettings()
+                onOpenHistoryRequested: root.agentHistoryOpen = true
+                onDismissRequested: {
+                    if (launcher.agent) launcher.agent.barVisible = false
+                    Qt.callLater(launcher.focusRemoteSession)
+                }
+            }
+        }
+    }
+
+    // MiniSkydive 完整任务历史窗口
+    Loader {
+        id: agentHistoryLoader
+        active: launcher.agentSupported && root.agentHistoryOpen
+        sourceComponent: Component {
+            AgentHistoryWindow {
+                transientParent: root
+                agent: launcher.agent
+                darkMode: root.isDarkMode
+                visible: true
+                onClosing: root.agentHistoryOpen = false
             }
         }
     }
@@ -652,6 +763,7 @@ ApplicationWindow {
                     canRestoreDirect: launcher.remoteCanRestoreDirect
                     connectionSwitching: launcher.remoteConnectionSwitching
                     connectionSwitchTarget: launcher.remoteConnectionSwitchTarget
+                    agentReady: launcher.agentSupported && launcher.remoteFrameReady && Boolean(launcher.agent && launcher.agent.hostAvailable)
                     fullscreen: root.remoteFullscreen
 
                     onPopupOpenChanged: {
@@ -676,6 +788,7 @@ ApplicationWindow {
                     onRestoreDirectRequested: launcher.restoreRemoteDirect()
                     onOneToOneRequested: root.requestRemoteOneToOne()
                     onFullscreenToggleRequested: root.toggleRemoteFullscreen()
+                    onAgentRequested: root.toggleAgentBar()
                 }
             }
         }
@@ -713,8 +826,10 @@ ApplicationWindow {
                         backend: launcher
                         darkMode: root.isDarkMode
                         accent: root.accentColor
+                        currentTab: root.settingsInitialTab
                         onBackRequested: {
                             root.settingsOpen = false
+                            root.settingsInitialTab = "display"
                             if (root.activeTab === "remote" && launcher.hasActiveSession) {
                                 Qt.callLater(remoteViewport.syncRect)
                                 launcher.focusRemoteSession()
@@ -784,6 +899,10 @@ ApplicationWindow {
                     Text {
                         objectName: "remoteConnectingStatus"
                         Layout.alignment: Qt.AlignHCenter
+                        Layout.maximumWidth: 460
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        lineHeight: 1.35
                         text: launcher.remoteSessionStatus.length ? launcher.remoteSessionStatus : qsTr("正在连接…")
                         color: "#a7a9b4"
                         font.pixelSize: 13
@@ -817,6 +936,34 @@ ApplicationWindow {
                         onClicked: launcher.closeRemoteSession()
                     }
                 }
+            }
+        }
+    }
+
+    // 绿色便携版首次启动权限引导（安装版已默认注册 SYSTEM 服务，不会弹出；选择后持久化不再重复打扰）
+    Loader {
+        id: serviceGuideLoader
+        objectName: "serviceGuideLoader"
+        anchors.fill: parent
+        z: 50
+        active: launcher.serviceOnboardingVisible
+            && !root.settingsOpen
+            && !root.closeRemoteConfirmOpen
+            && !root.isRemotePage
+        sourceComponent: Component {
+            ServiceGuideDialog {
+                id: serviceGuideDialog
+                objectName: "serviceGuideDialog"
+                anchors.fill: parent
+                darkMode: root.isDarkMode
+                accent: root.accentColor
+                serviceInstallState: launcher.serviceInstallState
+                serviceActionBusy: launcher.serviceActionBusy
+                serviceActionMessage: launcher.serviceActionMessage
+                cornerRounded: !(windowChrome.maximized || root.remoteFullscreen || root.visibility === Window.FullScreen)
+                onAcceptRequested: launcher.acceptServiceOnboarding()
+                onDismissRequested: launcher.dismissServiceOnboarding()
+                Component.onCompleted: Qt.callLater(focusDefaultAction)
             }
         }
     }

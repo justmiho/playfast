@@ -59,6 +59,7 @@ if(EXISTS "${STAGE_DIR}/playfast_ui.dll")
         --no-compiler-runtime
         --no-opengl-sw
         --no-system-d3d-compiler
+        --no-system-dxc-compiler
     )
     if(DEFINED QML_SOURCE_DIR AND EXISTS "${QML_SOURCE_DIR}")
         list(APPEND _windeploy_cmd --qmldir "${QML_SOURCE_DIR}")
@@ -78,6 +79,12 @@ if(EXISTS "${STAGE_DIR}/playfast_ui.dll")
     if(EXISTS "${STAGE_DIR}/qmltooling")
         file(REMOVE_RECURSE "${STAGE_DIR}/qmltooling")
     endif()
+endif()
+
+# 3.5. 随主包内置 32 KB MiniSkydive 桥接脚本（与宿主管道协议版本严格同步，AI Core 数据包按需单独下载）
+if(DEFINED SOURCE_ROOT AND EXISTS "${SOURCE_ROOT}/integrations/miniskydive/host_bridge.py")
+    file(MAKE_DIRECTORY "${STAGE_DIR}/bridge")
+    file(COPY "${SOURCE_ROOT}/integrations/miniskydive/host_bridge.py" DESTINATION "${STAGE_DIR}/bridge")
 endif()
 
 # 4. 写入 LGPLv3 开源合规声明（安装后用户可在目录中直接查看，且所有 Qt 库均保持独立 DLL 可替换）

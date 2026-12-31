@@ -380,8 +380,9 @@ std::string to_string(const Endpoint &endpoint)
     return std::string(text) + ":" + std::to_string(ntohs(endpoint.port));
 }
 
-bool resolve(const std::string &host, uint16_t default_port, Endpoint &out, std::string &error)
+bool resolve_all(const std::string &host, uint16_t default_port, std::vector<Endpoint> &out, std::string &error)
 {
+    out.clear();
     if (!ensure_winsock(error)) {
         return false;
     }
@@ -413,9 +414,43 @@ bool resolve(const std::string &host, uint16_t default_port, Endpoint &out, std:
         error = "cannot resolve \"" + name + "\" to an IPv4 address (error " + std::to_string(status) + ")";
         return false;
     }
-    out.addr = reinterpret_cast<const sockaddr_in *>(result->ai_addr)->sin_addr.s_addr;
-    out.port = htons(port);
+    const uint16_t port_net = htons(port);
+    for (const addrinfo *ai = result; ai != nullptr; ai = ai->ai_next) {
+        if (ai->ai_addr == nullptr || ai->ai_family != AF_INET) {
+            continue;
+        }
+        Endpoint ep{};
+        ep.addr = reinterpret_cast<const sockaddr_in *>(ai->ai_addr)->sin_addr.s_addr;
+        ep.port = port_net;
+        if (ep.addr == 0) {
+            continue;
+        }
+        bool dup = false;
+        for (const Endpoint &existing : out) {
+            if (existing == ep) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out.push_back(ep);
+        }
+    }
     freeaddrinfo(result);
+    if (out.empty()) {
+        error = "cannot resolve \"" + name + "\" to a valid IPv4 address";
+        return false;
+    }
+    return true;
+}
+
+bool resolve(const std::string &host, uint16_t default_port, Endpoint &out, std::string &error)
+{
+    std::vector<Endpoint> all;
+    if (!resolve_all(host, default_port, all, error)) {
+        return false;
+    }
+    out = all.front();
     return true;
 }
 

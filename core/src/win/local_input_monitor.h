@@ -29,6 +29,7 @@ enum class LocalInputKind : uint8_t {
     none = 0,
     discrete = 1,     // 物理键盘按键、物理鼠标按键或滚轮
     mouse_motion = 2, // 物理鼠标移动增量 (dx, dy)
+    local_pause = 3,  // 物理 Pause 按下；仍按普通离散输入处理抢占
 };
 
 struct RawMouseBaseline {

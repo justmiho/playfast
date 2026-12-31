@@ -14,6 +14,9 @@
 #include "../encoder.h"
 #include "../log.h"
 #include "../net/abr_controller.h"
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+#include "miniskydive_host_win.h"
+#endif
 #include "../net/audio_channel.h"
 #include "../net/control_protocol.h"
 #include "../net/cursor_shape.h"
@@ -135,6 +138,12 @@ public:
     {
         stop_.store(true);
         wake_.notify_all();
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+        agent_tx_.clear();
+        if (miniskydive_) {
+            miniskydive_->stop();
+        }
+#endif
         if (audio_thread_.joinable()) {
             audio_thread_.join();
         }
@@ -345,7 +354,25 @@ public:
         qcfg.restrict_addr = restrict_addr_;
         qcfg.allow_addr = allow_addr_;
 
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+        miniskydive_ = std::make_unique<agent::MiniSkydiveHostProcess>(
+            [this](uint8_t kind, std::vector<uint8_t> payload) {
+                if (client_active_.load(std::memory_order_acquire)) {
+                    agent_tx_.push(kind, std::move(payload));
+                } else {
+                    agent::secure_wipe(payload);
+                }
+            });
+        miniskydive_->set_input_injection_allowed(inject_input_);
+        miniskydive_->set_active_display(narrow(output_.output_desc.DeviceName));
+#endif
+
         net::QuicHostCallbacks callbacks;
+        if (!ephemeral_port && config.server_address && config.server_address[0]) {
+            callbacks.peer_current = [this](const net::Endpoint &peer) {
+                return signaling_.route().for_host_peer(peer).mode != PF_CONN_NONE;
+            };
+        }
         callbacks.on_prepare_capabilities = [this] {
             if (host_codec_mask_ == 0) {
                 std::string probe_err;
@@ -367,6 +394,21 @@ public:
         callbacks.on_select_display = [this](const net::SelectDisplayMsg &msg) { on_remote_select_display(msg); };
         callbacks.on_select_format = [this](const net::SelectFormatMsg &msg) { on_remote_select_format(msg); };
         callbacks.on_set_view_size = [this](const net::SetViewSizeMsg &msg) { on_remote_set_view_size(msg); };
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+        callbacks.on_agent_message = [this](std::vector<uint8_t> raw) {
+            uint8_t kind = 0;
+            std::vector<uint8_t> body;
+            if (agent::decode_tunnel_frame(raw, kind, body) && miniskydive_) {
+                if (!miniskydive_->send(kind, body)) {
+                    const std::string status = "{\"available\":false,\"error\":\"MiniSkydive runtime unavailable\"}";
+                    agent_tx_.push(agent::msg_host_status,
+                                   std::vector<uint8_t>(status.begin(), status.end()));
+                }
+            }
+            agent::secure_wipe(body);
+            agent::secure_wipe(raw);
+        };
+#endif
         if (!quic_host_.start(qcfg, std::move(callbacks), error)) {
             stop_.store(true);
             wake_.notify_all();
@@ -458,9 +500,9 @@ public:
         out.negotiated_codec = client_.active ? client_.codec : static_cast<pf_codec>(0);
         out.negotiated_chroma_444 = (client_.active && client_.chroma_444) ? 1u : 0u;
         if (client_.active) {
-            if (signaling_.enabled() && signaling_.is_active_logical_peer(client_.endpoint)) {
-                const net::PeerRoute r = signaling_.route().snapshot();
-                out.connection_mode = r.mode != PF_CONN_NONE ? r.mode : PF_CONN_RELAY;
+            const auto r = signaling_.route().snapshot();
+            if (r.matches(client_.endpoint)) {
+                out.connection_mode = r.mode;
                 std::snprintf(out.client_address, sizeof(out.client_address), "%s[%s]",
                               net::to_string(r.wire_target).c_str(),
                               out.connection_mode == PF_CONN_RELAY ? "relay" : "p2p");
@@ -1074,7 +1116,10 @@ private:
         EncodedFrame encoded;
         std::vector<uint8_t> frame_data; // 帧信息 + 码流
         std::optional<HighResolutionTimer> timer_guard;
+        DisplayAwakeGuard display_awake_guard;
         int64_t idle_since_us = 0;
+        int64_t inaccessible_since_us = 0;
+        int64_t last_wake_attempt_us = 0;
 
         while (!stop_.load()) {
             net::Endpoint peer;
@@ -1087,10 +1132,18 @@ private:
                 std::unique_lock<std::mutex> lock(mutex_);
                 if (!client_.active) {
                     timer_guard.reset();
+                    display_awake_guard.release();
+                    inaccessible_since_us = 0;
+                    last_wake_attempt_us = 0;
+                    capture_desktop_inaccessible_.store(false, std::memory_order_release);
                 }
                 wake_.wait_for(lock, std::chrono::milliseconds(200), [this] { return stop_.load() || client_.active; });
                 if (!client_.active) {
                     lock.unlock();
+                    display_awake_guard.release();
+                    inaccessible_since_us = 0;
+                    last_wake_attempt_us = 0;
+                    capture_desktop_inaccessible_.store(false, std::memory_order_release);
                     if (device_ || capture_ || encoder_ || converter_) {
                         const int64_t now = now_us();
                         if (idle_since_us == 0) {
@@ -1106,6 +1159,7 @@ private:
                 if (!timer_guard.has_value()) {
                     timer_guard.emplace();
                 }
+                display_awake_guard.acquire();
                 // 在取下一张桌面图像之前限速，避免持有 DXGI 帧睡眠或把静态桌面的最后一帧丢掉。
                 if (client_generation_ == seen_generation) {
                     const int64_t wait_us = next_capture_us - now_us();
@@ -1124,6 +1178,15 @@ private:
                 nack_disabled = client_.nack_disabled;
                 target_codec = client_.codec;
                 target_chroma_444 = client_.chroma_444;
+            }
+            if (generation != seen_generation) {
+                // 新会话连入时先点亮息屏显示器并自动退出无密码屏保，确保后续 DuplicateOutput 能立即拿到桌面帧。
+                wake_display_for_remote_session();
+                last_wake_attempt_us = now_us();
+                inaccessible_since_us = 0;
+                if (capture_desktop_inaccessible_.exchange(false, std::memory_order_acq_rel)) {
+                    input_state_dirty_.store(true, std::memory_order_release);
+                }
             }
             const bool just_created_capture = (!device_ || !capture_);
             if (just_created_capture) {
@@ -1189,9 +1252,8 @@ private:
                 }
             }
 
-            if (const uint32_t requested_disp =
-                    pending_display_select_.exchange(UINT32_MAX, std::memory_order_acq_rel);
-                requested_disp != UINT32_MAX) {
+            const uint32_t requested_disp = pending_display_select_.exchange(UINT32_MAX, std::memory_order_acq_rel);
+            if (requested_disp != UINT32_MAX) {
                 if (requested_disp != active_display_index_.load(std::memory_order_acquire)) {
                     std::string switch_err;
                     if (!switch_capture_output(requested_disp, want_keyframe, want_recover, switch_err)) {
@@ -1282,6 +1344,25 @@ private:
 
             CapturedFrame captured;
             const DxgiCapture::Status status = capture_->acquire(acquire_wait_ms, captured);
+            if (capture_->desktop_inaccessible()) {
+                const int64_t now_cap = now_us();
+                if (inaccessible_since_us == 0) {
+                    inaccessible_since_us = now_cap;
+                }
+                if (now_cap - last_wake_attempt_us >= 3000000) {
+                    last_wake_attempt_us = now_cap;
+                    wake_display_for_remote_session();
+                }
+                if (now_cap - inaccessible_since_us >= 800000
+                    && !capture_desktop_inaccessible_.exchange(true, std::memory_order_acq_rel)) {
+                    input_state_dirty_.store(true, std::memory_order_release);
+                }
+            } else {
+                inaccessible_since_us = 0;
+                if (capture_desktop_inaccessible_.exchange(false, std::memory_order_acq_rel)) {
+                    input_state_dirty_.store(true, std::memory_order_release);
+                }
+            }
             if (status == DxgiCapture::Status::error) {
                 fail(capture_->last_error());
                 break;
@@ -1318,6 +1399,11 @@ private:
                         rect_changed = true;
                     }
                 }
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+                if (miniskydive_ && !capture_->output_name().empty()) {
+                    miniskydive_->set_active_display(capture_->output_name());
+                }
+#endif
                 if (rect_changed) {
                     display_list_dirty_.store(true, std::memory_order_release);
                 }
@@ -1764,6 +1850,15 @@ private:
         pending_abr_bitrate_kbps_.store(0, std::memory_order_release);
         socket_.set_buffer_sizes(kHostActiveSocketBufBytes, kHostActiveSocketBufBytes);
         client_active_.store(true, std::memory_order_release);
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+        agent_tx_.clear();
+        if (miniskydive_) {
+            const std::string status = miniskydive_->is_available()
+                ? "{\"available\":true}"
+                : "{\"available\":false}";
+            agent_tx_.push(agent::msg_host_status, std::vector<uint8_t>(status.begin(), status.end()));
+        }
+#endif
         if (inject_input_ && local_input_hold_ms_ > 0 && !local_input_monitor_.running()) {
             std::string mon_err;
             if (!local_input_monitor_.start(
@@ -1794,6 +1889,12 @@ private:
     // 控制线程回调：QUIC 控制连接关闭、超时或被主动断开。
     void on_client_disconnected(const std::string &reason)
     {
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+        agent_tx_.clear();
+        if (miniskydive_) {
+            miniskydive_->stop();
+        }
+#endif
         client_active_.store(false, std::memory_order_release);
         net::Endpoint prev{};
         bool was_active = false;
@@ -1877,7 +1978,7 @@ private:
         }
         const int64_t now = now_us();
         bool newly_blocked = false;
-        if (kind == LocalInputKind::discrete) {
+        if (kind == LocalInputKind::discrete || kind == LocalInputKind::local_pause) {
             newly_blocked = input_arbiter_.on_local_discrete_input(now);
         } else if (kind == LocalInputKind::mouse_motion) {
             newly_blocked = input_arbiter_.on_local_mouse_motion(dx, dy, now);
@@ -2096,16 +2197,21 @@ private:
         }
 
         const int64_t now = now_us();
+        const bool desktop_inacc = capture_desktop_inaccessible_.load(std::memory_order_acquire);
         if (!inject_input_) {
-            if (input_state_force_send_) {
+            const net::InputBlockReason vo_reason = desktop_inacc
+                ? net::InputBlockReason::desktop_inaccessible
+                : net::InputBlockReason::view_only;
+            if (input_state_force_send_ || !last_sent_input_blocked_ || last_sent_input_reason_ != vo_reason) {
                 net::InputStateMsg msg{};
                 msg.remote_blocked = true;
-                msg.reason = net::InputBlockReason::view_only;
+                msg.reason = vo_reason;
                 msg.remaining_ms = 0;
                 if (quic_host_.send_input_state(msg, ts_ns, send_quic)) {
                     input_state_force_send_ = false;
+                    input_state_dirty_.store(false, std::memory_order_release);
                     last_sent_input_blocked_ = true;
-                    last_sent_input_reason_ = net::InputBlockReason::view_only;
+                    last_sent_input_reason_ = vo_reason;
                     last_input_state_sent_us_ = now;
                 }
             }
@@ -2125,16 +2231,18 @@ private:
         }
 
         const net::LocalInputArbiterSnapshot arb = input_arbiter_.snapshot(now);
-        const bool eff_blocked = arb.blocked || uipi_input_blocked_;
-        const net::InputBlockReason eff_reason = arb.blocked
-            ? net::InputBlockReason::local_user_active
-            : (uipi_input_blocked_ ? net::InputBlockReason::uipi_elevated : net::InputBlockReason::none);
-        const uint32_t eff_remaining_ms = arb.blocked ? arb.remaining_ms : 0u;
+        const bool eff_blocked = desktop_inacc || arb.blocked || uipi_input_blocked_;
+        const net::InputBlockReason eff_reason = desktop_inacc
+            ? net::InputBlockReason::desktop_inaccessible
+            : (arb.blocked
+                   ? net::InputBlockReason::local_user_active
+                   : (uipi_input_blocked_ ? net::InputBlockReason::uipi_elevated : net::InputBlockReason::none));
+        const uint32_t eff_remaining_ms = (!desktop_inacc && arb.blocked) ? arb.remaining_ms : 0u;
         const bool state_changed = (eff_blocked != last_sent_input_blocked_)
             || (eff_reason != last_sent_input_reason_);
         const bool dirty = input_state_dirty_.load(std::memory_order_acquire);
         const bool refresh_due = arb.blocked && dirty && (now - last_input_state_sent_us_ >= 400000);
-        if (!arb.blocked && dirty) {
+        if (!arb.blocked && dirty && !state_changed) {
             input_state_dirty_.store(false, std::memory_order_release);
         }
         if (input_state_force_send_ || state_changed || refresh_due) {
@@ -2144,7 +2252,11 @@ private:
             msg.remaining_ms = eff_remaining_ms;
             if (quic_host_.send_input_state(msg, ts_ns, send_quic)) {
                 if (state_changed) {
-                    if (eff_reason == net::InputBlockReason::local_user_active) {
+                    if (eff_reason == net::InputBlockReason::desktop_inaccessible) {
+                        log(PF_LOG_WARNING,
+                            "host: desktop capture blocked by lock screen / screensaver / UAC secure desktop "
+                            "(enable PlayfastService SYSTEM service to stream and control secure desktops)");
+                    } else if (eff_reason == net::InputBlockReason::local_user_active) {
                         log(PF_LOG_INFO,
                             "host: local physical input detected; suppressing remote input for %u ms",
                             arb.remaining_ms);
@@ -2172,10 +2284,10 @@ private:
         uint8_t datagram[2048];
         const bool filtered = sim_ && sim_->filters_incoming();
         const net::SendDatagramFn send_quic = [this](const net::Endpoint &to, const uint8_t *data, size_t size) {
-            dispatch_datagram(to, data, size, false);
+            dispatch_datagram(route_for(to), data, size, false);
         };
         const net::SendDatagramFn send_direct = [this](const net::Endpoint &to, const uint8_t *data, size_t size) {
-            send_to_peer_raw(to, data, size);
+            route_for(to).send(socket_, data, size);
         };
 
         while (!stop_.load()) {
@@ -2209,6 +2321,21 @@ private:
             if (media_timed_out) {
                 quic_host_.drop_active_client("media heartbeat timeout", now_ns(), send_quic);
             }
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+            if (client_active_.load(std::memory_order_acquire)) {
+                agent::TunnelMessage agent_msg;
+                int sent_agent = 0;
+                while (sent_agent < 16 && agent_tx_.pop(agent_msg)) {
+                    auto frame = agent::encode_tunnel_frame(agent_msg.kind, agent_msg.payload);
+                    agent::secure_wipe(agent_msg.payload);
+                    if (!frame.empty()) {
+                        quic_host_.send_agent_message(frame.data(), frame.size(), ts_ns, send_quic);
+                        agent::secure_wipe(frame);
+                    }
+                    ++sent_agent;
+                }
+            }
+#endif
 
             // 活跃会话期间把轮询上限收到 4 ms（待发大块控制流如 256 KiB 剪贴板时压到 1 ms），无连接时维持 25 ms 低功耗待机。
             const uint32_t max_wait_ms = quic_host_.has_pending_tx()
@@ -2262,6 +2389,12 @@ private:
         if (inject_input_) {
             input_injector_.release_all();
         }
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+        agent_tx_.clear();
+        if (miniskydive_) {
+            miniskydive_->stop();
+        }
+#endif
         quic_host_.shutdown(now_ns(), send_direct);
     }
 
@@ -2497,49 +2630,27 @@ private:
     enum class MediaSendResult { sent, stale, failed };
 
     // 根据对端是局域网直连还是 WAN 逻辑对端，自动走零拷贝 4B 中继封装或直连 UDP 发出。
-    bool send_to_peer_raw(const net::Endpoint &to, const uint8_t *data, size_t size)
+    net::PeerRoute route_for(const net::Endpoint &to) const
     {
-        if (signaling_.enabled() && signaling_.is_active_logical_peer(to)) {
-            return signaling_.route().send(socket_, data, size);
-        }
-        return socket_.send_to(to, data, size);
+        if (signaling_.enabled()) return signaling_.route().for_host_peer(to);
+        return {PF_CONN_DIRECT, to};
     }
 
-    bool dispatch_datagram(const net::Endpoint &to, const uint8_t *data, size_t size, bool is_media_packet)
+    bool dispatch_datagram(const net::PeerRoute &route, const uint8_t *data, size_t size, bool is_media_packet)
     {
-        if (!sim_) {
-            return send_to_peer_raw(to, data, size);
-        }
-        if (signaling_.enabled() && signaling_.is_active_logical_peer(to)) {
-            const net::PeerRoute r = signaling_.route().snapshot();
-            if (r.mode == PF_CONN_RELAY) {
-                uint8_t wrapped[net::kRelayHeaderSize + net::kMaxDatagram];
-                if (size > net::kMaxDatagram) {
-                    return false;
-                }
-                net::write_relay_header(r.relay_dir_byte, r.relay_slot_token24, wrapped);
-                std::memcpy(wrapped + net::kRelayHeaderSize, data, size);
-                if (is_media_packet) {
-                    sim_->send(r.wire_target, wrapped, size + net::kRelayHeaderSize);
-                } else {
-                    sim_->send_control(r.wire_target, wrapped, size + net::kRelayHeaderSize);
-                }
-                return true;
-            }
-            if (r.mode == PF_CONN_DIRECT) {
-                if (is_media_packet) {
-                    sim_->send(r.wire_target, data, size);
-                } else {
-                    sim_->send_control(r.wire_target, data, size);
-                }
-                return true;
-            }
-            return false;
-        }
+        if (!sim_) return route.send(socket_, data, size);
+        uint8_t wrapped[net::kRelayHeaderSize + net::kMaxDatagram];
+        if (route.mode == PF_CONN_RELAY) {
+            if (size > net::kMaxDatagram) return false;
+            net::write_relay_header(route.relay_dir_byte, route.relay_slot_token24, wrapped);
+            std::memcpy(wrapped + net::kRelayHeaderSize, data, size);
+            data = wrapped;
+            size += net::kRelayHeaderSize;
+        } else if (route.mode != PF_CONN_DIRECT) return false;
         if (is_media_packet) {
-            sim_->send(to, data, size);
+            sim_->send(route.wire_target, data, size);
         } else {
-            sim_->send_control(to, data, size);
+            sim_->send_control(route.wire_target, data, size);
         }
         return true;
     }
@@ -2548,6 +2659,9 @@ private:
     // 采集线程和控制线程都会调。
     MediaSendResult send_media(const net::Endpoint &to, uint64_t generation, uint8_t *data, size_t size)
     {
+        // Resolve before checking the media generation. A suspended sender
+        // must never look up a replacement session's route after encryption.
+        const auto route = route_for(to);
         uint8_t cipher[net::kMaxDatagram];
         size_t cipher_size = 0;
         {
@@ -2560,12 +2674,13 @@ private:
                 return MediaSendResult::failed;
             }
         }
-        return dispatch_datagram(to, cipher, cipher_size, true) ? MediaSendResult::sent : MediaSendResult::failed;
+        return dispatch_datagram(route, cipher, cipher_size, true) ? MediaSendResult::sent : MediaSendResult::failed;
     }
 
     // 发一个音频数据报：独立于视频发送序号（不改写音频包头），用同一方向 AES-256-GCM 加密器封装。
     MediaSendResult send_audio(const net::Endpoint &to, uint64_t generation, const uint8_t *plain, size_t size)
     {
+        const auto route = route_for(to);
         uint8_t cipher[net::kMaxDatagram];
         size_t cipher_size = 0;
         {
@@ -2577,12 +2692,13 @@ private:
                 return MediaSendResult::failed;
             }
         }
-        return dispatch_datagram(to, cipher, cipher_size, true) ? MediaSendResult::sent : MediaSendResult::failed;
+        return dispatch_datagram(route, cipher, cipher_size, true) ? MediaSendResult::sent : MediaSendResult::failed;
     }
 
     // 发一个媒体面控制回复包（host_report）：用同一方向加密器封装，走控制通道（只叠加对称延迟和断流）。
     bool send_media_control(const net::Endpoint &to, uint64_t generation, const uint8_t *plain, size_t size)
     {
+        const auto route = route_for(to);
         uint8_t cipher[net::kMaxDatagram];
         size_t cipher_size = 0;
         {
@@ -2594,7 +2710,7 @@ private:
                 return false;
             }
         }
-        return dispatch_datagram(to, cipher, cipher_size, false);
+        return dispatch_datagram(route, cipher, cipher_size, false);
     }
 
     struct SentFrame {
@@ -2651,6 +2767,10 @@ private:
     std::atomic<uint32_t> encode_height_atomic_{0};
 
     // 控制线程独占（初始化完成后）
+#if defined(PF_HAS_MINISKYDIVE_HOST)
+    std::unique_ptr<agent::MiniSkydiveHostProcess> miniskydive_;
+    agent::TunnelQueue agent_tx_;
+#endif
     net::QuicControlHost quic_host_;
     net::MediaDecryptor media_rx_;
     net::InputReceiver input_rx_;
@@ -2679,6 +2799,7 @@ private:
     std::atomic<bool> disconnect_requested_{false};
     std::atomic<bool> release_remote_input_pending_{false};
     std::atomic<bool> input_state_dirty_{false};
+    std::atomic<bool> capture_desktop_inaccessible_{false};
     std::atomic<bool> center_pointer_pending_{false};
     std::atomic<bool> cursor_reset_pending_{false};
     std::atomic<bool> display_list_dirty_{false};

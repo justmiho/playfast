@@ -64,6 +64,8 @@ ctest --preset release
 | `PLAYFAST_SERVER_ONLY` | `OFF` | 仅构建 `playfast-server`（最小依赖：仅需 OpenSSL + 系统 Socket） |
 | `PLAYFAST_BUILD_TESTS` | `ON` | 构建测试套件 |
 | `PLAYFAST_BUILD_TOOLS` | `ON` | 构建开发者探测与基准测试工具 |
+| `PLAYFAST_BUILD_AGENT` | `ON` | 编译 MiniSkydive 加密隧道与控制端同源 UI（上游 `third_party/miniskydive` 保持原样） |
+| `PLAYFAST_BUILD_MICROPHONE` | `ON` | 编译控制端 24 kHz 实时语音麦克风上行支持 |
 | `PF_DEFAULT_SERVER_PORT` | `36881` | 默认单端口信令与中继 UDP 端口 |
 | `PF_DEFAULT_SERVER_ADDRESS` | `""` | 可选：编译期内置默认服务器地址（留空则不内置，请勿将私有地址提交至版本库） |
 | `PF_DEFAULT_SERVER_KEY` | `""` | 可选：编译期内置默认服务器 `pfk_...` 密钥（请勿将密钥提交至版本库） |

@@ -43,7 +43,10 @@ Rectangle {
     property int connectionSwitchTarget: 0
 
     property bool fullscreen: false
+    property bool agentReady: false
+    readonly property bool compactAgent: agentReady && width < 990
 
+    signal agentRequested()
     signal displaySelected(int displayIndex)
     signal formatSelected(int codec, bool chroma444)
     signal forceRelayRequested()
@@ -69,6 +72,7 @@ Rectangle {
     readonly property bool popupOpen: displayPopup.visible || codecPopup.visible || connectionPopup.visible
     readonly property bool hovered: barHover.hovered || displayButton.hovered || codecButton.hovered
         || chroma444Button.hovered || connectionButton.hovered || oneToOneButton.hovered || fullscreenButton.hovered
+        || agentButton.hovered
 
     readonly property color surfaceBg: {
         if (floatingOverlay)
@@ -146,14 +150,15 @@ Rectangle {
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 12
-        anchors.rightMargin: 10
-        spacing: 6
+        anchors.leftMargin: bar.compactAgent ? 6 : 12
+        anchors.rightMargin: bar.compactAgent ? 6 : 10
+        spacing: bar.compactAgent ? 3 : 6
 
         // 1. 当前远程分辨率
         Item {
             id: resolutionMetric
             objectName: "toolbarResolution"
+            visible: !bar.agentReady || bar.width >= 960
             Layout.alignment: Qt.AlignVCenter
             implicitWidth: resolutionRow.implicitWidth + 10
             implicitHeight: 24
@@ -200,12 +205,13 @@ Rectangle {
             }
         }
 
-        ToolbarDivider {}
+        ToolbarDivider { visible: resolutionMetric.visible }
 
         // 2. 延迟
         Item {
             id: latencyMetric
             objectName: "toolbarLatency"
+            visible: !bar.agentReady || bar.width >= 645
             Layout.alignment: Qt.AlignVCenter
             implicitWidth: latencyRow.implicitWidth + 10
             implicitHeight: 24
@@ -254,7 +260,7 @@ Rectangle {
             }
         }
 
-        ToolbarDivider {}
+        ToolbarDivider { visible: latencyMetric.visible }
 
         // 3. 当前远程屏幕序列号（多显示器时可下拉切换）
         AbstractButton {
@@ -300,6 +306,7 @@ Rectangle {
                 Text {
                     id: displayLabel
                     objectName: "toolbarDisplayText"
+                    visible: !bar.agentReady || bar.width >= 720
                     Layout.alignment: Qt.AlignVCenter
                     text: bar.activeDisplayLabel.length ? bar.activeDisplayLabel : "--"
                     color: bar.primaryInk
@@ -521,6 +528,7 @@ Rectangle {
                 Text {
                     id: codecLabel
                     objectName: "toolbarCodecText"
+                    visible: !bar.agentReady || bar.width >= 510
                     Layout.alignment: Qt.AlignVCenter
                     text: bar.activeFormatLabel.length ? bar.activeFormatLabel : "--"
                     color: bar.primaryInk
@@ -799,6 +807,7 @@ Rectangle {
                 Text {
                     id: connectionLabel
                     objectName: "toolbarConnectionText"
+                    visible: !bar.agentReady || bar.width >= 585
                     Layout.alignment: Qt.AlignVCenter
                     text: bar.connectionModeLabel
                     color: bar.connectionSwitching ? bar.mutedInk : bar.primaryInk
@@ -1014,6 +1023,50 @@ Rectangle {
 
         Item { Layout.fillWidth: true }
 
+        AbstractButton {
+            id: agentButton
+            objectName: "toolbarAgentButton"
+            visible: bar.agentReady
+            Layout.alignment: Qt.AlignVCenter
+            implicitWidth: bar.width < 800 ? 32 : 72
+            implicitHeight: 24
+            hoverEnabled: true
+            focusPolicy: Qt.NoFocus
+            Accessible.name: qsTr("询问当前屏幕")
+            background: Rectangle {
+                radius: 7
+                color: Qt.alpha(bar.accent, agentButton.down ? 0.26 : agentButton.hovered ? 0.19 : 0.10)
+                border.color: Qt.alpha(bar.accent, 0.28)
+            }
+            contentItem: Item {
+                Row {
+                    anchors.centerIn: parent
+                    spacing: 4
+                    HomeIcon { width: 15; height: 15; glyph: "assistant"; ink: bar.accent }
+                    Text {
+                        visible: bar.width >= 800
+                        text: qsTr("问屏幕")
+                        color: bar.primaryInk
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+                }
+            }
+            HoverHandler { cursorShape: Qt.PointingHandCursor }
+            AppToolTip {
+                darkMode: bar.darkMode
+                useWindowPopup: bar.useWindowPopup
+                visible: agentButton.hovered
+                delay: 350
+                text: qsTr("询问当前屏幕 (Ctrl+Alt+A)")
+                y: parent.height + 6
+            }
+            onClicked: {
+                bar.closePopups()
+                bar.agentRequested()
+            }
+        }
+
         // 5. [1:1] 按钮：点击后调整窗口大小使远程画面尺寸等于远程分辨率
         AbstractButton {
             id: oneToOneButton
@@ -1108,7 +1161,7 @@ Rectangle {
 
                 Text {
                     objectName: "toolbarFullscreenText"
-                    visible: bar.width >= 620
+                    visible: bar.width >= (bar.agentReady ? 800 : 620)
                     Layout.alignment: Qt.AlignVCenter
                     text: bar.fullscreen ? qsTr("退出全屏") : qsTr("全屏")
                     color: bar.primaryInk

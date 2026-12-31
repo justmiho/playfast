@@ -21,6 +21,9 @@
 
 #include "../log.h"
 #include "../net/abr_controller.h"
+#if defined(PF_HAS_AGENT_SESSION)
+#include "agent_tunnel.h"
+#endif
 #include "../net/audio_channel.h"
 #include "../net/clock_sync.h"
 #include "../net/control_protocol.h"
@@ -148,6 +151,37 @@ struct PacketInfo {
 
 class RemoteSession final : public Session {
 public:
+#if defined(PF_HAS_AGENT_SESSION)
+    pf_result agent_send(uint32_t kind, const uint8_t *data, size_t size) override
+    {
+        if (kind < agent::msg_ws_json || kind > agent::msg_host_status || size > agent::max_payload_bytes) {
+            return PF_ERR_INVALID_ARGUMENT;
+        }
+        std::vector<uint8_t> payload(data, data + size);
+        return agent_tx_.push(static_cast<uint8_t>(kind), std::move(payload)) ? PF_OK : PF_ERR_OUT_OF_MEMORY;
+    }
+
+    pf_result agent_recv(uint32_t &out_kind, uint8_t *out_buf, size_t capacity, size_t &out_size) override
+    {
+        agent::TunnelMessage msg;
+        if (!agent_rx_.pop(msg)) {
+            out_kind = 0;
+            out_size = 0;
+            return PF_NO_FRAME;
+        }
+        out_kind = msg.kind;
+        out_size = msg.payload.size();
+        if (msg.payload.size() > capacity) {
+            agent::secure_wipe(msg.payload);
+            return PF_ERR_INVALID_ARGUMENT;
+        }
+        if (!msg.payload.empty()) {
+            std::memcpy(out_buf, msg.payload.data(), msg.payload.size());
+        }
+        agent::secure_wipe(msg.payload);
+        return PF_OK;
+    }
+#endif
     ~RemoteSession() override
     {
         clipboard_monitor_.stop();
@@ -157,11 +191,11 @@ public:
         }
     }
 
-    pf_result init(void *d3d11_device, const RemoteConnectParams &params, std::string &error)
+    pf_result init(void *d3d11_device, RemoteConnectParams &&params, std::string &error)
     {
-        params_ = params;
-        peer_ = params.peer;
-        peer_text_ = params.use_wan ? ("device:" + params.expected_device_id) : net::to_string(params.peer);
+        params_ = std::move(params);
+        peer_ = params_.peer;
+        peer_text_ = params_.use_wan ? ("device:" + params_.expected_device_id) : net::to_string(params_.peer);
 
         if (params_.preferred_codec != 0 && params_.preferred_codec != PF_CODEC_H264
             && params_.preferred_codec != PF_CODEC_HEVC && params_.preferred_codec != PF_CODEC_AV1) {
@@ -584,7 +618,8 @@ private:
     bool send_to_peer_raw(const net::Endpoint &to, const uint8_t *data, size_t size)
     {
         if (params_.use_wan) {
-            return wan_.route().send(socket_, data, size);
+            const auto route = wan_.route().snapshot();
+            return route.matches(to) && route.send(socket_, data, size);
         }
         return socket_.send_to(to, data, size);
     }
@@ -594,6 +629,7 @@ private:
     {
         uint8_t cipher[net::kMaxDatagram];
         size_t cipher_size = 0;
+        net::PeerRoute route;
         {
             const std::lock_guard<std::mutex> lock(media_tx_mutex_);
             if (!media_tx_.active()) {
@@ -602,8 +638,12 @@ private:
             if (!media_tx_.encrypt(plain, size, cipher, sizeof(cipher), cipher_size)) {
                 return false;
             }
+            // Capture the route before a reconnect can replace the session's
+            // media state. Do not hold the encryption mutex during socket I/O.
+            if (params_.use_wan) route = wan_.route().snapshot();
         }
-        return send_to_peer_raw(peer_, cipher, cipher_size);
+        if (params_.use_wan) return route.send(socket_, cipher, cipher_size);
+        return socket_.send_to(peer_, cipher, cipher_size);
     }
 
     // 接收线程：立刻擦除当前会话的双向媒体加密状态并暂停输入通道、重置音频缓冲。
@@ -671,6 +711,9 @@ private:
             break;
         case net::InputBlockReason::uipi_elevated:
             remote_input_block_reason_ = PF_INPUT_BLOCK_ELEVATED;
+            break;
+        case net::InputBlockReason::desktop_inaccessible:
+            remote_input_block_reason_ = PF_INPUT_BLOCK_DESKTOP_INACCESSIBLE;
             break;
         case net::InputBlockReason::none:
         default:
@@ -797,6 +840,16 @@ private:
             qcfg.access_code = params_.access_code;
             qcfg.expected_device_id = params_.expected_device_id;
             qcfg.expected_cert_fingerprint = params_.expected_cert_fingerprint;
+#if defined(PF_HAS_AGENT_SESSION)
+            qcfg.on_agent_message = [this](std::vector<uint8_t> raw) {
+                uint8_t kind = 0;
+                std::vector<uint8_t> body;
+                if (agent::decode_tunnel_frame(raw, kind, body)) {
+                    agent_rx_.push(kind, std::move(body));
+                }
+                agent::secure_wipe(raw);
+            };
+#endif
             qcfg.client_codec_mask = client_codec_mask_;
             qcfg.preferred_codec = params_.preferred_codec;
             qcfg.preferred_chroma = params_.preferred_chroma;
@@ -900,18 +953,12 @@ private:
 
             if (params_.use_wan) {
                 wan_.tick(now, socket_);
-                if (wan_.failed()) {
-                    if (wan_.permanent_rejection() || !ever_authenticated) {
-                        clear_media_crypto();
-                        fail(wan_.error_result(), wan_.error_message());
-                        break;
-                    }
-                    // 已认证后遇到断线重连：等退避后再试一次信令拨号（直到总超时）。
-                    if (now >= next_reconnect_us) {
-                        wan_.start_attempt(now, socket_);
-                        next_reconnect_us = now + kReconnectBackoffUs;
-                    }
-                } else if (wan_.ready()) {
+                if (wan_.failed() && (wan_.permanent_rejection() || !ever_authenticated)) {
+                    clear_media_crypto();
+                    fail(wan_.error_result(), wan_.error_message());
+                    break;
+                }
+                if (wan_.ready()) {
                     connection_mode_.store(wan_.route().mode(), std::memory_order_relaxed);
                     if (!quic_client) {
                         peer_ = wan_.logical_peer();
@@ -1005,6 +1052,19 @@ private:
                         clipboard_sent_.fetch_add(1);
                     }
                 }
+#if defined(PF_HAS_AGENT_SESSION)
+                agent::TunnelMessage agent_msg;
+                int sent_agent = 0;
+                while (sent_agent < 16 && agent_tx_.pop(agent_msg)) {
+                    auto frame = agent::encode_tunnel_frame(agent_msg.kind, agent_msg.payload);
+                    agent::secure_wipe(agent_msg.payload);
+                    if (!frame.empty()) {
+                        quic_client->send_agent_message(frame.data(), frame.size(), ts_ns, send_quic);
+                        agent::secure_wipe(frame);
+                    }
+                    ++sent_agent;
+                }
+#endif
             }
 
             // 综合媒体重传定时、未确认输入补发定时、client_report 定时、QUIC 定时、WAN 探测定时和重连定时，算出本次最多等多久。
@@ -1038,7 +1098,7 @@ private:
                         : 1;
                     wait_ms = std::min<int64_t>(wait_ms, std::max<int64_t>(delta_ms, 1));
                 }
-            } else if (reconnecting) {
+            } else if (reconnecting && (!params_.use_wan || wan_.retry_due())) {
                 wait_ms = std::min<int64_t>(wait_ms, std::max<int64_t>((next_reconnect_us - now) / 1000, 1));
             }
             const uint32_t clamped_wait_ms = static_cast<uint32_t>(std::clamp<int64_t>(wait_ms, 1, 25));
@@ -1061,6 +1121,11 @@ private:
 
                 if (params_.use_wan) {
                     const auto act = wan_.on_datagram(from, datagram, inner_size, now, socket_, inner_data, inner_size);
+                    if (wan_.failed() && wan_.permanent_rejection()) {
+                        clear_media_crypto();
+                        fail(wan_.error_result(), wan_.error_message());
+                        break;
+                    }
                     if (act == net::ClientWanConnector::InboundAction::deliver_inner) {
                         effective_from = peer_;
                         deliver_inner = true;
@@ -1192,6 +1257,7 @@ private:
                         input_sender_.reset(report.client_id);
                     }
                     authed = true;
+                    if (params_.use_wan) wan_.mark_authenticated();
                     reconnecting = false;
                     disconnected_since_us = 0;
                     last_media_host_us = now;
@@ -1252,7 +1318,14 @@ private:
                         log(PF_LOG_INFO, "session: control connection lost (%s); reconnecting",
                             quic_client->error_message().c_str());
                     }
+#if defined(PF_HAS_AGENT_SESSION)
+                    agent_tx_.clear();
+#endif
                     quic_client.reset();
+                    if (params_.use_wan) {
+                        wan_.retire_attempt();
+                        connection_mode_.store(PF_CONN_NONE, std::memory_order_relaxed);
+                    }
                     reconnecting = true;
                     next_reconnect_us = now + kReconnectBackoffUs;
                 }
@@ -1266,7 +1339,14 @@ private:
                 clear_media_crypto();
                 connected_.store(false);
                 disconnected_since_us = last_media_host_us;
+#if defined(PF_HAS_AGENT_SESSION)
+                agent_tx_.clear();
+#endif
                 quic_client.reset();
+                if (params_.use_wan) {
+                    wan_.retire_attempt();
+                    connection_mode_.store(PF_CONN_NONE, std::memory_order_relaxed);
+                }
                 reconnecting = true;
                 next_reconnect_us = now;
             }
@@ -1277,7 +1357,9 @@ private:
                     fail(PF_ERR_CONNECTION, "the host at " + peer_text_ + " stopped responding");
                     break;
                 }
-                if (!quic_client && now >= next_reconnect_us) {
+                // In-flight discovery/probing owns its own retransmission and
+                // fallback timers. Do not restart it every 200 ms.
+                if (!quic_client && now >= next_reconnect_us && (!params_.use_wan || wan_.retry_due())) {
                     if (params_.use_wan) {
                         wan_.start_attempt(now, socket_);
                         next_reconnect_us = now + kReconnectBackoffUs;
@@ -1452,6 +1534,10 @@ private:
         }
 
         // 优雅断开：立刻向被控端发 QUIC CONNECTION_CLOSE，让它马上停采停编并释放占用。
+#if defined(PF_HAS_AGENT_SESSION)
+        agent_tx_.clear();
+        agent_rx_.clear();
+#endif
         if (quic_client) {
             quic_client->close(now_ns(), send_quic);
         }
@@ -1494,6 +1580,10 @@ private:
     }
 
     RemoteConnectParams params_{};
+#if defined(PF_HAS_AGENT_SESSION)
+    agent::TunnelQueue agent_tx_;
+    agent::TunnelQueue agent_rx_;
+#endif
     net::Endpoint peer_;
     std::string peer_text_;
     uint32_t client_codec_mask_ = 0;
@@ -1648,7 +1738,7 @@ public:
         params.disable_audio = (config.disable_audio != 0 || config.enable_audio == 0);
 
         auto client = std::make_unique<RemoteSession>();
-        result = client->init(config.d3d11_device, params, error);
+        result = client->init(config.d3d11_device, std::move(params), error);
         if (result != PF_OK) {
             return result;
         }
@@ -1704,6 +1794,16 @@ public:
     pf_result send_clipboard_text(const char *utf8_text, size_t byte_len) override
     {
         return client_->send_clipboard_text(utf8_text, byte_len);
+    }
+
+    pf_result agent_send(uint32_t kind, const uint8_t *data, size_t size) override
+    {
+        return client_->agent_send(kind, data, size);
+    }
+
+    pf_result agent_recv(uint32_t &out_kind, uint8_t *out_buf, size_t capacity, size_t &out_size) override
+    {
+        return client_->agent_recv(out_kind, out_buf, capacity, out_size);
     }
 
     void stats(pf_session_stats &out) const override { client_->stats(out); }
@@ -1770,7 +1870,7 @@ pf_result create_session(const pf_session_config &config, std::unique_ptr<Sessio
     params.disable_audio = (config.disable_audio != 0);
 
     auto remote = std::make_unique<RemoteSession>();
-    const pf_result result = remote->init(config.d3d11_device, params, error);
+    const pf_result result = remote->init(config.d3d11_device, std::move(params), error);
     if (result != PF_OK) {
         return result;
     }

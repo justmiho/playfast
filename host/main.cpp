@@ -32,6 +32,7 @@
 #include "playfast/builtin_server.h"
 #include "playfast/core.h"
 #include "../launcher/credential_input.h"
+#include "ready_output.h"
 
 #include <atomic>
 #include <chrono>
@@ -39,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -64,7 +66,7 @@ void on_signal(int)
 
 void watch_parent_stdin()
 {
-    char line[128];
+    char line[128]{};
     while (std::fgets(line, sizeof(line), stdin) != nullptr) {
         if (std::strncmp(line, "quit", 4) == 0 || std::strncmp(line, "stop", 4) == 0) {
             break;
@@ -319,7 +321,6 @@ extern "C" PF_HOST_API int pf_run_host(int argc, char *argv[])
     config.server_key = server_key.empty() ? nullptr : server_key.c_str();
 
     if (parent_stdin) {
-        // 守护线程不访问任何栈局部变量，仅修改全局原子 g_stop；进程退出时由 OS 回收。
         std::thread(watch_parent_stdin).detach();
     }
 
@@ -344,24 +345,7 @@ extern "C" PF_HOST_API int pf_run_host(int argc, char *argv[])
     const bool clipboard_enabled = config.disable_clipboard == 0;
     pf_host_status initial{};
     if (pf_host_get_status(host, &initial) == PF_OK) {
-        std::fprintf(stderr,
-                     "[playfast host] ready on UDP port %u (inject=%s, audio=%s, clipboard=%s, displays=%u)\n"
-                     "[playfast host] device ID:        %s\n"
-                     "[playfast host] access code:      %s\n"
-                     "[playfast host] cert fingerprint: %s\n",
-                     initial.port, inject_enabled ? "on" : "off", audio_enabled ? "on" : "off",
-                     clipboard_enabled ? "on" : "off", initial.display_count, initial.device_id,
-                     initial.access_code, initial.cert_fingerprint);
-        std::fflush(stderr);
-        if (ipc_status) {
-            std::fprintf(stdout,
-                         "READY port=%u id=%s code=%s fp=%s inject=%u audio=%u clipboard=%u disp=%u/%u sig=%u\n",
-                         initial.port, initial.device_id, initial.access_code, initial.cert_fingerprint,
-                         inject_enabled ? 1u : 0u, audio_enabled ? 1u : 0u, clipboard_enabled ? 1u : 0u,
-                         initial.active_display_index + 1u, initial.display_count,
-                         initial.signaling_online != 0 ? 1u : 0u);
-            std::fflush(stdout);
-        }
+        pf::report_host_ready(initial, parent_stdin, ipc_status, inject_enabled, audio_enabled, clipboard_enabled);
     }
 
     std::signal(SIGINT, on_signal);

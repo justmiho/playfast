@@ -1,0 +1,3 @@
+[submodule "third_party/miniskydive"]
+	path = third_party/miniskydive
+	url = https://github.com/MiG-NJU/MiniSkydive.git

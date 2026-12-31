@@ -67,8 +67,10 @@ typedef enum pf_result {
     PF_ERR_DEVICE = -6,
     /* 连不上对端，或者连上之后对端不再回应。详情见 pf_session_last_error。 */
     PF_ERR_CONNECTION = -7,
-    /* 控制面认证或接入被拒：校验码错误、设备 ID 或证书指纹不匹配、尝试次数过多、或被控端忙碌。 */
-    PF_ERR_AUTH = -8
+    /* 控制面认证或接入被拒：校验码错误、设备 ID 或证书指纹不匹配、尝试次数过多。 */
+    PF_ERR_AUTH = -8,
+    /* 对方明确报告正在服务其他连接，不表示配对码失效。 */
+    PF_ERR_BUSY = -9
 } pf_result;
 
 /* 没有指定端口时用的被控端 UDP 端口与公网信令/中继服务端默认端口。 */
@@ -173,9 +175,10 @@ typedef enum pf_mouse_button {
 
 typedef enum pf_input_block_reason {
     PF_INPUT_BLOCK_NONE = 0,
-    PF_INPUT_BLOCK_LOCAL_USER = 1, /* 被控端本机物理键鼠正在操作（默认 5 秒本地优先） */
-    PF_INPUT_BLOCK_VIEW_ONLY = 2,  /* 被控端处于仅观看模式（未允许键鼠注入） */
-    PF_INPUT_BLOCK_ELEVATED = 3    /* 被控端前台为管理员窗口或安全桌面，普通用户态进程受 Windows UIPI 限制无法注入（需启用系统服务） */
+    PF_INPUT_BLOCK_LOCAL_USER = 1,          /* 被控端本机物理键鼠正在操作（默认 5 秒本地优先） */
+    PF_INPUT_BLOCK_VIEW_ONLY = 2,           /* 被控端处于仅观看模式（未允许键鼠注入） */
+    PF_INPUT_BLOCK_ELEVATED = 3,            /* 被控端前台为管理员窗口或安全桌面，普通用户态进程受 Windows UIPI 限制无法注入（需启用系统服务） */
+    PF_INPUT_BLOCK_DESKTOP_INACCESSIBLE = 4 /* 被控端处于锁屏、屏保或 UAC 安全桌面，普通用户态进程无法采集画面（需启用系统服务） */
 } pf_input_block_reason;
 
 /*

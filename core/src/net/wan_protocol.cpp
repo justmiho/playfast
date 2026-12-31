@@ -728,7 +728,6 @@ bool open_signal_frame(const uint8_t *datagram, size_t size, const std::array<ui
     out_hdr.request_id = get_u32(pt.data() + 3);
     out_hdr.timestamp_ms = get_u64(pt.data() + 7);
 
-    const size_t payload_len = ct_len - kSignalInnerHeaderSize;
     out_payload.assign(pt.data() + kSignalInnerHeaderSize, pt.data() + ct_len);
     OPENSSL_cleanse(pt.data(), pt.size());
 
@@ -917,7 +916,7 @@ std::vector<uint8_t> encode_client_connect_req(const SignalClientConnectReq &msg
     std::vector<uint8_t> buf;
     buf.reserve(96);
     append_device_id(buf, msg.target_device_id);
-    append_u8(buf, msg.force_relay ? 1u : 0u);
+    append_u8(buf, (msg.force_relay ? 1u : 0u) | (msg.notify_busy ? 2u : 0u));
     append_candidates(buf, msg.client_lan_candidates);
     return buf;
 }
@@ -930,9 +929,24 @@ bool decode_client_connect_req(const uint8_t *data, size_t len, SignalClientConn
         return false;
     }
     out.force_relay = (p[0] & 1u) != 0;
+    out.notify_busy = (p[0] & 2u) != 0;
     ++p;
     --rem;
     return read_candidates(p, rem, out.client_lan_candidates) && rem == 0;
+}
+
+std::vector<uint8_t> encode_busy_offer(uint64_t offer_id)
+{
+    std::vector<uint8_t> body;
+    append_u64(body, offer_id);
+    return body;
+}
+
+bool decode_busy_offer(const uint8_t *data, size_t len, uint64_t &offer_id)
+{
+    if (!data || len != 8) return false;
+    offer_id = get_u64(data);
+    return offer_id != 0;
 }
 
 std::vector<uint8_t> encode_session_offer(const SignalSessionOffer &msg, const std::array<uint8_t, 16> &host_token)

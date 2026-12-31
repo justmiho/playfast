@@ -82,6 +82,36 @@ Item {
             return item
         }
 
+        function test_agentOnlyAfterNegotiation() {
+            const button = control("toolbarAgentButton")
+            const full = control("toolbarFullscreenButton")
+            let requests = 0
+            bar.agentRequested.connect(() => requests++)
+            verify(!button.visible)
+            bar.agentReady = true
+            waitForRendering(bar)
+            verify(button.visible)
+            mouseClick(button)
+            compare(requests, 1)
+            bar.floatingOverlay = true
+            bar.fullscreen = true
+            bar.displays = [{index: 0, label: "显示器 1"}, {index: 1, label: "显示器 2"}]
+            bar.displayCount = 2
+            for (const w of [1100, 990, 960, 930, 900, 880, 800, 760, 720, 690, 645, 620, 600, 585, 540, 510, 460]) {
+                bar.width = w
+                waitForRendering(bar)
+                verify(button.visible && full.visible)
+                verify(button.x + button.width <= full.x)
+                verify(full.mapToItem(bar, 0, 0).x + full.width <= bar.width,
+                       [bar.width, full.x, full.width, button.x, button.width,
+                        ...Array.from(button.parent.children, child => child.visible ? child.objectName + ":" + child.width : "-")].join(" "))
+            }
+            mouseClick(button)
+            compare(requests, 2)
+            bar.agentReady = false
+            verify(!button.visible)
+        }
+
         function test_orderAndDefaultReadouts() {
             const res = control("toolbarResolution")
             const lat = control("toolbarLatency")

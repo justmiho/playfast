@@ -19,14 +19,20 @@ QtObject {
     property bool updateCheckBusy: false
     property string updateCheckStatus: ""
     property bool serviceSupported: false
+    property bool installedBuild: false
     property bool serviceManaged: false
     property string serviceInstallState: "not_installed"
     property bool serviceActionBusy: false
     property string serviceActionMessage: ""
+    property bool serviceOnboardingDismissed: false
+    property bool serviceOnboardingCompleted: false
+    readonly property bool serviceOnboardingVisible: serviceSupported && !installedBuild && !serviceManaged
+        && !serviceOnboardingDismissed && !serviceOnboardingCompleted
     property int installServiceCalls: 0
     property int startServiceCalls: 0
     property int stopServiceCalls: 0
     property int uninstallServiceCalls: 0
+    property int dismissOnboardingCalls: 0
     property string openedUrl: ""
     property var recentDevices: []
     property string copied: ""
@@ -64,13 +70,25 @@ QtObject {
         installServiceCalls += 1
         serviceInstallState = "running"
         serviceManaged = true
+        serviceOnboardingCompleted = true
         serviceActionMessage = "安装并启动 SYSTEM 服务完成"
     }
     function startSystemService() {
         startServiceCalls += 1
         serviceInstallState = "running"
         serviceManaged = true
+        serviceOnboardingCompleted = true
         serviceActionMessage = "启动 SYSTEM 服务完成"
+    }
+    function acceptServiceOnboarding() {
+        if (serviceInstallState === "stopped")
+            startSystemService()
+        else
+            installAndStartService()
+    }
+    function dismissServiceOnboarding() {
+        dismissOnboardingCalls += 1
+        serviceOnboardingDismissed = true
     }
     function stopSystemService() {
         stopServiceCalls += 1

@@ -103,6 +103,7 @@ enum class ControlMessageType : uint8_t {
     select_format = 12,
     stream_capabilities = 13,
     set_view_size = 14,
+    agent_session = 15,
 };
 
 enum class ClipboardFormat : uint8_t {
@@ -111,9 +112,10 @@ enum class ClipboardFormat : uint8_t {
 
 enum class InputBlockReason : uint8_t {
     none = 0,
-    local_user_active = 1, // 被控端本地物理键鼠正在操作（默认 5 秒本地优先）
-    view_only = 2,         // 被控端处于仅观看模式（未允许键鼠注入）
-    uipi_elevated = 3,     // 被控端前台为管理员窗口或安全桌面，普通用户态进程受 UIPI 限制无法注入
+    local_user_active = 1,    // 被控端本地物理键鼠正在操作（默认 5 秒本地优先）
+    view_only = 2,            // 被控端处于仅观看模式（未允许键鼠注入）
+    uipi_elevated = 3,        // 被控端前台为管理员窗口或安全桌面，普通用户态进程受 UIPI 限制无法注入
+    desktop_inaccessible = 4, // 被控端处于锁屏、屏保或 UAC 安全桌面，普通权限无法采集画面（需启用系统服务）
 };
 
 enum class AuthStatus : uint8_t {
@@ -276,6 +278,7 @@ bool decode_stream_capabilities(const uint8_t *payload, size_t len, StreamCapabi
 
 std::vector<uint8_t> encode_set_view_size(const SetViewSizeMsg &msg);
 bool decode_set_view_size(const uint8_t *payload, size_t len, SetViewSizeMsg &out);
+std::vector<uint8_t> encode_agent_session(const uint8_t *payload, size_t len);
 
 // 流式帧解码器：应对 QUIC stream 任意拆包/粘包。
 struct DecodedControlFrame {

@@ -30,10 +30,15 @@
 
 #include "d3d11_renderer.h"
 #include <commctrl.h>
+#include "playfast/agent.h"
 #include "playfast/builtin_server.h"
 #include "playfast/core.h"
 #include "../core/src/win/local_host_marker.h"
 #include "../launcher/credential_input.h"
+#include "../launcher/session_exit.h"
+#if defined(PF_VOICE_CAPTURE)
+#include "voice_capture.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -43,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -50,6 +56,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 
 #if defined(_WIN32)
 #  if defined(PF_SESSION_BUILDING)
@@ -384,6 +391,11 @@ struct ChildHwndGuard {
     }
 };
 
+struct EmbedAgentOut {
+    uint32_t kind = 0;
+    std::string json;
+};
+
 struct EmbedControlState {
     std::mutex mutex;
     HWND target_hwnd = nullptr;
@@ -402,6 +414,9 @@ struct EmbedControlState {
     bool has_select_format = false;
     pf_codec select_format_codec = static_cast<pf_codec>(0);
     bool select_format_chroma_444 = false;
+    bool has_ai_mic = false;
+    bool ai_mic_on = false;
+    std::deque<EmbedAgentOut> ai_outbound;
 };
 
 LRESULT CALLBACK embedded_child_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -450,12 +465,27 @@ HWND create_embedded_child_hwnd(HWND parent_hwnd, int x, int y, int w, int h)
 void start_embed_stdin_reader(const std::shared_ptr<EmbedControlState> &state)
 {
     std::thread([state] {
-        char buf[256]{};
-        while (std::fgets(buf, sizeof(buf), stdin) != nullptr) {
-            std::string_view line(buf);
-            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
-                line.remove_suffix(1);
+        std::string line_buf;
+        char chunk[4096]{};
+        auto read_line = [&](std::string &out) -> bool {
+            out.clear();
+            while (std::fgets(chunk, sizeof(chunk), stdin) != nullptr) {
+                const size_t n = std::strlen(chunk);
+                if (out.size() + n <= PF_AGENT_MAX_MESSAGE_BYTES + 32u) {
+                    out.append(chunk, n);
+                }
+                SecureZeroMemory(chunk, sizeof(chunk));
+                if (n > 0 && out.back() == '\n') {
+                    return true;
+                }
             }
+            return !out.empty();
+        };
+        while (read_line(line_buf)) {
+            while (!line_buf.empty() && (line_buf.back() == '\r' || line_buf.back() == '\n')) {
+                line_buf.pop_back();
+            }
+            std::string_view line(line_buf);
             if (line.empty()) {
                 continue;
             }
@@ -464,15 +494,26 @@ void start_embed_stdin_reader(const std::shared_ptr<EmbedControlState> &state)
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
                 if (state->closing) {
+                    SecureZeroMemory(line_buf.data(), line_buf.size());
                     return;
                 }
                 wake_hwnd = state->target_hwnd;
-                if (line.rfind("RECT ", 0) == 0) {
+                if (line.rfind("AI_WS ", 0) == 0) {
+                    state->ai_outbound.push_back({PF_AGENT_MSG_WS_JSON, std::string(line.substr(6))});
+                } else if (line.rfind("AI_RPC ", 0) == 0) {
+                    state->ai_outbound.push_back({PF_AGENT_MSG_RPC_REQUEST, std::string(line.substr(7))});
+                } else if (line == "AI_MIC 1") {
+                    state->ai_mic_on = true;
+                    state->has_ai_mic = true;
+                } else if (line == "AI_MIC 0") {
+                    state->ai_mic_on = false;
+                    state->has_ai_mic = true;
+                } else if (line.rfind("RECT ", 0) == 0) {
                     int x = 0;
                     int y = 0;
                     int w = 0;
                     int h = 0;
-                    if (sscanf_s(buf + 5, "%d %d %d %d", &x, &y, &w, &h) == 4 && w >= 1 && h >= 1) {
+                    if (sscanf_s(line_buf.c_str() + 5, "%d %d %d %d", &x, &y, &w, &h) == 4 && w >= 1 && h >= 1) {
                         state->x = x;
                         state->y = y;
                         state->w = w;
@@ -489,14 +530,14 @@ void start_embed_stdin_reader(const std::shared_ptr<EmbedControlState> &state)
                     state->focus_requested = true;
                 } else if (line.rfind("SELECT_DISPLAY ", 0) == 0) {
                     unsigned int disp = 0;
-                    if (sscanf_s(buf + 15, "%u", &disp) == 1 && disp < PF_MAX_DISPLAYS) {
+                    if (sscanf_s(line_buf.c_str() + 15, "%u", &disp) == 1 && disp < PF_MAX_DISPLAYS) {
                         state->select_display_index = disp;
                         state->has_select_display = true;
                     }
                 } else if (line.rfind("SELECT_FORMAT ", 0) == 0) {
                     unsigned int codec_val = 0;
                     unsigned int chroma_val = 0;
-                    if (sscanf_s(buf + 14, "%u %u", &codec_val, &chroma_val) == 2
+                    if (sscanf_s(line_buf.c_str() + 14, "%u %u", &codec_val, &chroma_val) == 2
                         && (codec_val == PF_CODEC_H264 || codec_val == PF_CODEC_HEVC || codec_val == PF_CODEC_AV1)
                         && chroma_val <= 1u) {
                         state->select_format_codec = static_cast<pf_codec>(codec_val);
@@ -508,6 +549,8 @@ void start_embed_stdin_reader(const std::shared_ptr<EmbedControlState> &state)
                     stop_reading = true;
                 }
             }
+            SecureZeroMemory(line_buf.data(), line_buf.size());
+            line_buf.clear();
             if (wake_hwnd != nullptr) {
                 PostMessageW(wake_hwnd, WM_NULL, 0, 0);
             }
@@ -1157,6 +1200,9 @@ std::string format_input_block_tag(const pf_session_stats &stats, bool embedded)
     if (stats.remote_input_block_reason == PF_INPUT_BLOCK_ELEVATED) {
         return embedded ? "  [管理员窗口受限 · 请在被控端开启系统服务]" : "  [ELEVATED WINDOW · ENABLE SYSTEM SERVICE]";
     }
+    if (stats.remote_input_block_reason == PF_INPUT_BLOCK_DESKTOP_INACCESSIBLE) {
+        return embedded ? "  [锁屏/安全桌面受限 · 请在被控端开启系统服务]" : "  [SECURE DESKTOP · ENABLE SYSTEM SERVICE]";
+    }
     return {};
 }
 
@@ -1557,17 +1603,13 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         if (options.duration_s == 0 && !options.ui_session) {
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "playfast", pf_result_string(result), window.get());
         }
-        if (options.ui_session) {
-            if (result == PF_ERR_AUTH) {
-                return 3;
-            }
-            if (result == PF_ERR_UNSUPPORTED) {
-                return 4;
-            }
-        }
-        return 1;
+        return options.ui_session ? pf::session_exit::failure(result) : 1;
     }
     const std::unique_ptr<pf_session, SessionDeleter> session(raw_session);
+#if defined(PF_VOICE_CAPTURE)
+    pf::ui_agent::LiveVoiceCapture live_mic;
+#endif
+    std::vector<uint8_t> agent_rx_buf(PF_AGENT_MAX_MESSAGE_BYTES);
 
     uint32_t last_sent_view_w = config.view_width;
     uint32_t last_sent_view_h = config.view_height;
@@ -1621,6 +1663,7 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
     std::string last_mouse_lock_tag;
     bool last_remote_blocked = false;
     pf_input_block_reason last_block_reason = PF_INPUT_BLOCK_NONE;
+    bool last_desktop_blocked = false;
     const auto update_window_title = [&] {
         if (embedded) {
             return;
@@ -1804,6 +1847,19 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         if (!running) {
             return;
         }
+        if (embedded && (!options.ui_session || reported_authentication)) {
+            uint32_t ai_kind = 0;
+            size_t ai_size = 0;
+            for (int i = 0; i < 32 && pf_session_agent_recv(session.get(), &ai_kind, agent_rx_buf.data(),
+                                                            agent_rx_buf.size(), &ai_size) == PF_OK; ++i) {
+                std::string text(reinterpret_cast<const char *>(agent_rx_buf.data()), ai_size);
+                for (char &ch : text) {
+                    if (ch == '\r' || ch == '\n') ch = ' ';
+                }
+                std::fprintf(stdout, "PF_AI_MSG %u %s\n", ai_kind, text.c_str());
+                std::fflush(stdout);
+            }
+        }
         sync_view_size();
         cursor_controller.poll(session.get());
         cursor_controller.sync_state();
@@ -1814,17 +1870,7 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         if (result < 0) {
             failure = std::string(pf_result_string(result)) + ": " + pf_session_last_error(session.get());
             SDL_Log("session failed: %s", failure.c_str());
-            if (options.ui_session) {
-                if (result == PF_ERR_AUTH) {
-                    exit_code = 3;
-                } else if (result == PF_ERR_UNSUPPORTED) {
-                    exit_code = 4;
-                } else {
-                    exit_code = 1;
-                }
-            } else {
-                exit_code = 1;
-            }
+            exit_code = options.ui_session ? pf::session_exit::failure(result) : 1;
             running = false;
             return;
         }
@@ -1920,6 +1966,9 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             bool apply_select_format = false;
             pf_codec select_fmt_codec = static_cast<pf_codec>(0);
             bool select_fmt_chroma444 = false;
+            bool apply_ai_mic = false;
+            bool next_ai_mic = false;
+            std::deque<EmbedAgentOut> ai_out;
             bool quit_now = false;
             {
                 std::lock_guard<std::mutex> lock(embed_control->mutex);
@@ -1951,15 +2000,54 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                     select_fmt_chroma444 = embed_control->select_format_chroma_444;
                     embed_control->has_select_format = false;
                 }
+                if (embed_control->has_ai_mic) {
+                    apply_ai_mic = true;
+                    next_ai_mic = embed_control->ai_mic_on;
+                    embed_control->has_ai_mic = false;
+                }
+                if (!embed_control->ai_outbound.empty()) {
+                    ai_out.swap(embed_control->ai_outbound);
+                }
                 if (embed_control->quit_requested) {
                     quit_now = true;
                     embed_control->quit_requested = false;
                 }
             }
             if (quit_now) {
+#if defined(PF_VOICE_CAPTURE)
+                live_mic.stop();
+#endif
+                for (auto &m : ai_out) SecureZeroMemory(m.json.data(), m.json.size());
                 release_remote_inputs();
                 running = false;
                 break;
+            }
+            for (auto &m : ai_out) {
+                pf_session_agent_send(session.get(), m.kind,
+                                      reinterpret_cast<const uint8_t *>(m.json.data()), m.json.size());
+                SecureZeroMemory(m.json.data(), m.json.size());
+            }
+            if (apply_ai_mic) {
+#if defined(PF_VOICE_CAPTURE)
+                if (next_ai_mic) {
+                    pf_session *sess_ptr = session.get();
+                    live_mic.start(
+                        [sess_ptr](const uint8_t *pcm, size_t n) {
+                            pf_session_agent_send(sess_ptr, PF_AGENT_MSG_WS_AUDIO, pcm, n);
+                        },
+                        [] {
+                            std::fprintf(stdout, "PF_AI_MIC_ERROR\n");
+                            std::fflush(stdout);
+                        });
+                } else {
+                    live_mic.stop();
+                }
+#else
+                if (next_ai_mic) {
+                    std::fprintf(stdout, "PF_AI_MIC_ERROR\n");
+                    std::fflush(stdout);
+                }
+#endif
             }
             if (apply_select_display) {
                 if (pf_session_select_display(session.get(), select_disp_idx) == PF_OK) {
@@ -2103,6 +2191,24 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                 break;
             }
             case SDL_EVENT_KEY_DOWN: {
+                if (embedded && !event.key.repeat) {
+                    const SDL_Keymod m = event.key.mod;
+                    const bool ctrl = (m & SDL_KMOD_CTRL) != 0;
+                    const bool alt = (m & SDL_KMOD_ALT) != 0;
+                    const bool shift = (m & SDL_KMOD_SHIFT) != 0;
+                    const bool gui = (m & SDL_KMOD_GUI) != 0;
+                    if (ctrl && alt && !shift && !gui && event.key.key == SDLK_A) {
+                        release_remote_inputs();
+                        std::fprintf(stdout, "PF_AI_OPEN\n");
+                        std::fflush(stdout);
+                        break;
+                    }
+                    if (ctrl && !alt && !shift && !gui && event.key.key == SDLK_SPACE) {
+                        std::fprintf(stdout, "PF_AI_TOGGLE_MIC\n");
+                        std::fflush(stdout);
+                        break;
+                    }
+                }
                 bool mute_changed = false;
                 if (handle_hotkey(window.get(), event.key, audio_output, cursor_controller, session.get(), mute_changed,
                                   embedded)) {
@@ -2227,12 +2333,18 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             const std::string input_tag = format_input_block_tag(net, embedded);
             const bool blocked_now = net.remote_input_blocked != 0;
             const auto reason_now = static_cast<pf_input_block_reason>(net.remote_input_block_reason);
+            const bool desktop_blocked_now = blocked_now && reason_now == PF_INPUT_BLOCK_DESKTOP_INACCESSIBLE;
+            if (options.ui_session && reported_authentication && desktop_blocked_now != last_desktop_blocked) {
+                last_desktop_blocked = desktop_blocked_now;
+                std::fprintf(stdout, "PF_DESKTOP_BLOCKED %d\n", desktop_blocked_now ? 1 : 0);
+                std::fflush(stdout);
+            }
             if (blocked_now != last_remote_blocked || reason_now != last_block_reason) {
                 if (blocked_now && reason_now == PF_INPUT_BLOCK_LOCAL_USER) {
                     SDL_Log("remote input paused: host local keyboard/mouse active (%u ms)",
                             net.remote_input_block_remaining_ms);
-                } else if (blocked_now && reason_now == PF_INPUT_BLOCK_ELEVATED) {
-                    SDL_Log("remote input blocked by Windows UIPI / secure desktop on host "
+                } else if (blocked_now && (reason_now == PF_INPUT_BLOCK_ELEVATED || reason_now == PF_INPUT_BLOCK_DESKTOP_INACCESSIBLE)) {
+                    SDL_Log("remote capture/input blocked by Windows UIPI / secure desktop on host "
                             "(enable PlayfastService on the controlled machine)");
                 } else if (!blocked_now && last_remote_blocked) {
                     SDL_Log("remote input resumed");

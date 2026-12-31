@@ -493,11 +493,44 @@ void test_quic_control_flows()
         CHECK(c2.start(c2cfg, bus.now_ns, c2_send, err));
         pump_pair(bus, host, host_ep, c2, client2_ep);
         CHECK(c2.state() == pf::net::QuicControlClient::State::failed);
-        CHECK(c2.error_result() == PF_ERR_AUTH);
+        CHECK(c2.error_result() == PF_ERR_BUSY);
         CHECK(c2.auth_rejected());
         CHECK(reject_count >= 1);
         CHECK(host.has_active_client());
         CHECK(host.active_client()->media_client_id == 0x11223344u);
+
+        // 验证已认证连接上的加密 MiniSkydive 隧道双向透传。
+        std::vector<uint8_t> host_got_agent;
+        std::vector<uint8_t> client_got_agent;
+        {
+            pf::net::QuicControlHost ahost;
+            pf::net::QuicHostCallbacks ahcb;
+            ahcb.on_agent_message = [&](std::vector<uint8_t> p) { host_got_agent = std::move(p); };
+            CHECK(ahost.start(hcfg, std::move(ahcb), err));
+
+            pf::net::QuicControlClient aclient;
+            pf::net::QuicClientConfig accfg = c1cfg;
+            accfg.on_agent_message = [&](std::vector<uint8_t> p) { client_got_agent = std::move(p); };
+            auto ac_send = [&](const pf::net::Endpoint &to, const uint8_t *d, size_t n) {
+                bus.send(client1_ep, to, d, n);
+            };
+            CHECK(aclient.start(accfg, bus.now_ns, ac_send, err));
+            pump_pair(bus, ahost, host_ep, aclient, client1_ep);
+            CHECK(aclient.state() == pf::net::QuicControlClient::State::authenticated);
+
+            const std::vector<uint8_t> up = {3, '{', '"', 'k', '"', ':', '1', '}'};
+            CHECK(aclient.send_agent_message(up.data(), up.size(), bus.now_ns, ac_send));
+            pump_pair(bus, ahost, host_ep, aclient, client1_ep, 20);
+            CHECK(host_got_agent == up);
+
+            const std::vector<uint8_t> down = {1, '{', '"', 'o', 'k', '"', ':', '1', '}'};
+            auto ah_send = [&](const pf::net::Endpoint &to, const uint8_t *d, size_t n) {
+                bus.send(host_ep, to, d, n);
+            };
+            CHECK(ahost.send_agent_message(down.data(), down.size(), bus.now_ns, ah_send));
+            pump_pair(bus, ahost, host_ep, aclient, client1_ep, 20);
+            CHECK(client_got_agent == down);
+        }
 
         // c1 优雅关闭：host 立刻释放控制权，c3 马上就能接上。
         c1.close(bus.now_ns, c1_send);

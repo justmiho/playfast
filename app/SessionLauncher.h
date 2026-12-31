@@ -1,6 +1,8 @@
 #pragma once
 
+#include "AgentController.h"
 #include "DeviceHistory.h"
+#include "PackageManager.h"
 
 #include <QList>
 #include <QObject>
@@ -101,11 +103,16 @@ class SessionLauncher : public QObject
     Q_PROPERTY(QString hostError READ hostError NOTIFY hostStatusChanged)
 
     Q_PROPERTY(bool serviceSupported READ serviceSupported CONSTANT)
+    Q_PROPERTY(bool installedBuild READ installedBuild CONSTANT)
     Q_PROPERTY(bool serviceManaged READ serviceManaged NOTIFY serviceStateChanged)
     Q_PROPERTY(QString serviceInstallState READ serviceInstallState NOTIFY serviceStateChanged)
     Q_PROPERTY(QString hostDesktopName READ hostDesktopName NOTIFY hostStatusChanged)
     Q_PROPERTY(bool serviceActionBusy READ serviceActionBusy NOTIFY serviceStateChanged)
     Q_PROPERTY(QString serviceActionMessage READ serviceActionMessage NOTIFY serviceStateChanged)
+    Q_PROPERTY(bool serviceOnboardingVisible READ serviceOnboardingVisible NOTIFY serviceStateChanged)
+    Q_PROPERTY(bool agentSupported READ agentSupported CONSTANT)
+    Q_PROPERTY(QObject *agent READ agent CONSTANT)
+    Q_PROPERTY(QObject *packages READ packages CONSTANT)
 
 public:
     explicit SessionLauncher(QObject *parent = nullptr);
@@ -199,11 +206,16 @@ public:
     QString hostError() const { return m_hostError; }
 
     bool serviceSupported() const;
+    bool installedBuild() const { return m_installedBuild; }
     bool serviceManaged() const { return m_serviceManaged; }
     QString serviceInstallState() const { return m_serviceInstallState; }
     QString hostDesktopName() const { return m_hostDesktopName; }
     bool serviceActionBusy() const { return m_serviceActionBusy; }
     QString serviceActionMessage() const { return m_serviceActionMessage; }
+    bool serviceOnboardingVisible() const;
+    bool agentSupported() const;
+    QObject *agent() const { return m_agent; }
+    QObject *packages() const { return m_packages; }
 
     Q_INVOKABLE void connectTo(const QString &host, const QString &accessCode);
     Q_INVOKABLE void reconnectDevice(const QString &deviceId);
@@ -234,6 +246,8 @@ public:
     Q_INVOKABLE void startSystemService();
     Q_INVOKABLE void stopSystemService();
     Q_INVOKABLE void uninstallSystemService();
+    Q_INVOKABLE void acceptServiceOnboarding();
+    Q_INVOKABLE void dismissServiceOnboarding();
     Q_INVOKABLE void refreshServiceState();
     Q_INVOKABLE void setWindowHiddenInTray(bool hidden);
 
@@ -250,6 +264,7 @@ signals:
     void remoteSessionStarted();
     void remoteSessionClosed();
     void toggleFullscreenRequested();
+    void openAgentRequested();
     void identityChanged();
     void localAddressesChanged();
     void hostConfigChanged();
@@ -270,6 +285,8 @@ private:
     };
 
     DeviceHistory m_history;
+    AgentController *m_agent = nullptr;
+    PackageManager *m_packages = nullptr;
     void startSession(const QString &target, const QString &code, const QString &fingerprint,
                       bool ignoreSavedFormat = false, PathOverride pathOverride = PathOverride::Default,
                       int busyRetriesLeft = 0);
@@ -326,10 +343,16 @@ private:
     QString m_hostError;
     QString m_hostDesktopName;
 
+    bool m_installedBuild = false;
+    bool m_serviceInitialProbeDone = false;
+    bool m_serviceOnboardingDismissed = false;
+    bool m_serviceOnboardingCompleted = false;
     bool m_serviceManaged = false;
     QString m_serviceInstallState = QStringLiteral("not_installed");
     bool m_serviceActionBusy = false;
     QString m_serviceActionMessage;
+
+    void markServiceOnboardingCompleted();
 
     QProcess *m_hostProcess = nullptr;
     QByteArray m_hostStdoutBuffer;

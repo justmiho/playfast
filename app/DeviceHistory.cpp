@@ -101,7 +101,7 @@ bool DeviceHistory::confirm(const QString &expectedId, const QString &code, cons
         : QString();
     QString preferredCodec;
     bool preferredChroma444 = false;
-    if (const auto *existing = find(expectedId)) {
+    if (const auto *existing = find(expectedId); existing && existing->fingerprint == fingerprint) {
         if (hostName.isEmpty())
             hostName = existing->hostName;
         if (platform.isEmpty())

@@ -59,7 +59,9 @@ const char *pf_result_string(pf_result result)
     case PF_ERR_CONNECTION:
         return "cannot reach the remote host";
     case PF_ERR_AUTH:
-        return "authentication failed or host busy";
+        return "authentication failed";
+    case PF_ERR_BUSY:
+        return "remote host is busy";
     }
     return "unknown error";
 }

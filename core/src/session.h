@@ -4,7 +4,7 @@
 //   - Host：被控端。实现是 win/stream_host.cpp 的 StreamHost。
 #pragma once
 
-#include "playfast/core.h"
+#include "playfast/agent.h"
 
 #include <memory>
 #include <string>
@@ -14,6 +14,8 @@ namespace pf {
 class Session {
 public:
     virtual ~Session() = default;
+    virtual pf_result agent_send(uint32_t, const uint8_t *, size_t) { return PF_ERR_UNSUPPORTED; }
+    virtual pf_result agent_recv(uint32_t &, uint8_t *, size_t, size_t &) { return PF_ERR_UNSUPPORTED; }
     virtual pf_result acquire_frame(uint32_t timeout_ms, pf_frame &frame) = 0;
     virtual pf_result read_audio(float *out_pcm, uint32_t max_frames, uint32_t &out_frames) = 0;
     virtual pf_result poll_cursor(uint64_t last_serial, pf_cursor_shape &out_cursor, uint8_t *out_rgba,

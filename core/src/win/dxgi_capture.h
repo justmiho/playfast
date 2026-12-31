@@ -58,9 +58,11 @@ public:
     uint32_t height() const { return height_; }
     DXGI_FORMAT format() const { return format_; }
     const RECT &output_rect() const { return output_rect_; }
+    const std::string &output_name() const { return output_name_; }
     bool has_cursor() const { return has_cursor_; }
     const net::NormalizedCursor &cursor() const { return cursor_; }
     const std::string &last_error() const { return last_error_; }
+    bool desktop_inaccessible() const { return desktop_inaccessible_; }
 
 private:
     DxgiCapture() = default;
@@ -72,9 +74,11 @@ private:
     ComPtr<IDXGIOutput1> output_;
     ComPtr<IDXGIOutputDuplication> duplication_;
     RECT output_rect_{};
+    std::string output_name_; // fresh DXGI descriptor, never the startup fallback
     bool frame_held_ = false;
     bool first_frame_ = true;
     bool follow_input_desktop_ = false;
+    bool desktop_inaccessible_ = false;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;

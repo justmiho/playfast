@@ -151,6 +151,7 @@ void SignalingService::rotate_server_keys(const pf::net::ServerAuthKeys &new_key
     auth_keys_ = new_keys;
     online_hosts_.clear();
     pending_offers_.clear();
+    recent_connect_grants_.clear();
     recent_nonce_set_.clear();
     recent_nonce_fifo_.clear();
     pf::net::random_bytes_csprng(cookie_secret_.data(), cookie_secret_.size());
@@ -477,6 +478,7 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
 
         OnlineHost host{};
         host.device_id = final_id;
+        host.registration = next_registration_++;
         host.srflx = src;
         host.lan_candidates = msg.lan_candidates;
         host.cert_fingerprint = msg.cert_fingerprint;
@@ -554,15 +556,28 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
 
         const OnlineHost &host = it->second;
 
-        // 幂等去重：控制端在高 RTT/丢包下重传 client_connect_req 时，复用同一 offer_id/slot/session_nonce，
-        // 避免新 offer 覆盖被控端状态导致两端 slot 与 nonce 失配。
+        // v2 keeps the request ID across retransmissions, but changes it on
+        // redial even when the UDP endpoint and requested path are identical.
         const ConnectDedupKey dedup_key{src.addr_be, src.port_be, host.device_id};
         auto dit = recent_connect_grants_.find(dedup_key);
+        const auto live = [now_ms](uint64_t created) {
+            return now_ms >= created && now_ms - created <= kConnectGrantDedupTtlMs;
+        };
         if (dit != recent_connect_grants_.end()) {
             const CachedConnectGrant &cached = dit->second;
-            if (now_ms >= cached.created_ms && now_ms - cached.created_ms <= kConnectGrantDedupTtlMs
-                && cached.force_relay == req.force_relay) {
-                if (pending_offers_.find(cached.offer.offer_id) != pending_offers_.end()) {
+            const bool current = live(cached.created_ms) && cached.registration == host.registration;
+            if (current && hdr.request_id == cached.request_id) {
+                if (cached.force_relay != req.force_relay || cached.notify_busy != req.notify_busy) return;
+                if (cached.busy) {
+                    // The previous slot was released. Never send its old
+                    // connect grant during the request deduplication window.
+                    auto response = hdr;
+                    response.op = pf::net::SignalOp::connect_grant;
+                    response.status = pf::net::SignalStatus::busy;
+                    send_reply(src, response, {}, send);
+                    return;
+                }
+                if (auto it_pending = pending_offers_.find(cached.offer.offer_id); it_pending != pending_offers_.end()) {
                     pf::net::SignalHeader oh{};
                     oh.version = pf::net::kSignalProtocolVersion;
                     oh.op = pf::net::SignalOp::session_offer;
@@ -577,7 +592,20 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
                 send_reply(src, gh, pf::net::encode_connect_grant(cached.grant), send);
                 return;
             }
-            recent_connect_grants_.erase(dit);
+            if (current) {
+                size_t live_ids = 0;
+                for (const auto &[id, created] : cached.retired) {
+                    if (!live(created)) continue;
+                    if (id == hdr.request_id) return;
+                    ++live_ids;
+                }
+                // Hard bound even if the per-IP rate table is reset. Never
+                // evict a live ID to make room for another attempt.
+                if (live_ids >= 512) {
+                    ++stats_.rate_limit_drops;
+                    return;
+                }
+            }
         }
 
         RelayAllocation alloc{};
@@ -600,6 +628,10 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
         PendingOffer pending{};
         pending.offer_id = offer_id;
         pending.host_device_id = host.device_id;
+        pending.registration = host.registration;
+        pending.client = src;
+        pending.request_id = hdr.request_id;
+        pending.notify_busy = req.notify_busy;
         pending.worker_index = alloc.worker_index;
         pending.slot_token24 = alloc.slot_token24;
         pending.created_ms = now_ms;
@@ -639,9 +671,20 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
         gh.op = pf::net::SignalOp::connect_grant;
         gh.status = pf::net::SignalStatus::ok;
         send_reply(src, gh, pf::net::encode_connect_grant(grant), send);
-        if (recent_connect_grants_.size() < 4096) {
+        if (dit != recent_connect_grants_.end() || recent_connect_grants_.size() < 4096) {
             CachedConnectGrant cached{};
+            // Do not discard a valid cache entry until allocation succeeds.
+            // Per-source rate limiting bounds this list within the 10 s TTL.
+            if (dit != recent_connect_grants_.end() && dit->second.registration == host.registration
+                && live(dit->second.created_ms)) {
+                cached.retired = std::move(dit->second.retired);
+                std::erase_if(cached.retired, [&](const auto &item) { return !live(item.second); });
+                cached.retired.emplace_back(dit->second.request_id, dit->second.created_ms);
+            }
             cached.created_ms = now_ms;
+            cached.registration = host.registration;
+            cached.request_id = hdr.request_id;
+            cached.notify_busy = req.notify_busy;
             cached.force_relay = req.force_relay;
             cached.offer = offer;
             cached.grant = grant;
@@ -671,9 +714,25 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
             hit->second.latest_host_ts_ms = hdr.timestamp_ms;
         }
         auto oit = pending_offers_.find(ack.offer_id);
-        if (oit != pending_offers_.end()) {
-            if (!ack.accepted && release_relay_) {
-                release_relay_(oit->second.worker_index, oit->second.slot_token24);
+        if (oit != pending_offers_.end() && oit->second.host_device_id == ack.device_id
+            && oit->second.registration == hit->second.registration) {
+            if (!ack.accepted) {
+                const auto &pending = oit->second;
+                const ConnectDedupKey key{pending.client.addr_be, pending.client.port_be, pending.host_device_id};
+                auto cached = recent_connect_grants_.find(key);
+                if (cached != recent_connect_grants_.end() && cached->second.offer.offer_id == ack.offer_id) {
+                    cached->second.busy = true;
+                    cached->second.offer = {};
+                    cached->second.grant = {};
+                }
+                if (release_relay_) release_relay_(pending.worker_index, pending.slot_token24);
+                if (pending.notify_busy) {
+                    // The original grant may already be in flight. Correlate
+                    // using the stored client request, not the host ACK header.
+                    const pf::net::SignalHeader busy{pf::net::kSignalProtocolVersion, pf::net::SignalOp::connect_grant,
+                        pf::net::SignalStatus::busy, pending.request_id, now_ms};
+                    send_reply(pending.client, busy, pf::net::encode_busy_offer(pending.offer_id), send);
+                }
             }
             pending_offers_.erase(oit);
         }

@@ -313,6 +313,7 @@ struct SignalClientConnectReq {
     std::string target_device_id;
     bool force_relay = false;
     std::vector<WireEndpoint> client_lan_candidates;
+    bool notify_busy = false; // flags bit 1; older v2 servers inspect only bit 0
 };
 
 struct SignalSessionOffer {
@@ -366,6 +367,9 @@ bool decode_host_heartbeat_ack(const uint8_t *data, size_t len, SignalHostHeartb
 
 std::vector<uint8_t> encode_client_connect_req(const SignalClientConnectReq &msg);
 bool decode_client_connect_req(const uint8_t *data, size_t len, SignalClientConnectReq &out);
+// Optional CONNECT_GRANT/busy follow-up. No endpoint or relay credentials.
+std::vector<uint8_t> encode_busy_offer(uint64_t offer_id);
+bool decode_busy_offer(const uint8_t *data, size_t len, uint64_t &offer_id);
 
 std::vector<uint8_t> encode_session_offer(const SignalSessionOffer &msg, const std::array<uint8_t, 16> &host_token);
 bool decode_and_verify_session_offer(const uint8_t *data, size_t len, const std::array<uint8_t, 16> &host_token,

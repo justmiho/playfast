@@ -5,6 +5,9 @@
 CMakeUserPresets.json
 *.local.cmake
 
+# Local MCP connection bundle contains a private transport URL.
+/dsh-bundles/pc-c1c91751-mcp/
+
 # 本地运行生成的服务器密钥与数据文件
 server.key
 devices.tab
@@ -12,8 +15,12 @@ service.conf
 /data/
 /srv_data/
 
-# IDE
+# IDE & build/cache artifacts
 *.user
+*.obj
+*.pyc
+__pycache__/
+/NVIDIA Corporation/
 .qtcreator/
 .vs/
 .vscode/

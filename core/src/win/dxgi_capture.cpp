@@ -41,6 +41,7 @@ std::unique_ptr<DxgiCapture> DxgiCapture::create(ComPtr<ID3D11Device> device, co
 HRESULT DxgiCapture::open()
 {
     duplication_.Reset();
+    output_name_.clear();
     frame_held_ = false;
 
     if (follow_input_desktop_) {
@@ -52,8 +53,12 @@ HRESULT DxgiCapture::open()
 
     const HRESULT hr = output_->DuplicateOutput(device_.Get(), &duplication_);
     if (FAILED(hr)) {
+        if (hr == E_ACCESSDENIED || hr == DXGI_ERROR_SESSION_DISCONNECTED) {
+            desktop_inaccessible_ = true;
+        }
         return hr;
     }
+    desktop_inaccessible_ = false;
 
     DXGI_OUTDUPL_DESC desc{};
     duplication_->GetDesc(&desc);
@@ -63,6 +68,7 @@ HRESULT DxgiCapture::open()
     DXGI_OUTPUT_DESC output_desc{};
     if (SUCCEEDED(output_->GetDesc(&output_desc))) {
         output_rect_ = output_desc.DesktopCoordinates;
+        if (output_desc.AttachedToDesktop) output_name_ = narrow(output_desc.DeviceName);
     }
     first_frame_ = true;
     dxgi_has_visible_ = false;
@@ -351,6 +357,7 @@ DxgiCapture::Status DxgiCapture::acquire(uint32_t timeout_ms, CapturedFrame &fra
         }
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
             duplication_.Reset(); // 下次进来时重建
+            output_name_.clear();
             if (refresh_cursor_state(true)) {
                 any_cursor_changed = true;
             }
