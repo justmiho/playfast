@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 from dataclasses import replace
 import json
 import os
@@ -879,6 +880,7 @@ class HostBridge:
         self.audio_seq = 0
         self.frame_lock = asyncio.Lock()
         self.latest_frame: Any = None
+        self._recent_frames: deque[Any] = deque(maxlen=32)
         self.latest_monitor_bounds: tuple[int, int, int, int] | None = None
         self.active_roi: tuple[int, int, int, int] | None = None
         self._roi_exit_pending_at = 0.0
@@ -920,6 +922,7 @@ class HostBridge:
                 self.session.runtime.cfg.agent.display_target = target
         self._reset_roi_state()
         self.latest_frame = None
+        self._recent_frames.clear()
         self.latest_monitor_bounds = None
 
     def _frame_norm_to_monitor(self, nx: float, ny: float, f_ref: Any = None) -> tuple[float, float]:
@@ -1038,10 +1041,22 @@ class HostBridge:
                 MEDIA_HEADER.pack(1, time.monotonic() - self.t0, frame.seq) + frame.jpeg_bytes
             )
             self.latest_frame = frame
+            self._recent_frames.append(replace(frame, jpeg_bytes=b""))
             await self.ws.push_text(json.dumps({
                 "type": event_type,
                 "data": {**extra, "seq": frame.seq},
             }))
+
+    def _lookup_frame(self, frame_seq: int | str | None) -> Any:
+        if frame_seq is None:
+            return self.latest_frame
+        key = str(frame_seq)
+        for fr in reversed(self._recent_frames):
+            if str(getattr(fr, "seq", "")) == key:
+                return fr
+        if self.latest_frame is not None and str(getattr(self.latest_frame, "seq", "")) == key:
+            return self.latest_frame
+        return None
 
     async def upload_fresh_baseline(self) -> None:
         try:
@@ -1075,7 +1090,7 @@ class HostBridge:
             asyncio.create_task(self._handle_frame_request(str(d.get("request_id", ""))))
             return
         if etype == "computer.commands":
-            asyncio.create_task(self._handle_commands(d.get("cmds") or []))
+            asyncio.create_task(self._handle_commands(d.get("cmds") or [], default_frame_seq=d.get("frame_seq")))
             return
 
         if etype == "live.state":
@@ -1115,11 +1130,13 @@ class HostBridge:
                 "data": {"request_id": req_id, "ok": False},
             }))
 
-    async def _handle_commands(self, cmds: list[Any]) -> None:
+    async def _handle_commands(self, cmds: list[Any], *, default_frame_seq: int | str | None = None) -> None:
         from skydive_agent.actions.windows_executor import resolve_windows_display
 
         assert self.ws is not None
         results: list[dict[str, Any]] = []
+        need_refresh = False
+        _POINTER_VERBS = ("move", "click", "double_click", "right_click", "drag", "scroll", "mouse_down", "mouse_up")
         for item in cmds:
             if not isinstance(item, dict):
                 item = {}
@@ -1153,35 +1170,75 @@ class HostBridge:
                     ok, err = True, None
                 else:
                     tgt = item.get("target")
-                    f_ref = self.latest_frame
-                    if tgt and f_ref and f_ref.width > 0 and f_ref.height > 0:
-                        local_nx = max(0.0, min(1.0, float(tgt.get("x", 0)) / float(f_ref.width)))
-                        local_ny = max(0.0, min(1.0, float(tgt.get("y", 0)) / float(f_ref.height)))
-                        nx, ny = self._frame_norm_to_monitor(local_nx, local_ny, f_ref)
-                        if parsed.verb in ("click", "double_click", "right_click", "drag"):
+                    frame_seq = item.get("frame_seq", default_frame_seq if default_frame_seq is not None else item.get("seq"))
+                    f_ref = self._lookup_frame(frame_seq) if parsed.verb in _POINTER_VERBS else self.latest_frame
+                    exec_frame = f_ref
+                    precheck_err: str | None = None
+                    if parsed.verb in _POINTER_VERBS:
+                        if f_ref is None or getattr(f_ref, "display_bounds", None) is None or f_ref.width <= 0 or f_ref.height <= 0:
+                            precheck_err = "stale_frame"
+                        elif tgt is not None and not isinstance(tgt, dict):
+                            precheck_err = "display_mismatch"
+                        elif isinstance(tgt, dict) and "display" in tgt and str(tgt["display"]) != str(f_ref.display_id):
+                            precheck_err = "display_mismatch"
+                        else:
+                            # If f_ref is a zoomed 1:1 ROI frame, verify its parent monitor still exists and
+                            # clear display_id before passing to upstream WindowsExecutor (whose display_mismatch
+                            # check compares display_bounds strictly against full-monitor bounds).
+                            fb = (
+                                int(f_ref.display_bounds[0]),
+                                int(f_ref.display_bounds[1]),
+                                int(f_ref.display_bounds[2]),
+                                int(f_ref.display_bounds[3]),
+                            )
+                            parent_mon = _ROI_BOUNDS_TO_MONITOR.get(fb)
+                            if parent_mon is not None and parent_mon != fb:
+                                cur_mon = resolve_windows_display(self.effective_display_target())
+                                cur_bounds = (
+                                    int(cur_mon["left"]),
+                                    int(cur_mon["top"]),
+                                    int(cur_mon["width"]),
+                                    int(cur_mon["height"]),
+                                )
+                                if (f_ref.display_id and str(cur_mon["id"]) != str(f_ref.display_id)) or cur_bounds != parent_mon:
+                                    precheck_err = "display_mismatch"
+                                else:
+                                    exec_frame = replace(f_ref, display_id="")
+                    if precheck_err is not None:
+                        ok, err = False, precheck_err
+                    else:
+                        if tgt and f_ref and f_ref.width > 0 and f_ref.height > 0:
+                            local_nx = max(0.0, min(1.0, float(tgt.get("x", 0)) / float(f_ref.width)))
+                            local_ny = max(0.0, min(1.0, float(tgt.get("y", 0)) / float(f_ref.height)))
+                            nx, ny = self._frame_norm_to_monitor(local_nx, local_ny, f_ref)
+                            if parsed.verb in ("click", "double_click", "right_click", "drag"):
+                                self.writer.send_json(MSG_WS_JSON, {
+                                    "type": "touch.ripple",
+                                    "data": {"nx": round(nx, 4), "ny": round(ny, 4), "verb": parsed.verb},
+                                })
+                        self.executor.display_target = self.effective_display_target()
+                        res = await self.executor.execute(parsed, exec_frame)
+                        ok, err = res.ok, res.error
+                        if ok and self.active_roi is not None and parsed.verb in ("click", "double_click", "right_click", "drag"):
+                            self.active_roi = None
+                            self._roi_exit_pending_at = time.monotonic()
+                            self.screen_capture.reset()
+                        if not ok and err and "Windows UIPI" in str(err):
+                            err = _rewrite_playfast_uipi_error(str(err))
                             self.writer.send_json(MSG_WS_JSON, {
-                                "type": "touch.ripple",
-                                "data": {"nx": round(nx, 4), "ny": round(ny, 4), "verb": parsed.verb},
+                                "type": "error",
+                                "data": {"code": "uipi", "message": err},
                             })
-                    self.executor.display_target = self.effective_display_target()
-                    res = await self.executor.execute(parsed, f_ref)
-                    ok, err = res.ok, res.error
-                    if ok and self.active_roi is not None and parsed.verb in ("click", "double_click", "right_click", "drag"):
-                        self.active_roi = None
-                        self._roi_exit_pending_at = time.monotonic()
-                        self.screen_capture.reset()
-                    if not ok and err and "Windows UIPI" in str(err):
-                        err = _rewrite_playfast_uipi_error(str(err))
-                        self.writer.send_json(MSG_WS_JSON, {
-                            "type": "error",
-                            "data": {"code": "uipi", "message": err},
-                        })
+                    if err in ("stale_frame", "display_mismatch"):
+                        need_refresh = True
             exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
             results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
         await self.ws.push_text(json.dumps({
             "type": "computer.command.results",
             "data": {"results": results},
         }))
+        if need_refresh:
+            asyncio.create_task(self.upload_fresh_baseline())
 
     async def screen_loop(self) -> None:
         while not self.stop_event.is_set():

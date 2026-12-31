@@ -158,9 +158,12 @@ void AgentController::setBarVisible(bool visible)
 bool AgentController::busy() const
 {
     if (hasActiveTask()) return true;
-    const QString s = (m_statusDetail.isEmpty() ? m_statusLabel : m_statusDetail).toLower();
-    return s == QStringLiteral("working") || s == QStringLiteral("thinking") || s == QStringLiteral("planning")
-        || s == QStringLiteral("action") || s == QStringLiteral("search") || s == QStringLiteral("tool");
+    auto isWorking = [](const QString &raw) {
+        const QString s = raw.trimmed().toLower();
+        return s == QStringLiteral("working") || s == QStringLiteral("thinking") || s == QStringLiteral("planning")
+            || s == QStringLiteral("action") || s == QStringLiteral("search") || s == QStringLiteral("tool");
+    };
+    return isWorking(m_statusLabel) || isWorking(m_statusDetail);
 }
 
 QString AgentController::statusBadge() const
