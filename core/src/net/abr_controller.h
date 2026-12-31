@@ -97,6 +97,9 @@ public:
     // 若调用方紧接着按返回的目标码率重建了硬件编码器，传 mark_applied = true 同步刷新已生效码率。
     uint32_t update_max_bitrate_kbps(uint32_t new_max_bitrate_kbps, bool mark_applied = false);
 
+    // 用户运行期显式修改 ABR 开关或目标/上限码率时调用：立即更新目标码率并标记需尽快应用到编码器。
+    uint32_t reconfigure(bool enabled, uint32_t new_max_bitrate_kbps, bool mark_applied = false);
+
     uint32_t target_bitrate_kbps() const { return target_kbps_; }
     uint32_t applied_bitrate_kbps() const { return applied_kbps_; }
     uint32_t effective_max_kbps() const { return effective_cap_kbps(); }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "playfast/client_common.h"
+
 #include <QDateTime>
 #include <QList>
 #include <QString>
@@ -20,6 +22,7 @@ public:
         QString sessionOnlyCode;
         QString preferredCodec;
         bool preferredChroma444 = false;
+        QString lastDirectAddress;
         QString pairingCode() const;
     };
 
@@ -29,13 +32,18 @@ public:
     static QString normalizeCodec(const QString &raw);
     bool confirm(const QString &expectedId, const QString &code, const QByteArray &event, const QString &expectedFingerprint = {});
     bool setPreferredFormat(const QString &id, const QString &codec, bool chroma444);
+    bool setDirectAddress(const QString &id, const QString &directAddress);
     bool invalidateCode(const QString &id, const QString &fingerprint, const QString &attemptedCode);
     bool remove(const QString &id);
     const Device *find(const QString &id) const;
+    pf::client::ReconnectRoute resolveReconnectRoute(const QString &id, bool hasConfiguredServer) const;
     QVariantList model() const;
     void load(const QSettings &settings);
     void save(QSettings &settings) const;
 
 private:
+    void syncStore();
+
+    pf::client::DeviceHistoryStore m_store;
     QList<Device> m_devices;
 };

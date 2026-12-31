@@ -332,4 +332,22 @@ uint32_t AbrController::update_max_bitrate_kbps(uint32_t new_max_bitrate_kbps, b
     return target_kbps_;
 }
 
+uint32_t AbrController::reconfigure(bool enabled, uint32_t new_max_bitrate_kbps, bool mark_applied)
+{
+    config_.enabled = enabled;
+    config_.max_bitrate_kbps =
+        std::max(new_max_bitrate_kbps != 0 ? new_max_bitrate_kbps : 20000u, config_.min_bitrate_kbps);
+    config_.initial_bitrate_kbps = config_.max_bitrate_kbps;
+    const uint32_t next_cap = effective_cap_kbps();
+    target_kbps_ = next_cap;
+    consecutive_overuse_ = 0;
+    if (mark_applied) {
+        applied_kbps_ = target_kbps_;
+        force_apply_ = false;
+    } else {
+        force_apply_ = (target_kbps_ != applied_kbps_);
+    }
+    return target_kbps_;
+}
+
 } // namespace pf::net

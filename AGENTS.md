@@ -1,23 +1,24 @@
 # AGENTS.md — Playfast 开发指南
 
-本文件记录核心架构红线与关键工作流文档入口，供人类开发者与 AI Agent 协作遵循。
+仅保留核心架构红线与文档入口；设计细节与 SOP 见下方细则。
 
 ## 架构红线
 
-1. **单可执行文件 + 动态角色模块**：唯一用户入口为 `playfast.exe`，按子命令动态加载 `playfast_ui`、`playfast_host`、`playfast_session`、`playfast_service`、`playfast_service_worker`。角色间禁止越界依赖（`host` / `service` 严禁依赖 Qt/SDL，`session` 严禁依赖 Qt）。
-2. **Qt LGPLv3 合规**：`playfast_ui` 仅动态链接 LGPL Qt 6 模块（`Qt6::Quick`、`Qt6::QuickControls2`），禁止引入 `Qt6::Widgets` 或静态链接 Qt。
-3. **上游 `third_party/miniskydive` 只读**：禁止直接修改子模块内源码；Playfast 专属集成、协议适配与扩展统一维护在 `integrations/miniskydive/host_bridge.py` 与 `agent/` 中。
-4. **安全与权限边界**：
-   - `PlayfastService`（`NT AUTHORITY\SYSTEM`）启动 MiniSkydive 时，Python 必须经 `WTSQueryUserToken` 降权回普通交互用户，**严禁以 `LOCAL SYSTEM` 运行 Python 或 `bash` 工具**。
-   - 穿透管理员窗口 UIPI 统一走 `agent/miniskydive_host_win.cpp` 的私有管道 `msg_host_input_inject (7)` / `msg_host_input_result (8)` 代理 `SendInput`（该两类帧严禁进入 QUIC 网络隧道）。
-5. **Windows 双形态与数据包解耦**：
-   - **安装版**（原生 `installer/` → `playfast-setup.exe`）：默认注册并启动 `PlayfastService`，写入 `.playfast_manifest` 并预建可写的 `%ProgramData%\playfast\packages`。
-   - **绿色携带版**（`portable.zip`）：无 `.playfast_manifest`，首次运行弹出 `ServiceGuideDialog.qml` 引导授权并持久化记忆。
-   - **AI Core 与离线语音包**：独立纯数据包（`.zip` + `manifest.json`），主包仅内嵌 32 KB `bridge/host_bridge.py`，运行时按 `<exe_dir>\packages\` → `%ProgramData%\playfast\packages\` → `%LOCALAPPDATA%\playfast\packages\` 自动发现并热加载。
+1. **动态角色与 Qt LGPLv3**：唯一入口 `playfast.exe` 动态加载 `playfast_{ui,host,session,service,service_worker}`；`host`/`service` 禁 Qt/SDL，`session` 禁 Qt；`playfast_ui` 仅动态链接 `Qt6::Quick` / `Qt6::QuickControls2`，禁 `Qt6::Widgets` 与静态 Qt。
+2. **`third_party/miniskydive` 只读（严格跟踪官方上游，改子模块须审批）**：默认只读且直接跟踪官方 `MiG-NJU/MiniSkydive`，桥接、代理与 Agent 拓展一律在主仓库 `integrations/miniskydive/` 与 `agent/` 无侵入实现；**未经用户明确批准，严禁修改子模块内任何文件或提交**。
+3. **安全与权限边界**：`PlayfastService`（`SYSTEM`）拉起 MiniSkydive 须 `WTSQueryUserToken` 降权，**严禁以 `SYSTEM` 运行 Python/`bash`**；管理员窗口 UIPI 走 `agent/miniskydive_host_win.cpp` 私有帧 `7`/`8` 代理 `SendInput`，严禁入 QUIC。
+4. **Windows 双形态与数据包**：安装版默认启 `PlayfastService` 并写 `.playfast_manifest`；携带版首次引导授权并持久化；AI Core 与离线语音包为独立纯数据包，主包仅内嵌轻量 `bridge/` 热加载。
+5. **跨平台 `core` 与 Android 边界**：`core/src/` 与 `core/src/net/` 保持纯跨平台 C++20（禁 Win32/D3D11/JNI）；Android 仅用 NDK `AMediaCodec` 纯硬解零拷贝直出 `SurfaceView`（禁软解），仅静态链 `OpenSSL`/`ngtcp2`/`Opus`（禁 Qt/SDL3/FFmpeg）；`android/` 独立构建，禁干扰桌面根 CMake。
+6. **双端同源与 UI 双向同步**：
+   - 控制端共享逻辑（AI 协议与配置、设备历史/路由、校验、更新清单与 SHA-256）**只允许改 `core/src/client/`**（补 `tests/client_common_test.cpp`），严禁在 `app/` 或 `android/` 双写；JNI 传文本/JSON 统一走 UTF-8 `jbyteArray`（禁 `NewStringUTF`）。
+   - 改动 `app/` 或 `android/` 的 UI/设置/Tokens/术语，**同一任务内必须双向同步另一端**并对齐 `docs/ui-contract.json`；平台专有项须显式挂接 `PlatformCapabilities` 并同步 `docs/android-architecture.md` §7.3。
+7. **双端联检门禁**：涉及 `core/src/client/` 或跨端 UI 的改动，完成前必须跑通 `build\check-all.ps1`。
 
-## 细则与文档索引
+## 细则索引
 
-- **升级上游 `third_party/miniskydive` 细则（SOP）**：[docs/miniskydive-upstream-sync.md](docs/miniskydive-upstream-sync.md)
-- **技术方案与架构设计**：[docs/design.md](docs/design.md)
-- **打包发布与里程碑记录**：[docs/roadmap.md](docs/roadmap.md)
-- **内存与显存优化说明**：[docs/memory-optimization.md](docs/memory-optimization.md)
+- [Android 控制端架构与开发细则](docs/android-architecture.md)
+- [跨端 UI 令牌与能力契约真源](docs/ui-contract.json)
+- [`third_party/miniskydive` 外部拓展与上游同步 SOP](docs/miniskydive-upstream-sync.md)
+- [技术方案与架构设计](docs/design.md)
+- [打包发布与里程碑记录](docs/roadmap.md)
+- [内存与显存优化说明](docs/memory-optimization.md)

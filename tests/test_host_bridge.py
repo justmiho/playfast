@@ -304,7 +304,7 @@ def main() -> int:
         async def execute(self, cmd: Any, frame: Any = None) -> Any:
             from skydive_agent.types import ActionResult
 
-            if cmd.verb in ("click", "double_click", "right_click", "move"):
+            if cmd.verb in ("click", "double_click", "right_click", "move", "mouse_down", "mouse_up"):
                 pbounds = self._resolve_target_bounds(frame)
                 px, py = map_windows_coords(
                     cmd.args["x"], cmd.args["y"], frame=frame, primary_bounds=pbounds, coord_space=self.coord_space
@@ -394,6 +394,7 @@ def main() -> int:
             b_inst.executor = _RecordingWindowsExecutor(coord_space="pixel", display_target="auto")
             b_inst.ws = hb.BridgeWebSocket(b_inst._on_server_text)
             b_inst.session = SkydiveAppSession(b_inst.ws, b_inst.app.state.runtime)
+            b_inst.bind_session_local_executor(b_inst.session)
             b_inst.session.runtime.llm = fake_llm
             b_inst.session.runtime.reflector.llm = fake_llm
 
@@ -449,11 +450,248 @@ def main() -> int:
                     f"touch.ripple not remapped to full monitor: {ripples[-1]} vs ({exp_nx}, {exp_ny})"
                 )
 
-                # Also verify manual `zoom` -> `zoom_out` command handling.
+                # Also verify manual `zoom` -> `zoom_out` command handling and `_local_executor` (`mouse_down` / `mouse_up`) routing.
                 await b_inst._handle_commands([{"cmd_id": "z1", "line": "zoom 640 270", "target": {"x": 640, "y": 270}}])
                 assert b_inst.active_roi is not None
+                await b_inst.upload_fresh_baseline()
+                await asyncio.sleep(0.03)
+                roi_fr = b_inst.latest_frame
+                assert roi_fr is not None and roi_fr.display_bounds != (0, 0, phys_w, phys_h)
+                rx0, ry0, rw0, rh0 = roi_fr.display_bounds
+                md_cmd = parse_action_line(f"mouse_down {rw0 // 2} {rh0 // 2}")
+                mu_cmd = parse_action_line(f"mouse_up {rw0 // 2} {rh0 // 2}")
+                assert md_cmd is not None and mu_cmd is not None
+                clicked_physical.clear()
+                md_res = await b_inst.session._wire_executor.execute(md_cmd, roi_fr)
+                assert md_res.ok, f"mouse_down failed on ROI frame: {md_res.error}"
+                assert b_inst.active_roi is not None, "active_roi must remain active between mouse_down and mouse_up"
+                mu_res = await b_inst.session._wire_executor.execute(mu_cmd, roi_fr)
+                assert mu_res.ok, f"mouse_up failed on ROI frame: {mu_res.error}"
+                assert b_inst.active_roi is None, "active_roi must auto-reset after mouse_up"
+                assert len(clicked_physical) == 2, f"Expected mouse_down + mouse_up via proxied executor, got {clicked_physical}"
                 await b_inst._handle_commands([{"cmd_id": "z2", "line": "zoom_out"}])
                 assert b_inst.active_roi is None
+
+                # 7. Verify Playfast execution config patch (`/v1/config` playfast block),
+                #    step-1 `say` without `done` continuation, and Persistent Goal Supervisor closed loop!
+                b_inst._apply_playfast_config({
+                    "max_steps_per_task": 12,
+                    "click_hover_ms": 25,
+                    "click_hold_ms": 40,
+                    "remote_esc_stop": False,
+                })
+                assert b_inst.max_steps_per_task == 12
+                assert b_inst.session.runtime.cfg.agent.max_steps_per_task == 12
+                assert b_inst.click_hover_ms == 25 and b_inst.click_hold_ms == 40
+                # Use 2-step budget for fast test execution of max_steps -> Goal round 2 auto-continuation.
+                b_inst.session.runtime.cfg.agent.max_steps_per_task = 2
+
+                class _GoalTestLLM:
+                    def __init__(self) -> None:
+                        self.fast_turn = 0
+                        self.last_usage: dict[str, int] = {"prompt_tokens": 120, "completion_tokens": 12}
+                        self.last_ttft_ms: float = 8.0
+
+                    def for_session(self, session_id: str) -> "_GoalTestLLM":
+                        return self
+
+                    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                        self.fast_turn += 1
+                        if self.fast_turn <= 2:
+                            # Round 1 hits max_steps=2 -> Goal Supervisor must auto-continue Round 2!
+                            yield "wait 50\n"
+                        elif self.fast_turn == 3:
+                            # Round 2 encounters a human blocker -> must auto-pause goal!
+                            yield 'say "[GOAL_BLOCKED] 需要手动完成安全验证"\ndone "blocked"\n'
+                        elif self.fast_turn == 4:
+                            # Resumed Round 3 step 1: test step-1 say WITHOUT done -> must NOT stop early!
+                            yield 'say "验证已通过，正在结算"\n'
+                        else:
+                            # Round 3 continuation completes the overall goal!
+                            yield 'say "[GOAL_DONE] 已完成整局目标"\ndone "[GOAL_DONE] all finished"\n'
+
+                    async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                        if self.fast_turn <= 2 or self.fast_turn == 4:
+                            body = '{"task_completed": false, "should_continue": true, "next_action_plan": "continue"}'
+                        else:
+                            body = '{"task_completed": true, "should_continue": false, "next_action_plan": ""}'
+                        return LLMCallResult(
+                            content=body,
+                            reasoning_content="",
+                            ttft_ms=5.0,
+                            elapsed_ms=10.0,
+                            usage={"prompt_tokens": 100, "completion_tokens": 14},
+                        )
+
+                    async def aclose(self) -> None:
+                        return None
+
+                goal_llm = _GoalTestLLM()
+                b_inst.session.runtime.llm = goal_llm
+                b_inst.session.runtime.reflector.llm = goal_llm
+                b_inst.goal_done_autoclear_s = 0.18
+                ui_events.clear()
+
+                # Start persistent goal -> Round 1 hits max_steps(2) -> auto-continues Round 2 -> hits [GOAL_BLOCKED] -> pauses!
+                await b_inst.handle_pipe_message(
+                    hb.MSG_WS_JSON,
+                    json.dumps({"type": "goal.set", "data": {"text": "完整打完一局排位", "active": True}}).encode("utf-8"),
+                )
+                for _ in range(150):
+                    if b_inst.goal_state == "paused" and b_inst.goal_round >= 2:
+                        break
+                    await asyncio.sleep(0.03)
+                assert b_inst.goal_round == 2, f"Expected auto-continuation into round 2, got round={b_inst.goal_round}"
+                assert b_inst.goal_state == "paused", f"Expected goal auto-paused on [GOAL_BLOCKED], got {b_inst.goal_state}"
+                blocked_evs = [
+                    e["data"] for e in ui_events
+                    if e.get("type") == "goal.updated" and e.get("data", {}).get("blocked")
+                ]
+                assert blocked_evs, f"Expected blocked goal.updated event, got {ui_events}"
+                say_texts = [e["data"].get("text", "") for e in ui_events if e.get("type") == "say"]
+                assert all("[GOAL_BLOCKED]" not in t for t in say_texts), f"Raw tag leaked into UI say: {say_texts}"
+
+                # Resume goal -> Round 3 finishes with [GOAL_DONE] -> goal_state == "done"!
+                await b_inst.handle_pipe_message(
+                    hb.MSG_WS_JSON,
+                    json.dumps({"type": "goal.resume", "data": {}}).encode("utf-8"),
+                )
+                for _ in range(120):
+                    if b_inst.goal_state == "done":
+                        break
+                    await asyncio.sleep(0.03)
+                assert b_inst.goal_state == "done", f"Expected goal_state == done, got {b_inst.goal_state}"
+
+                # Choice 2: Goal Bar automatically clears 3s (0.18s in test) after completion!
+                for _ in range(40):
+                    if b_inst.goal_text == "":
+                        break
+                    await asyncio.sleep(0.03)
+                assert b_inst.goal_text == "" and b_inst.goal_state == "", (
+                    f"Expected auto-cleared goal after completion, got text={b_inst.goal_text!r} state={b_inst.goal_state!r}"
+                )
+
+                # Choice A + natural language `goal_set` / `goal_pause` / `goal_clear` wire commands from AI!
+                assert parse_action_line('goal_set "盯紧下载完成并点安装"') is not None
+                await b_inst._handle_commands([{"cmd_id": "g1", "line": 'goal_set "盯紧下载完成并点安装"'}])
+                assert b_inst.goal_text == "盯紧下载完成并点安装" and b_inst.goal_state == "running"
+                await b_inst._handle_commands([{"cmd_id": "g2", "line": "goal_pause"}])
+                assert b_inst.goal_state == "paused"
+                await b_inst._handle_commands([{"cmd_id": "g3", "line": "goal_clear"}])
+                assert b_inst.goal_text == "" and b_inst.goal_state == ""
+
+                # Verify `wait` refreshes `latest_app_frame` even when `live_on == False` (voice paused)!
+                b_inst.live_on = False
+                before_wait_seq = b_inst.session.latest_app_seq
+                before_wait_ts = b_inst.session.latest_app_frame.ts if b_inst.session.latest_app_frame else 0.0
+                await asyncio.sleep(0.02)
+                await b_inst._handle_commands([{"cmd_id": "w1", "line": "wait 30"}])
+                await asyncio.sleep(0.03)
+                assert b_inst.session.latest_app_seq > before_wait_seq, (
+                    f"wait did not publish a fresh frame when live_on=False: {b_inst.session.latest_app_seq} <= {before_wait_seq}"
+                )
+                assert b_inst.session.latest_app_frame is not None and b_inst.session.latest_app_frame.ts > before_wait_ts
+
+                # Verify Apex Pro-Gamer mouse kinematics, zero start/end drift, 5-stage drag,
+                # DSML `drag(x, y, x2, y2)` alias, and `long_press X Y [MS]`!
+                from plugins.win_desktop import create_playfast_windows_executor
+                import plugins.win_desktop as win_desk_mod
+
+                dsml_drag = (
+                    '<｜DSML｜ invoke name="drag">'
+                    '<｜DSML｜ parameter name="x">400</｜DSML｜ parameter>'
+                    '<｜DSML｜ parameter name="y">385</｜DSML｜ parameter>'
+                    '<｜DSML｜ parameter name="x2">700</｜DSML｜ parameter>'
+                    '<｜DSML｜ parameter name="y2">520</｜DSML｜ parameter>'
+                    '</｜DSML｜ invoke>'
+                )
+                parsed_dsml_drag = parse_action_line(dsml_drag)
+                assert parsed_dsml_drag is not None and parsed_dsml_drag.verb == "drag", f"DSML drag failed: {parsed_dsml_drag}"
+                assert parsed_dsml_drag.args == {"x1": 400, "y1": 385, "x2": 700, "y2": 520}
+
+                lp_cmd = parse_action_line("long_press 512 288 120")
+                assert lp_cmd is not None and lp_cmd.verb == "long_press" and lp_cmd.args == {"x": 512, "y": 288, "ms": 120}
+
+                if sys.platform == "win32":
+                    import time as _tmod
+                    from skydive_agent.types import ScreenFrame
+
+                    recorded_batches: list[tuple[float, list[tuple[int, int, int, int]]]] = []
+
+                    class _RecordingInputProxy:
+                        def send_inputs(self, batch: list[Any]) -> None:
+                            ts = _tmod.perf_counter()
+                            events = [
+                                (int(it.type), int(it.u.mi.dwFlags), int(it.u.mi.dx), int(it.u.mi.dy))
+                                for it in batch
+                            ]
+                            recorded_batches.append((ts, events))
+
+                    orig_read_cursor = win_desk_mod._read_os_cursor_pos
+                    orig_list_disps = win_exec_mod.list_windows_displays
+                    win_desk_mod._read_os_cursor_pos = lambda: (100, 100)
+                    win_exec_mod.list_windows_displays = lambda: [
+                        {"id": 1, "device": r"\\.\DISPLAY1", "left": 0, "top": 0, "width": 2560, "height": 1080, "primary": True}
+                    ]
+                    try:
+                        kin_ex = create_playfast_windows_executor(
+                            input_proxy=_RecordingInputProxy(),
+                            display_target="1",
+                        )
+                        test_fr = ScreenFrame(
+                            jpeg_bytes=b"x",
+                            width=2560,
+                            height=1080,
+                            seq=1,
+                            display_bounds=(0, 0, 2560, 1080),
+                            display_id="1",
+                        )
+                        vbounds = win_exec_mod.get_windows_virtual_bounds()
+
+                        # 1) Click: curved multi-point trajectory + exact endpoint zero-drift + hover + hold!
+                        exp_ax, exp_ay = win_exec_mod.normalize_to_win32_absolute(900, 500, vbounds)
+                        click_cmd = parse_action_line("click 900 500")
+                        assert click_cmd is not None
+                        res_c = await kin_ex.execute(click_cmd, test_fr)
+                        assert res_c.ok
+                        move_pts = [ev[2:4] for _, batch in recorded_batches for ev in batch if (ev[1] & 0x0001) != 0]
+                        assert len(move_pts) >= 5, f"Expected multi-point trajectory, got {len(move_pts)} moves"
+                        assert move_pts[-1] == (exp_ax, exp_ay), (
+                            f"Zero-drift violation! Final landing {move_pts[-1]} != exact {(exp_ax, exp_ay)}"
+                        )
+                        down_ts = next(ts for ts, b in recorded_batches for ev in b if (ev[1] & 0x0002) != 0)
+                        up_ts = next(ts for ts, b in recorded_batches for ev in b if (ev[1] & 0x0004) != 0)
+                        assert (up_ts - down_ts) >= 0.024, f"Click hold too short: {(up_ts - down_ts)*1000:.1f}ms"
+
+                        # 2) 5-stage Drag: stationary grab hold before drag movement + stationary drop hold + exact endpoint!
+                        recorded_batches.clear()
+                        drag_cmd = parse_action_line("drag 400 385 700 520")
+                        assert drag_cmd is not None
+                        res_d = await kin_ex.execute(drag_cmd, test_fr)
+                        assert res_d.ok
+                        d_down_idx = next(i for i, (_, b) in enumerate(recorded_batches) if any((ev[1] & 0x0002) != 0 for ev in b))
+                        d_up_idx = next(i for i, (_, b) in enumerate(recorded_batches) if any((ev[1] & 0x0004) != 0 for ev in b))
+                        assert d_up_idx > d_down_idx + 3, "Drag did not emit intermediate trajectory between DOWN and UP"
+                        grab_hold_s = recorded_batches[d_down_idx + 1][0] - recorded_batches[d_down_idx][0]
+                        drop_hold_s = recorded_batches[d_up_idx][0] - recorded_batches[d_up_idx - 1][0]
+                        assert grab_hold_s >= 0.035, f"Grab hold too short (moved immediately after press!): {grab_hold_s*1000:.1f}ms"
+                        assert drop_hold_s >= 0.035, f"Drop hold too short (released 0ms at target!): {drop_hold_s*1000:.1f}ms"
+                        exp_dx2, exp_dy2 = win_exec_mod.normalize_to_win32_absolute(700, 520, vbounds)
+                        last_drag_move = recorded_batches[d_up_idx - 1][1][-1][2:4]
+                        assert last_drag_move == (exp_dx2, exp_dy2), (
+                            f"Drag drop endpoint drifted: {last_drag_move} != {(exp_dx2, exp_dy2)}"
+                        )
+
+                        # 3) Long press: holds ~120ms and releases cleanly
+                        recorded_batches.clear()
+                        res_lp = await kin_ex.execute(lp_cmd, test_fr)
+                        assert res_lp.ok
+                        lp_down = next(ts for ts, b in recorded_batches for ev in b if (ev[1] & 0x0002) != 0)
+                        lp_up = next(ts for ts, b in recorded_batches for ev in b if (ev[1] & 0x0004) != 0)
+                        assert (lp_up - lp_down) >= 0.10, f"long_press hold too short: {(lp_up - lp_down)*1000:.1f}ms"
+                    finally:
+                        win_desk_mod._read_os_cursor_pos = orig_read_cursor
+                        win_exec_mod.list_windows_displays = orig_list_disps
             finally:
                 await b_inst.ws.close()
                 await asyncio.gather(sess_task, return_exceptions=True)
@@ -463,6 +701,131 @@ def main() -> int:
     finally:
         win_exec_mod.capture_windows_image = orig_cap_img
         win_exec_mod.resolve_windows_display = orig_res_disp
+
+    # 8. Windows regression: verify `open_app` escapes even a strict `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+    #    parent Job Object (without `JOB_OBJECT_LIMIT_BREAKAWAY_OK`), so games/apps like WeGame never die
+    #    when remote control disconnects and `host_bridge.py` terminates.
+    if sys.platform == "win32":
+        import ctypes
+        import ctypes.wintypes as wt
+        import time
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _JOB_BASIC(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wt.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wt.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wt.DWORD),
+                ("SchedulingClass", wt.DWORD),
+            ]
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [("c", ctypes.c_uint64 * 6)]
+
+        class _JOB_EXT(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOB_BASIC),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        with tempfile.TemporaryDirectory(prefix="pf_job_survive_") as jdir:
+            pid_path = Path(jdir) / "spawned_pid.txt"
+            helper_py = Path(jdir) / "detached_target.py"
+            helper_py.write_text(
+                f"import os, time\nopen({str(pid_path)!r}, 'w').write(str(os.getpid()))\ntime.sleep(15)\n",
+                encoding="utf-8",
+            )
+            launcher_bat = Path(jdir) / "launch_target.bat"
+            launcher_bat.write_text(
+                f'@echo off\n"{sys.executable}" "{helper_py}"\n',
+                encoding="utf-8",
+            )
+            worker_py = Path(jdir) / "in_job_worker.py"
+            worker_py.write_text(
+                "import asyncio, sys\n"
+                f"sys.path.insert(0, {str(upstream)!r})\n"
+                f"sys.path.insert(0, {str(bridge.parent)!r})\n"
+                "import host_bridge as hb\n"
+                "hb._install_upstream_roi_hooks()\n"
+                "from skydive_agent.actions.windows_executor import WindowsExecutor\n"
+                "ex = WindowsExecutor(app_open_wait_ms=0)\n"
+                f"asyncio.run(ex._open_app({str(launcher_bat)!r}))\n",
+                encoding="utf-8",
+            )
+
+            job = k32.CreateJobObjectW(None, None)
+            assert job, "CreateJobObjectW failed"
+            jinfo = _JOB_EXT()
+            jinfo.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            assert k32.SetInformationJobObject(job, 9, ctypes.byref(jinfo), ctypes.sizeof(jinfo))
+
+            child = subprocess.Popen(
+                [sys.executable, str(worker_py)],
+                creationflags=0x00000004 | 0x08000000,  # CREATE_SUSPENDED | CREATE_NO_WINDOW
+            )
+            h_child = k32.OpenProcess(0x1F0FFF, False, child.pid)
+            assert h_child and k32.AssignProcessToJobObject(job, h_child)
+            ctypes.WinDLL("ntdll").NtResumeProcess(h_child)
+            k32.CloseHandle(h_child)
+            child.wait(timeout=15)
+            assert child.returncode == 0
+
+            for _ in range(50):
+                if pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip():
+                    break
+                time.sleep(0.1)
+            assert pid_path.is_file(), "open_app detached target did not write PID"
+            spawned_pid = int(pid_path.read_text(encoding="utf-8").strip())
+
+            # Closing the Job handle simulates remote disconnect tearing down the host worker Job.
+            k32.CloseHandle(job)
+            time.sleep(0.4)
+
+            h_spawned = k32.OpenProcess(0x1000 | 0x0001, False, spawned_pid)
+            assert h_spawned, "Spawned app process disappeared on Job close"
+            exit_code = wt.DWORD(0)
+            assert k32.GetExitCodeProcess(h_spawned, ctypes.byref(exit_code))
+            still_alive = exit_code.value == 259  # STILL_ACTIVE
+            k32.TerminateProcess(h_spawned, 0)
+            k32.CloseHandle(h_spawned)
+            assert still_alive, f"App launched via open_app was killed by Job close (code={exit_code.value})"
+
+    # 9. Verify modular `plugins/` registry and fault isolation (a failing plugin never crashes HostBridge).
+    default_names = [p.name for p in hb.DEFAULT_PLUGIN_MANAGER.plugins]
+    assert default_names == ["runtime_guards", "roi_zoom", "goal_supervisor", "win_desktop"], default_names
+    assert hb.DEFAULT_PLUGIN_MANAGER.degraded == {}, hb.DEFAULT_PLUGIN_MANAGER.degraded
+
+    isolated_mgr = hb.PluginManager()
+
+    class _BrokenPlugin(hb.BridgePlugin):
+        name = "broken_experimental"
+
+        def install_upstream_hooks(self, manager: hb.PluginManager) -> None:
+            raise RuntimeError("simulated upstream anchor mismatch")
+
+    class _HealthyNotePlugin(hb.BridgePlugin):
+        name = "healthy_note"
+
+        def enrich_memory_turn(self, text: str, frame: Any, extra_frames: list[Any] | None, bridge: Any) -> str:
+            return text + "\n[HealthyPlugin: ok]"
+
+    isolated_mgr.register(_BrokenPlugin())
+    isolated_mgr.register(_HealthyNotePlugin())
+    isolated_mgr.install_all_upstream_hooks()
+    assert "broken_experimental" in isolated_mgr.degraded
+    assert "healthy_note" in isolated_mgr.installed
+    enriched = isolated_mgr.enrich_memory_turn("Screenshot: 1280x720", None, None)
+    assert "[HealthyPlugin: ok]" in enriched
 
     print("test_host_bridge: PASS")
     return 0

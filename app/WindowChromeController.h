@@ -32,6 +32,7 @@ class WindowChromeController : public QObject
     Q_PROPERTY(QColor backgroundColor READ backgroundColor WRITE setBackgroundColor NOTIFY backgroundColorChanged)
     Q_PROPERTY(QColor titleBarColor READ titleBarColor WRITE setTitleBarColor NOTIFY titleBarColorChanged)
     Q_PROPERTY(bool maximized READ maximized NOTIFY maximizedChanged)
+    Q_PROPERTY(bool minimized READ minimized NOTIFY minimizedChanged)
     Q_PROPERTY(bool fullscreen READ fullscreen NOTIFY fullscreenChanged)
     Q_PROPERTY(bool active READ active NOTIFY activeChanged)
     Q_PROPERTY(bool maximizeHovered READ maximizeHovered NOTIFY maximizeHoveredChanged)
@@ -66,6 +67,7 @@ public:
     void setTitleBarColor(const QColor &color);
 
     bool maximized() const { return m_maximized; }
+    bool minimized() const { return m_minimized; }
     bool fullscreen() const { return m_fullscreen; }
     bool active() const { return m_active; }
     bool maximizeHovered() const { return m_maximizeHovered; }
@@ -93,6 +95,7 @@ public:
     Q_INVOKABLE void unregisterInteractiveContainer(QQuickItem *container);
 
     Q_INVOKABLE void minimize();
+    Q_INVOKABLE void restoreFromMinimized();
     Q_INVOKABLE void hideToTray();
     Q_INVOKABLE void toggleMaximize();
     Q_INVOKABLE void enterFullscreen();
@@ -113,6 +116,7 @@ signals:
     void backgroundColorChanged();
     void titleBarColorChanged();
     void maximizedChanged();
+    void minimizedChanged();
     void fullscreenChanged();
     void activeChanged();
     void maximizeHoveredChanged();
@@ -130,6 +134,7 @@ private:
     void removeNativeSubclass();
     void applyDwmAttributes();
     void setMaximized(bool maximized);
+    void setMinimized(bool minimized);
     void setFullscreen(bool fullscreen);
     void setActive(bool active);
     void setMaximizeHovered(bool hovered);
@@ -167,6 +172,7 @@ private:
     QColor m_backgroundColor = QColor(0x1e, 0x1e, 0x1e);
     QColor m_titleBarColor = QColor(0x18, 0x18, 0x18);
     bool m_maximized = false;
+    bool m_minimized = false;
     bool m_fullscreen = false;
     bool m_active = true;
     bool m_maximizeHovered = false;

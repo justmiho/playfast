@@ -103,6 +103,14 @@ typedef enum pf_connection_mode {
 /* 单台被控端最多上报的显示器数量。 */
 #define PF_MAX_DISPLAYS 32u
 
+/* 单块显示器最多上报的可切换物理分辨率模式数量。 */
+#define PF_MAX_DISPLAY_MODES 64u
+
+/* 视频目标码率范围与默认值（kbps）。 */
+#define PF_MIN_BITRATE_KBPS 2000u
+#define PF_MAX_BITRATE_KBPS 100000u
+#define PF_DEFAULT_BITRATE_KBPS 20000u
+
 typedef enum pf_codec {
     PF_CODEC_H264 = 1,
     PF_CODEC_HEVC = 2,
@@ -148,7 +156,12 @@ typedef enum pf_frame_format {
      * 建在 pf_session_config.d3d11_device 上，带 D3D11_BIND_SHADER_RESOURCE，这一帧在第 array_index 个切片里。
      * 在 D3D11 中以 DXGI_FORMAT_R8G8B8A8_UNORM 建 SRV 时，.x = V (Cr)，.y = U (Cb)，.z = Y，.w = A。
      */
-    PF_FRAME_FORMAT_D3D11_AYUV = 3
+    PF_FRAME_FORMAT_D3D11_AYUV = 3,
+    /*
+     * Android 硬件解码（AMediaCodec）已将画面零拷贝提交至绑定的 ANativeWindow*（SurfaceView），
+     * 此时 pf_frame.texture 为 NULL，width / height / index / timing 正常填充。
+     */
+    PF_FRAME_FORMAT_ANDROID_SURFACE = 4
 } pf_frame_format;
 
 typedef enum pf_log_level {
@@ -246,6 +259,13 @@ typedef struct pf_display_info {
     char name[64];
 } pf_display_info;
 
+/* 被控端当前活动显示器支持的一档物理分辨率模式。 */
+typedef struct pf_display_mode {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_hz;
+} pf_display_mode;
+
 /*
  * 本机被控端持久身份：
  *   - device_id：9..32 位纯数字字符串（当前默认 9 位，尽量按本机硬件/系统信息确定性派生，
@@ -340,6 +360,12 @@ typedef struct pf_session_config {
      * 默认 0 表示按需启用音频接收。
      */
     uint32_t disable_audio;
+
+    /*
+     * 可选。原生渲染窗口句柄（Android 传入 ANativeWindow*，可为 NULL 并在运行期通过 pf_session_set_native_window 绑定）。
+     * Windows 桌面端保持 NULL，继续使用 d3d11_device。
+     */
+    void *native_window;
 } pf_session_config;
 
 /*
@@ -420,6 +446,9 @@ typedef struct pf_session_stats {
     uint32_t target_bitrate_kbps;             /* 当前生效目标码率 / 中继上限（kbps） */
     uint32_t nack_disabled;                   /* 非 0：中继或高延迟路径下已关闭视频分包 NACK 重传 */
     uint32_t common_format_mask;              /* 控制端与被控端共同支持的硬件编解码格式位掩码（PF_FORMAT_BIT_*） */
+    uint32_t rx_bitrate_kbps;                 /* 控制端最近 500 ms 实测视频+FEC 接收码率（kbps） */
+    uint32_t abr_disabled;                    /* 非 0：当前会话已切换为固定码率（关闭 ABR） */
+    uint32_t display_modes_serial;            /* 被控端下发当前显示器可用物理分辨率列表时的递增版本号 */
 } pf_session_stats;
 
 /* 被控端：采集这台机器的一块屏幕，编码后发给连上来的控制端。不透明类型。 */
@@ -656,10 +685,44 @@ PF_API pf_result pf_session_select_format(pf_session *session, pf_codec codec, u
 PF_API pf_result pf_session_set_view_size(pf_session *session, uint32_t width, uint32_t height);
 
 /*
+ * 运行期动态调整当前会话的视频目标码率上限与 ABR 模式（零黑屏、不触发关键帧）：
+ *   - bitrate_kbps：目标码率（kbps），0 表示恢复默认（PF_DEFAULT_BITRATE_KBPS），非 0 范围 [PF_MIN_BITRATE_KBPS, PF_MAX_BITRATE_KBPS]；
+ *   - disable_abr：0 表示自适应码率（ABR，最高不超过 bitrate_kbps），非 0 表示固定码率（仍服从中继限速保护）。
+ */
+PF_API pf_result pf_session_set_bitrate(pf_session *session, uint32_t bitrate_kbps, uint32_t disable_abr);
+
+/*
+ * 查询被控端当前活动显示器支持的物理分辨率列表及修改状态（非阻塞，线程安全）。
+ *   - out_modes 可为 NULL（仅查询总数与状态）；
+ *   - out_count 输出总模式数；
+ *   - out_modified / out_orig_width / out_orig_height 可为 NULL，非 NULL 时写入是否已在本会话内修改过系统分辨率及原始宽高。
+ */
+PF_API pf_result pf_session_get_display_modes(pf_session *session, pf_display_mode *out_modes, uint32_t max_modes,
+                                              uint32_t *out_count, uint32_t *out_modified, uint32_t *out_orig_width,
+                                              uint32_t *out_orig_height);
+
+/*
+ * 请求被控端热切换当前活动显示器的 Windows 系统物理分辨率（临时切换，断连或切屏时自动还原）：
+ *   - width 与 height 均为 0 时恢复被控端连接前的原始物理分辨率；
+ *   - refresh_hz 为 0 时由被控端挑选该分辨率下支持的最高刷新率。
+ */
+PF_API pf_result pf_session_set_display_mode(pf_session *session, uint32_t width, uint32_t height, uint32_t refresh_hz);
+
+/*
  * 主动向远端发送一条 UTF-8 文本剪贴板消息（长度上限 PF_MAX_CLIPBOARD_BYTES）。
  * 未开启剪贴板同步或尚未认证时静默忽略并返回 PF_OK。
  */
 PF_API pf_result pf_session_send_clipboard_text(pf_session *session, const char *utf8_text, size_t byte_len);
+
+/* 运行期动态绑定或解绑原生渲染窗口（Android 上传入 ANativeWindow*，Surface 销毁/切后台时传 NULL）。
+ * 保持 QUIC 控制面与会话不断连；绑回新窗口时优先原地换绑，不支持时自动请求关键帧重建硬解器。 */
+PF_API pf_result pf_session_set_native_window(pf_session *session, void *native_window);
+
+/* 非阻塞拉取比 last_serial 更新的远端剪贴板 UTF-8 文本（供 Android 等由上层托管系统剪贴板的平台轮询）。
+ * 无更新返回 PF_NO_FRAME；有更新时写入 *out_serial 与 *out_byte_len：
+ * 若 out_utf8 == NULL 或 capacity <= byte_len（需含结尾 '\0'），返回 PF_ERR_OUT_OF_MEMORY；否则拷贝并以 '\0' 结尾返回 PF_OK。 */
+PF_API pf_result pf_session_poll_clipboard_text(pf_session *session, uint64_t last_serial, uint64_t *out_serial,
+                                                char *out_utf8, size_t capacity, size_t *out_byte_len);
 
 /*
  * 起一个被控端。成功返回时已经在听端口，采集和编码器也已经建好（建不起来会在这里失败）；

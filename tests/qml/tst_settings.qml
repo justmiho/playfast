@@ -237,10 +237,46 @@ Item {
             verify(qtVersion.text.indexOf("6.12.1") >= 0)
             verify(licenseBox.visible)
 
-            // 点击检查更新
+            // 点击检查更新（已是最新）
+            const applyBtn = control("applyUpdateButton")
+            const cancelBtn = control("cancelUpdateButton")
+            const progressBar = control("updateProgressBar")
+            verify(!applyBtn.visible)
+            verify(!cancelBtn.visible)
+            verify(!progressBar.visible)
             compare(updateStatus.text, "当前版本 v0.1.0")
             mouseClick(updateBtn)
             verify(updateStatus.text.indexOf("最新") >= 0)
+
+            // 模拟手动检查发现新版本 -> 显示“立即更新”按钮 -> 点击下载 -> 取消并清理
+            backend.updateAvailable = true
+            backend.updateAvailableVersion = "0.2.0"
+            backend.updateCheckStatus = "发现新版本 v0.2.0（便携版，24.0 MB）"
+            waitForRendering(aboutPanel)
+            verify(applyBtn.visible)
+            compare(applyBtn.text, "立即更新 v0.2.0")
+            compare(updateBtn.text, "重新检查")
+
+            mouseClick(applyBtn)
+            compare(backend.startUpdateCalls, 1)
+            verify(backend.updateDownloading)
+            waitForRendering(aboutPanel)
+            verify(!applyBtn.visible)
+            verify(!updateBtn.visible)
+            verify(cancelBtn.visible)
+            verify(progressBar.visible)
+
+            mouseClick(cancelBtn)
+            compare(backend.cancelUpdateCalls, 1)
+            verify(!backend.updateDownloading)
+            waitForRendering(aboutPanel)
+            verify(!cancelBtn.visible)
+            verify(!progressBar.visible)
+            verify(updateStatus.text.indexOf("临时文件已清理") >= 0)
+
+            backend.updateAvailable = false
+            backend.updateAvailableVersion = ""
+            waitForRendering(aboutPanel)
 
             // 展开与收起 Qt LGPL 许可详情
             const scroll = control("settingsContentScroll")

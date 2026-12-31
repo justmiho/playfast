@@ -18,7 +18,6 @@ struct pf_host {
 };
 
 #if !defined(_WIN32)
-#  include <chrono>
 namespace pf {
 pf_result create_host(const pf_host_config &, bool, std::unique_ptr<Host> &, std::string &error)
 {
@@ -29,20 +28,10 @@ pf_result get_capture_output(uint32_t, pf_output_info &)
 {
     return PF_ERR_UNSUPPORTED;
 }
-int64_t clock_now_us()
-{
-    const auto now = std::chrono::steady_clock::now().time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
-}
 } // namespace pf
 #endif
 
 extern "C" {
-
-int64_t pf_clock_now_us(void)
-{
-    return pf::clock_now_us();
-}
 
 pf_result pf_get_capture_output(uint32_t index, pf_output_info *out_info)
 {

@@ -41,6 +41,10 @@ int main(int argc, char **argv)
         cfg.virtualCursor = false;
         cfg.routeRepliesToCaptions = false;
         cfg.ttsEnabled = true;
+        cfg.maxStepsPerTask = 240;
+        cfg.clickHoverMs = 35;
+        cfg.clickHoldMs = 50;
+        cfg.remoteEscStop = true;
         cfg.save(s);
     }
 
@@ -67,8 +71,17 @@ int main(int argc, char **argv)
         REQUIRE(!loaded.virtualCursor);
         REQUIRE(!loaded.routeRepliesToCaptions);
         REQUIRE(loaded.ttsEnabled);
+        REQUIRE(loaded.maxStepsPerTask == 240);
+        REQUIRE(loaded.clickHoverMs == 35);
+        REQUIRE(loaded.clickHoldMs == 50);
+        REQUIRE(loaded.remoteEscStop);
 
         const QJsonObject payload = loaded.buildRemoteConfigPayload(true);
+        const QJsonObject pfExt = payload.value(QStringLiteral("playfast")).toObject();
+        REQUIRE(pfExt.value(QStringLiteral("max_steps_per_task")).toInt() == 240);
+        REQUIRE(pfExt.value(QStringLiteral("click_hover_ms")).toInt() == 35);
+        REQUIRE(pfExt.value(QStringLiteral("click_hold_ms")).toInt() == 50);
+        REQUIRE(pfExt.value(QStringLiteral("remote_esc_stop")).toBool() == true);
         REQUIRE(payload.value(QStringLiteral("token")).toString() == QStringLiteral("sk-super-secret-llm-key-12345"));
         REQUIRE(payload.value(QStringLiteral("url")).toString() == QStringLiteral("wss://api.openai.com/v1/realtime"));
         REQUIRE(payload.value(QStringLiteral("model")).toString() == QStringLiteral("gpt-4o-realtime-preview"));

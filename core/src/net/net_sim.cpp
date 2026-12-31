@@ -1,14 +1,16 @@
 #include "net_sim.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#  define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#  define NOMINMAX
-#endif
-#include <windows.h>
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
 
-#include <timeapi.h>
+#  include <timeapi.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -87,7 +89,9 @@ NetSim::NetSim(UdpSocket &socket, const NetSimConfig &config)
     , started_us_(steady_us())
     , rng_(config.seed)
 {
+#if defined(_WIN32)
     timeBeginPeriod(1);
+#endif
     if (config_.delay_ms != 0 || config_.jitter_ms != 0) {
         thread_ = std::thread([this] { run(); });
     }
@@ -103,7 +107,9 @@ NetSim::~NetSim()
     if (thread_.joinable()) {
         thread_.join();
     }
+#if defined(_WIN32)
     timeEndPeriod(1);
+#endif
 }
 
 bool NetSim::in_outage(int64_t now_us) const

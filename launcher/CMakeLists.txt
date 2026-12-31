@@ -15,7 +15,7 @@ add_executable(playfast
 target_compile_definitions(playfast PRIVATE PF_VERSION_STRING="${PROJECT_VERSION}")
 
 if(WIN32)
-    target_link_libraries(playfast PRIVATE shell32 user32)
+    target_link_libraries(playfast PRIVATE shell32 user32 advapi32)
     set_target_properties(playfast PROPERTIES WIN32_EXECUTABLE ON)
 elseif(UNIX AND NOT APPLE)
     target_link_libraries(playfast PRIVATE ${CMAKE_DL_LIBS})

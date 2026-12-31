@@ -26,7 +26,27 @@ public:
     virtual pf_result select_display(uint32_t display_index) = 0;
     virtual pf_result select_format(pf_codec codec, bool chroma_444) = 0;
     virtual pf_result set_view_size(uint32_t width, uint32_t height) = 0;
+    virtual pf_result set_bitrate(uint32_t bitrate_kbps, bool disable_abr) = 0;
+    virtual pf_result get_display_modes(pf_display_mode *out_modes, uint32_t max_modes, uint32_t &out_count,
+                                        uint32_t &out_modified, uint32_t &out_orig_width,
+                                        uint32_t &out_orig_height) const = 0;
+    virtual pf_result set_display_mode(uint32_t width, uint32_t height, uint32_t refresh_hz) = 0;
     virtual pf_result send_clipboard_text(const char *utf8_text, size_t byte_len) = 0;
+    virtual pf_result set_native_window(void *native_window)
+    {
+        (void)native_window;
+        return PF_ERR_UNSUPPORTED;
+    }
+    virtual pf_result poll_clipboard_text(uint64_t last_serial, uint64_t &out_serial, char *out_utf8, size_t capacity,
+                                          size_t &out_byte_len)
+    {
+        (void)last_serial;
+        (void)out_utf8;
+        (void)capacity;
+        out_serial = 0;
+        out_byte_len = 0;
+        return PF_NO_FRAME;
+    }
     virtual void stats(pf_session_stats &out) const = 0;
     virtual const std::string &last_error() const = 0;
 };

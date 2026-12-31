@@ -18,11 +18,13 @@ struct pf_session {
 
 #if !defined(_WIN32)
 namespace pf {
+#  if !defined(__ANDROID__)
 pf_result create_session(const pf_session_config &, std::unique_ptr<Session> &, std::string &error)
 {
     error = "this platform is not implemented yet";
     return PF_ERR_UNSUPPORTED;
 }
+#  endif
 pf_result can_decode_d3d11(void *, pf_codec, pf_chroma)
 {
     return PF_ERR_UNSUPPORTED;
@@ -60,9 +62,18 @@ pf_result pf_session_create(const pf_session_config *config, pf_session **out_se
     }
     *out_session = nullptr;
 
-    if (config == nullptr || config->d3d11_device == nullptr) {
+    if (config == nullptr) {
         return PF_ERR_INVALID_ARGUMENT;
     }
+#if defined(_WIN32)
+    if (config->d3d11_device == nullptr) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+#elif defined(__ANDROID__)
+    if (config->loopback != 0) {
+        return PF_ERR_UNSUPPORTED;
+    }
+#endif
     const bool is_loopback = (config->loopback != 0);
     const bool has_host = (config->host != nullptr && config->host[0] != '\0');
     const bool has_server = (config->server_address != nullptr && config->server_address[0] != '\0');
@@ -353,6 +364,79 @@ pf_result pf_session_set_view_size(pf_session *session, uint32_t width, uint32_t
     }
 }
 
+pf_result pf_session_set_bitrate(pf_session *session, uint32_t bitrate_kbps, uint32_t disable_abr)
+{
+    if (session == nullptr) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    if (bitrate_kbps != 0 && (bitrate_kbps < PF_MIN_BITRATE_KBPS || bitrate_kbps > PF_MAX_BITRATE_KBPS)) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        return session->impl->set_bitrate(bitrate_kbps, disable_abr != 0);
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
+pf_result pf_session_get_display_modes(pf_session *session, pf_display_mode *out_modes, uint32_t max_modes,
+                                       uint32_t *out_count, uint32_t *out_modified, uint32_t *out_orig_width,
+                                       uint32_t *out_orig_height)
+{
+    if (out_count != nullptr) {
+        *out_count = 0;
+    }
+    if (out_modified != nullptr) {
+        *out_modified = 0;
+    }
+    if (out_orig_width != nullptr) {
+        *out_orig_width = 0;
+    }
+    if (out_orig_height != nullptr) {
+        *out_orig_height = 0;
+    }
+    if (session == nullptr || out_count == nullptr || (max_modes > 0 && out_modes == nullptr)) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        uint32_t modified = 0;
+        uint32_t orig_w = 0;
+        uint32_t orig_h = 0;
+        const pf_result rv =
+            session->impl->get_display_modes(out_modes, max_modes, *out_count, modified, orig_w, orig_h);
+        if (out_modified != nullptr) {
+            *out_modified = modified;
+        }
+        if (out_orig_width != nullptr) {
+            *out_orig_width = orig_w;
+        }
+        if (out_orig_height != nullptr) {
+            *out_orig_height = orig_h;
+        }
+        return rv;
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
+pf_result pf_session_set_display_mode(pf_session *session, uint32_t width, uint32_t height, uint32_t refresh_hz)
+{
+    if (session == nullptr || ((width == 0) != (height == 0))) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        return session->impl->set_display_mode(width, height, refresh_hz);
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
 pf_result pf_session_send_clipboard_text(pf_session *session, const char *utf8_text, size_t byte_len)
 {
     if (session == nullptr || (byte_len > 0 && utf8_text == nullptr) || byte_len > PF_MAX_CLIPBOARD_BYTES) {
@@ -360,6 +444,36 @@ pf_result pf_session_send_clipboard_text(pf_session *session, const char *utf8_t
     }
     try {
         return session->impl->send_clipboard_text(utf8_text != nullptr ? utf8_text : "", byte_len);
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
+pf_result pf_session_set_native_window(pf_session *session, void *native_window)
+{
+    if (session == nullptr) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        return session->impl->set_native_window(native_window);
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
+pf_result pf_session_poll_clipboard_text(pf_session *session, uint64_t last_serial, uint64_t *out_serial,
+                                         char *out_utf8, size_t capacity, size_t *out_byte_len)
+{
+    if (session == nullptr || out_serial == nullptr || out_byte_len == nullptr
+        || (out_utf8 == nullptr && capacity != 0)) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        return session->impl->poll_clipboard_text(last_serial, *out_serial, out_utf8, capacity, *out_byte_len);
     } catch (const std::bad_alloc &) {
         return PF_ERR_OUT_OF_MEMORY;
     } catch (...) {

@@ -1,0 +1,85 @@
+{
+  "schema": 1,
+  "theme_modes": ["system", "light", "dark"],
+  "tokens": {
+    "dark": {
+      "bg": "#0A0A0C",
+      "sidebarBg": "#0A0A0C",
+      "panel": "#19191C",
+      "inset": "#202024",
+      "well": "#131315",
+      "line": "#303036",
+      "ink": "#F2F3F6",
+      "muted": "#A7A9B4",
+      "accent": "#0A84FF",
+      "onAccent": "#FFFFFF",
+      "success": "#67DA96",
+      "caution": "#F5C542",
+      "warning": "#FFAB9B",
+      "dangerFill": "#CF3D32",
+      "dangerInk": "#FF7B72"
+    },
+    "light": {
+      "bg": "#F5F6F8",
+      "sidebarBg": "#EFEFF4",
+      "panel": "#FFFFFF",
+      "inset": "#F6F7FA",
+      "well": "#F1F3F7",
+      "line": "#DCE0E6",
+      "ink": "#20252D",
+      "muted": "#5D6572",
+      "accent": "#007AFF",
+      "onAccent": "#FFFFFF",
+      "success": "#167642",
+      "caution": "#9A6700",
+      "warning": "#AC392D",
+      "dangerFill": "#C9372C",
+      "dangerInk": "#C6372C"
+    }
+  },
+  "thresholds": {
+    "latency_good_below_ms": 30,
+    "latency_warn_below_ms": 80,
+    "max_saved_devices": 32,
+    "agent_command_watchdog_ms": 12000,
+    "agent_voice_asr_timeout_ms": 15000,
+    "stream_min_bitrate_kbps": 2000,
+    "stream_max_bitrate_kbps": 100000,
+    "stream_default_bitrate_kbps": 20000
+  },
+  "stream_resolution_modes": ["native", "adaptive", "cap_2160p", "cap_1440p", "cap_1080p", "cap_720p"],
+  "stream_bitrate_modes": ["auto", "fixed"],
+  "stream_bitrate_presets_kbps": [4000, 8000, 15000, 20000, 35000, 50000],
+  "settings_tabs": [
+    { "id": "display", "requires": null },
+    { "id": "control", "requires": null },
+    { "id": "network", "requires": null },
+    { "id": "agent", "requires": null },
+    { "id": "service", "requires": "supportsWindowsService" },
+    { "id": "about", "requires": null }
+  ],
+  "platform_capabilities": {
+    "windows_desktop": {
+      "supportsHostRole": true,
+      "isTouchDevice": false,
+      "supportsLocalAiPackages": true,
+      "supportsWindowsService": true,
+      "supportsSystemKeyGrab": true
+    },
+    "android_controller": {
+      "supportsHostRole": false,
+      "isTouchDevice": true,
+      "supportsLocalAiPackages": false,
+      "supportsWindowsService": false,
+      "supportsSystemKeyGrab": false
+    }
+  },
+  "core_terms": [
+    "远程控制",
+    "远控伙伴设备",
+    "伙伴的控制码",
+    "伙伴的配对码",
+    "IP 直连",
+    "我的设备"
+  ]
+}

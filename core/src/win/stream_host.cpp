@@ -33,6 +33,7 @@
 #include "clipboard_monitor.h"
 #include "d3d11_util.h"
 #include "desktop_util.h"
+#include "display_mode.h"
 #include "dxgi_capture.h"
 #include "hw_encoder.h"
 #include "input_injector.h"
@@ -155,6 +156,7 @@ public:
         }
         local_input_monitor_.stop();
         clipboard_monitor_.stop();
+        display_mode_mgr_.restore_if_modified();
         if (local_host_marker_) {
             CloseHandle(local_host_marker_);
         }
@@ -394,6 +396,8 @@ public:
         callbacks.on_select_display = [this](const net::SelectDisplayMsg &msg) { on_remote_select_display(msg); };
         callbacks.on_select_format = [this](const net::SelectFormatMsg &msg) { on_remote_select_format(msg); };
         callbacks.on_set_view_size = [this](const net::SetViewSizeMsg &msg) { on_remote_set_view_size(msg); };
+        callbacks.on_set_bitrate = [this](const net::SetBitrateMsg &msg) { on_remote_set_bitrate(msg); };
+        callbacks.on_set_display_mode = [this](const net::SetDisplayModeMsg &msg) { on_remote_set_display_mode(msg); };
 #if defined(PF_HAS_MINISKYDIVE_HOST)
         callbacks.on_agent_message = [this](std::vector<uint8_t> raw) {
             uint8_t kind = 0;
@@ -533,6 +537,7 @@ private:
         pf_codec codec = static_cast<pf_codec>(0);
         bool chroma_444 = false;
         uint32_t bitrate_kbps = kDefaultBitrateKbps;
+        bool disable_abr = false;
         uint32_t view_width = 0;
         uint32_t view_height = 0;
         uint32_t refresh_request = 0;
@@ -550,6 +555,7 @@ private:
                                  uint32_t &out_encode_h, uint32_t &out_bitrate_kbps)
     {
         bool active = false;
+        bool client_disable_abr = false;
         uint32_t view_w = 0;
         uint32_t view_h = 0;
         uint32_t base_kbps = default_bitrate_kbps_;
@@ -560,13 +566,17 @@ private:
                 view_w = client_.view_width;
                 view_h = client_.view_height;
                 base_kbps = client_.bitrate_kbps;
+                client_disable_abr = client_.disable_abr;
             }
         }
         const net::EncodeDimensions dim = net::compute_target_encode_size(capture_w, capture_h, view_w, view_h);
         out_encode_w = dim.width;
         out_encode_h = dim.height;
-        const uint32_t scaled_max_kbps = net::scale_bitrate_for_resolution(
-            base_kbps, capture_w, capture_h, out_encode_w, out_encode_h, min_bitrate_kbps_);
+        const bool effective_abr = !(disable_abr_ || client_disable_abr);
+        const uint32_t scaled_max_kbps = effective_abr
+            ? net::scale_bitrate_for_resolution(base_kbps, capture_w, capture_h, out_encode_w, out_encode_h,
+                                                min_bitrate_kbps_)
+            : base_kbps;
         if (active) {
             const std::lock_guard<std::mutex> abr_lock(abr_mutex_);
             out_bitrate_kbps = abr_.update_max_bitrate_kbps(scaled_max_kbps, true);
@@ -835,6 +845,9 @@ private:
     // 采集线程调用：热切换 DXGI 显示器输出，按需重建设备/色彩转换/硬编管线，更新坐标映射并要求立即发关键帧。
     bool switch_capture_output(uint32_t target_index, bool &want_keyframe, bool &want_recover, std::string &fatal_error)
     {
+        // 切屏前恢复此前在旧显示器上临时修改过的物理分辨率。
+        display_mode_mgr_.restore_if_modified();
+
         DesktopOutput next_output;
         if (!find_desktop_output(target_index, next_output)) {
             log(PF_LOG_WARNING, "host: requested display %u not found; keeping display %u", target_index,
@@ -984,6 +997,7 @@ private:
         want_recover = false;
         center_pointer_pending_.store(true, std::memory_order_release);
         cursor_reset_pending_.store(true, std::memory_order_release);
+        display_modes_dirty_.store(true, std::memory_order_release);
         capture_->poll_cursor_state();
         if (capture_->has_cursor()) {
             publish_cursor(capture_->cursor());
@@ -1276,6 +1290,77 @@ private:
                 }
             }
 
+            {
+                std::optional<net::SetDisplayModeMsg> req_mode;
+                {
+                    const std::lock_guard<std::mutex> lock(mutex_);
+                    if (pending_display_mode_.has_value()) {
+                        req_mode = pending_display_mode_;
+                        pending_display_mode_.reset();
+                    }
+                }
+                if (req_mode.has_value()) {
+                    if (ephemeral_mode_) {
+                        log(PF_LOG_WARNING, "host: ignoring set_display_mode in loopback mode");
+                        display_modes_dirty_.store(true, std::memory_order_release);
+                    } else {
+                        std::string mode_err;
+                        const bool changed = display_mode_mgr_.apply_mode(
+                            output_.output_desc.DeviceName, req_mode->width, req_mode->height, req_mode->refresh_hz,
+                            mode_err);
+                        if (!changed) {
+                            log(PF_LOG_WARNING, "host: set_display_mode(%ux%u@%uHz) failed: %s", req_mode->width,
+                                req_mode->height, req_mode->refresh_hz, mode_err.c_str());
+                            display_modes_dirty_.store(true, std::memory_order_release);
+                        } else {
+                            // 给 Windows DWM / DXGI 一点时间完成模式切换，再重建采集与编码管线。
+                            Sleep(60);
+                            DesktopOutput refreshed{};
+                            const uint32_t cur_idx = active_display_index_.load(std::memory_order_acquire);
+                            if (find_desktop_output(cur_idx, refreshed)) {
+                                output_ = std::move(refreshed);
+                            }
+                            if (capture_) {
+                                capture_->release_frame();
+                                capture_.reset();
+                            }
+                            std::string cap_err;
+                            capture_ = DxgiCapture::create(device_, output_, cap_err, follow_input_desktop_);
+                            if (!capture_) {
+                                fail("failed to reopen DXGI capture after display mode change: " + cap_err);
+                                break;
+                            }
+                            uint32_t next_w = capture_->width();
+                            uint32_t next_h = capture_->height();
+                            uint32_t next_kbps = bitrate_kbps_;
+                            resolve_pipeline_target(capture_->width(), capture_->height(), next_w, next_h, next_kbps);
+                            if (build_pipeline_adaptive(capture_->width(), capture_->height(), next_w, next_h, codec_,
+                                                        chroma_444_, next_kbps, error)
+                                != PF_OK) {
+                                fail(error);
+                                break;
+                            }
+                            {
+                                const std::lock_guard<std::mutex> lock(mutex_);
+                                input_geometry_.output_rect = output_.output_desc.DesktopCoordinates;
+                                input_geometry_.frame_width = next_w;
+                                input_geometry_.frame_height = next_h;
+                            }
+                            {
+                                const std::lock_guard<std::mutex> lock(sent_mutex_);
+                                for (SentFrame &sent : sent_) {
+                                    sent.valid = false;
+                                }
+                            }
+                            want_keyframe = true;
+                            want_recover = false;
+                            display_list_dirty_.store(true, std::memory_order_release);
+                            display_modes_dirty_.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+
             // 控制端显示视口大小变更：首帧未发时零延迟立即生效，运行中拖拽窗口按防抖窗口合并后一次性重建编码管线（即便静态桌面也立刻重采发关键帧）。
             uint32_t acquire_wait_ms = 40;
             {
@@ -1426,6 +1511,7 @@ private:
             if (physical_size_changed || first_frame_view_arrived) {
                 if (physical_size_changed) {
                     display_list_dirty_.store(true, std::memory_order_release);
+                    display_modes_dirty_.store(true, std::memory_order_release);
                 }
                 uint32_t next_w = 0;
                 uint32_t next_h = 0;
@@ -1800,6 +1886,7 @@ private:
         last_input_state_sent_us_ = 0;
         input_state_force_send_ = true;
         display_list_dirty_.store(true, std::memory_order_release);
+        display_modes_dirty_.store(true, std::memory_order_release);
         pending_display_select_.store(UINT32_MAX, std::memory_order_release);
         pending_format_select_.store(0, std::memory_order_release);
         stream_caps_dirty_.store(true, std::memory_order_release);
@@ -1908,11 +1995,14 @@ private:
                 client_.chroma_444 = false;
                 client_.view_width = 0;
                 client_.view_height = 0;
+                client_.disable_abr = false;
             }
+            pending_display_mode_.reset();
             view_size_pending_ = false;
             view_size_changed_us_ = 0;
         }
         wake_.notify_all();
+        display_mode_mgr_.restore_if_modified();
         {
             const std::lock_guard<std::mutex> lock(media_tx_mutex_);
             media_tx_.clear();
@@ -1930,6 +2020,7 @@ private:
         last_uipi_poll_us_ = 0;
         input_state_force_send_ = false;
         display_list_dirty_.store(false, std::memory_order_release);
+        display_modes_dirty_.store(false, std::memory_order_release);
         pending_display_select_.store(UINT32_MAX, std::memory_order_release);
         pending_format_select_.store(0, std::memory_order_release);
         stream_caps_dirty_.store(false, std::memory_order_release);
@@ -2063,6 +2154,70 @@ private:
         wake_.notify_all();
     }
 
+    // 控制线程回调：收到控制端动态码率 / ABR 模式切换请求（零 IDR 即时热生效）。
+    void on_remote_set_bitrate(const net::SetBitrateMsg &msg)
+    {
+        const uint32_t req_kbps = msg.bitrate_kbps != 0
+            ? std::clamp<uint32_t>(msg.bitrate_kbps, PF_MIN_BITRATE_KBPS, PF_MAX_BITRATE_KBPS)
+            : default_bitrate_kbps_;
+        uint32_t cap_w = 0;
+        uint32_t cap_h = 0;
+        uint32_t enc_w = 0;
+        uint32_t enc_h = 0;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            if (!client_.active) {
+                return;
+            }
+            client_.bitrate_kbps = req_kbps;
+            client_.disable_abr = msg.disable_abr;
+        }
+        cap_w = capture_width_atomic_.load(std::memory_order_relaxed);
+        cap_h = capture_height_atomic_.load(std::memory_order_relaxed);
+        enc_w = encode_width_atomic_.load(std::memory_order_relaxed);
+        enc_h = encode_height_atomic_.load(std::memory_order_relaxed);
+        const bool effective_abr = !(disable_abr_ || msg.disable_abr);
+        const uint32_t max_kbps = (effective_abr && cap_w > 0 && cap_h > 0 && enc_w > 0 && enc_h > 0)
+            ? net::scale_bitrate_for_resolution(req_kbps, cap_w, cap_h, enc_w, enc_h, min_bitrate_kbps_)
+            : req_kbps;
+        uint32_t applied_target = max_kbps;
+        {
+            const std::lock_guard<std::mutex> abr_lock(abr_mutex_);
+            applied_target = abr_.reconfigure(effective_abr, max_kbps, false);
+        }
+        current_target_bitrate_kbps_.store(applied_target, std::memory_order_relaxed);
+        pending_abr_bitrate_kbps_.store(applied_target, std::memory_order_release);
+        log(PF_LOG_INFO, "host: remote bitrate updated to %u kbps (effective %u kbps, abr=%s)", req_kbps,
+            applied_target, effective_abr ? "on" : "fixed");
+    }
+
+    // 控制线程回调：收到控制端请求热切换被控端当前显示器的 Windows 系统物理分辨率。
+    void on_remote_set_display_mode(const net::SetDisplayModeMsg &msg)
+    {
+        if ((msg.width == 0) != (msg.height == 0)) {
+            return;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            if (!client_.active) {
+                return;
+            }
+            pending_display_mode_ = msg;
+        }
+        wake_.notify_all();
+    }
+
+    net::DisplayModesMsg build_display_modes_msg()
+    {
+        const uint32_t active_idx = active_display_index_.load(std::memory_order_acquire);
+        DesktopOutput cur_output{};
+        net::DisplayModesMsg msg{};
+        if (find_desktop_output(active_idx, cur_output)) {
+            display_mode_mgr_.enumerate_modes(cur_output.output_desc.DeviceName, active_idx, msg);
+        }
+        return msg;
+    }
+
     net::DisplayListMsg build_display_list_msg()
     {
         std::vector<DesktopOutput> outputs;
@@ -2142,6 +2297,13 @@ private:
             const net::DisplayListMsg dmsg = build_display_list_msg();
             if (!quic_host_.send_display_list(dmsg, ts_ns, send_quic)) {
                 display_list_dirty_.store(true, std::memory_order_release);
+            }
+        }
+
+        if (display_modes_dirty_.exchange(false, std::memory_order_acq_rel)) {
+            const net::DisplayModesMsg mmsg = build_display_modes_msg();
+            if (!mmsg.modes.empty() && !quic_host_.send_display_modes(mmsg, ts_ns, send_quic)) {
+                display_modes_dirty_.store(true, std::memory_order_release);
             }
         }
 
@@ -2792,6 +2954,7 @@ private:
     net::LocalInputArbiter input_arbiter_;
     LocalInputMonitor local_input_monitor_;
     ClipboardMonitor clipboard_monitor_;
+    DisplayModeManager display_mode_mgr_;
     bool ephemeral_mode_ = false;
     bool follow_input_desktop_ = false;
     bool enable_clipboard_ = true;
@@ -2803,6 +2966,7 @@ private:
     std::atomic<bool> center_pointer_pending_{false};
     std::atomic<bool> cursor_reset_pending_{false};
     std::atomic<bool> display_list_dirty_{false};
+    std::atomic<bool> display_modes_dirty_{false};
     std::atomic<uint32_t> pending_display_select_{UINT32_MAX};
     std::atomic<uint32_t> pending_format_select_{0};
     uint32_t initial_capture_output_ = 0;
@@ -2862,6 +3026,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     Client client_;
+    std::optional<net::SetDisplayModeMsg> pending_display_mode_;
     InputGeometry input_geometry_;
     uint64_t client_generation_ = 0;
     bool view_size_pending_ = false;
@@ -2900,11 +3065,6 @@ pf_result get_capture_output(uint32_t index, pf_output_info &info)
     info.height = static_cast<uint32_t>(rect.bottom - rect.top);
     info.native_monitor = output.output_desc.Monitor;
     return PF_OK;
-}
-
-int64_t clock_now_us()
-{
-    return now_us();
 }
 
 } // namespace pf

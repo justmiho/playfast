@@ -189,7 +189,23 @@ ctest --preset dev
 
 ### 打包发布
 
-Windows 统一打包与发布脚本已入库至 `packaging/windows/`（产物统一放 `build\dist\<版本>\`）：
+全平台统一打包与发布总控脚本为 `packaging/release.ps1`（产物统一收敛到 `build\dist\<版本>\` 并合并写入**同一份** `schema: 1` 的 `manifest.json`，也可分别单独调用子脚本 `packaging/windows/release_windows.ps1` 与 `packaging/android/release_android.ps1`）：
+
+```powershell
+# 一键打包 Windows（portable + setup + ai-core + voice-pack）+ Android 正式签名 APK 到 build\dist\0.1.0\
+.\packaging\release.ps1 -Version 0.1.0 -WindowsBuildDir build\verify-ai
+
+# 追加 -Publish 一次性发布全平台正式产物与统一 manifest.json 到 GitHub Releases
+# （强校验 Android APK 为正式签名并排除 *-debug.apk；若 OutDir 内含 Linux server .tar.gz 也会自动纳入清单）
+.\packaging\release.ps1 -Version 0.1.0 -Publish
+```
+
+#### Android 正式签名与红线门禁（`packaging/android/release_android.ps1`）
+
+- **私有签名库**：Android 正式签名 Keystore（`RSA 4096-bit` PKCS12，`alias=playfast`）保存在独立私有仓库 `MrCKR/playfast-signing`，本地克隆至仓库根 `.signing/`（已加入主库 `.gitignore`，严禁入主库）。新机器克隆 `git clone https://github.com/MrCKR/playfast-signing.git .signing` 后，Gradle 自动加载 `../.signing/keystore.properties`；CI 亦支持 `PF_ANDROID_KEYSTORE_PATH / PASSWORD / KEY_ALIAS / KEY_PASSWORD` 环境变量。
+- **版本号自动同步**：`-Version` 与可选 `-VersionCode` 会透传至 Gradle（`versionName` / `versionCode`）及 C++ `PF_VERSION_STRING`。
+- **双门禁审计**：每次打包强制运行 NDK `llvm-readelf --dynamic`（确认 `libplayfast_jni.so` 仅依赖 Android NDK 系统库，零 FFmpeg / SDL3 / Qt 依赖）以及 `apksigner verify --verbose --print-certs`；`-RequireReleaseSigning` 或 `-Publish` 模式下若仍为 Debug 签名将直接拦截。
+- **单文件清单与端内更新**：Android 正式产物在统一 `manifest.json` 中登记为 `packages["android-arm64"]`（`kind: "client-android"`、`signed_release: true`），供客户端「设置 → 关于」选源（GitHub / `ghfast` / `gh-proxy` / 自定义源）手动检查更新、SHA-256 校验下载并调起系统安装器。
 
 #### Windows 双形态主包 + 独立 AI/语音数据包（`packaging/windows/release_windows.ps1`）
 

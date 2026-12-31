@@ -8,8 +8,6 @@
 
 #include "playfast/core.h"
 
-#include "win/d3d11_util.h"
-
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -17,8 +15,9 @@
 namespace pf {
 
 struct DecodedFrame {
-    // 显存纹理（归解码器所有，在下一次 decode() 产出新帧或解码器销毁前有效）。
-    ID3D11Texture2D *texture = nullptr;
+    // 平台显存句柄（Windows 下为 ID3D11Texture2D*，Android 直出 Surface 时为 nullptr）。
+    // 归解码器所有，在下一次 decode() 产出新帧或解码器销毁前有效。
+    void *texture = nullptr;
     uint32_t array_index = 0;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -33,6 +32,14 @@ public:
     // data 是一个完整的访问单元（H.264/HEVC 为 Annex B，AV1 为 OBU 流）。got_frame 为 false 表示本次未产出帧。
     virtual bool decode(const uint8_t *data, size_t size, int64_t tag, DecodedFrame &frame, bool &got_frame,
                         std::string &error) = 0;
+
+    // 运行期原地换绑渲染输出表面（例如 Android AMediaCodec_setOutputSurface）。不支持时返回 false。
+    virtual bool set_native_window(void *native_window, std::string &error)
+    {
+        (void)native_window;
+        error = "in-place window rebind unsupported";
+        return false;
+    }
 
     virtual uint32_t reference_window() const = 0;
     virtual pf_codec codec() const = 0;

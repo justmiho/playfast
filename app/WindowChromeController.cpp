@@ -490,10 +490,38 @@ void WindowChromeController::minimize()
     HWND hwnd = reinterpret_cast<HWND>(m_hwnd != 0 ? m_hwnd : static_cast<quintptr>(m_window->winId()));
     if (hwnd != nullptr) {
         ShowWindow(hwnd, SW_MINIMIZE);
+        setMinimized(IsIconic(hwnd) != FALSE);
         return;
     }
 #endif
     m_window->showMinimized();
+    setMinimized(true);
+}
+
+void WindowChromeController::restoreFromMinimized()
+{
+    if (m_window.isNull()) {
+        return;
+    }
+#if defined(_WIN32)
+    HWND hwnd = reinterpret_cast<HWND>(m_hwnd != 0 ? m_hwnd : static_cast<quintptr>(m_window->winId()));
+    if (hwnd != nullptr) {
+        if (IsIconic(hwnd)) {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        setMinimized(IsIconic(hwnd) != FALSE);
+        setMaximized(IsZoomed(hwnd) != FALSE);
+        return;
+    }
+#endif
+    if (m_window->windowStates() & Qt::WindowMinimized) {
+        if (m_window->windowStates() & Qt::WindowMaximized) {
+            m_window->showMaximized();
+        } else {
+            m_window->showNormal();
+        }
+    }
+    setMinimized(false);
 }
 
 void WindowChromeController::hideToTray()
@@ -604,6 +632,7 @@ void WindowChromeController::toggleMaximize()
     HWND hwnd = reinterpret_cast<HWND>(m_hwnd != 0 ? m_hwnd : static_cast<quintptr>(m_window->winId()));
     if (hwnd != nullptr) {
         ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        setMinimized(IsIconic(hwnd) != FALSE);
         setMaximized(IsZoomed(hwnd) != FALSE);
         return;
     }
@@ -750,7 +779,16 @@ void WindowChromeController::attachToWindow()
     connect(m_window, &QWindow::windowStateChanged, this, [this](Qt::WindowState state) {
         const bool nowFullscreen = (state & Qt::WindowFullScreen) != 0;
         const bool wasFullscreen = m_fullscreen;
-        setMaximized((state & Qt::WindowMaximized) != 0);
+#if defined(_WIN32)
+        HWND hwnd = reinterpret_cast<HWND>(m_hwnd != 0 ? m_hwnd : (!m_window.isNull() ? static_cast<quintptr>(m_window->winId()) : 0));
+        const bool iconic = hwnd != nullptr ? (IsIconic(hwnd) != FALSE) : ((state & Qt::WindowMinimized) != 0);
+        setMinimized(iconic);
+        setMaximized(!iconic && (hwnd != nullptr ? (IsZoomed(hwnd) != FALSE) : ((state & Qt::WindowMaximized) != 0)));
+#else
+        const bool iconic = (state & Qt::WindowMinimized) != 0;
+        setMinimized(iconic);
+        setMaximized(!iconic && (state & Qt::WindowMaximized) != 0);
+#endif
         setFullscreen(nowFullscreen);
         if (wasFullscreen && !nowFullscreen) {
             applyNativeChrome();
@@ -788,6 +826,7 @@ void WindowChromeController::attachToWindow()
         }
     });
 
+    setMinimized((m_window->windowState() & Qt::WindowMinimized) != 0);
     setMaximized((m_window->windowState() & Qt::WindowMaximized) != 0);
     setFullscreen((m_window->windowState() & Qt::WindowFullScreen) != 0);
     setActive(m_window->isActive());
@@ -852,7 +891,8 @@ void WindowChromeController::applyNativeChrome()
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     m_chromeApplied = true;
-    setMaximized(IsZoomed(hwnd) != FALSE);
+    setMinimized(IsIconic(hwnd) != FALSE);
+    setMaximized(!m_minimized && IsZoomed(hwnd) != FALSE);
 #endif
 }
 
@@ -899,6 +939,15 @@ void WindowChromeController::setMaximized(bool maximized)
     }
     m_maximized = maximized;
     emit maximizedChanged();
+}
+
+void WindowChromeController::setMinimized(bool minimized)
+{
+    if (m_minimized == minimized) {
+        return;
+    }
+    m_minimized = minimized;
+    emit minimizedChanged();
 }
 
 void WindowChromeController::setFullscreen(bool fullscreen)
@@ -1376,7 +1425,9 @@ bool WindowChromeController::handleWin32Message(void *hwndPtr, unsigned int msg,
     }
 
     case WM_SIZE: {
-        setMaximized(IsZoomed(targetHwnd) != FALSE);
+        const bool iconic = (wParam == SIZE_MINIMIZED) || (IsIconic(targetHwnd) != FALSE);
+        setMinimized(iconic);
+        setMaximized(!iconic && IsZoomed(targetHwnd) != FALSE);
         setMaximizeHovered(false);
         setMaximizePressed(false);
         break;

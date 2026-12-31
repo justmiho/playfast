@@ -460,6 +460,95 @@ int wmain(int argc, wchar_t **argv)
         }
     }
 
+    // -----------------------------------------------------------------------
+    // 5. 静默覆盖升级测试（--silent --update --cleanup-dir）：
+    //    - 清理旧版本 .playfast_manifest 中已被新版废弃移除的文件与空子目录；
+    //    - 100% 保留用户个人配置文件与 packages/ 数据包；
+    //    - 升级程序退出后自动把临时更新目录（含临时 setup.exe 自身）彻底删干净。
+    // -----------------------------------------------------------------------
+    {
+        const fs::path stage_v1 = sb_root / L"stage_v1";
+        const fs::path setup_v1 = sb_root / L"setup_v1.exe";
+        if (!write_text_file(stage_v1 / L"playfast.exe", "playfast-v1")
+            || !write_text_file(stage_v1 / L"obsolete_v1.dll", "legacy-dll")
+            || !write_text_file(stage_v1 / L"legacy_qml" / L"OldView.qml", "Item {}")) {
+            return 24;
+        }
+        const std::wstring pack_v1 = L"--stub " + quote_arg(installer_stub.wstring()) + L" --input-dir "
+            + quote_arg(stage_v1.wstring()) + L" --output " + quote_arg(setup_v1.wstring());
+        if (run_process_wait(packer_exe, pack_v1) != 0) {
+            std::fprintf(stderr, "Failed to pack setup_v1\n");
+            return 25;
+        }
+
+        const fs::path dst_upd = sb_root / L"install_upgrade" / L"playfast";
+        const std::wstring install_v1_args = L"--silent --no-registry --no-shortcuts --dir "
+            + quote_arg(dst_upd.wstring()) + L" --watch-process-name " + quote_arg(dummy_proc_name);
+        if (run_process_wait(setup_v1, install_v1_args) != 0) {
+            std::fprintf(stderr, "Silent install v1 failed\n");
+            return 26;
+        }
+
+        // 模拟用户私放配置与按需下载的 AI 数据包（升级严禁误删）
+        if (!write_text_file(dst_upd / L"user_custom.ini", "keep=1")
+            || !write_text_file(dst_upd / L"packages" / L"ai-core" / L"keep.bin", "ai-data")) {
+            return 27;
+        }
+
+        // 构建 v2 安装包（移除 obsolete_v1.dll 与 legacy_qml/OldView.qml，新增 new_v2.dll）
+        const fs::path stage_v2 = sb_root / L"stage_v2";
+        const fs::path temp_upd_staging = sb_root / L"playfast_update_stage_test";
+        fs::create_directories(temp_upd_staging, ec);
+        const fs::path staged_setup_v2 = temp_upd_staging / L"playfast-v2-setup.exe";
+        if (!write_text_file(stage_v2 / L"playfast.exe", "playfast-v2-upgraded")
+            || !write_text_file(stage_v2 / L"new_v2.dll", "new-v2-module")
+            || !write_text_file(temp_upd_staging / L"extra_temp.tmp", "temp-junk")) {
+            return 28;
+        }
+        const std::wstring pack_v2 = L"--stub " + quote_arg(installer_stub.wstring()) + L" --input-dir "
+            + quote_arg(stage_v2.wstring()) + L" --output " + quote_arg(staged_setup_v2.wstring());
+        if (run_process_wait(packer_exe, pack_v2) != 0) {
+            std::fprintf(stderr, "Failed to pack setup_v2\n");
+            return 29;
+        }
+
+        const std::wstring upgrade_args = L"--silent --update --no-registry --no-shortcuts --dir "
+            + quote_arg(dst_upd.wstring()) + L" --cleanup-dir " + quote_arg(temp_upd_staging.wstring())
+            + L" --watch-process-name " + quote_arg(dummy_proc_name);
+        if (run_process_wait(staged_setup_v2, upgrade_args) != 0) {
+            std::fprintf(stderr, "Silent upgrade to v2 failed\n");
+            return 30;
+        }
+
+        // 验证新文件生效、旧版废弃文件与空子目录彻底清理、用户配置与 packages/ 完整保留
+        if (!fs::is_regular_file(dst_upd / L"new_v2.dll", ec)
+            || fs::exists(dst_upd / L"obsolete_v1.dll", ec)
+            || fs::exists(dst_upd / L"legacy_qml" / L"OldView.qml", ec)
+            || fs::exists(dst_upd / L"legacy_qml", ec)) {
+            std::fprintf(stderr, "Silent upgrade did not prune obsolete v1 files/dirs cleanly\n");
+            return 31;
+        }
+        if (!fs::is_regular_file(dst_upd / L"user_custom.ini", ec)
+            || !fs::is_regular_file(dst_upd / L"packages" / L"ai-core" / L"keep.bin", ec)) {
+            std::fprintf(stderr, "Silent upgrade unexpectedly touched user files or packages/\n");
+            return 32;
+        }
+
+        // 等待后台自删除命令清理完临时更新目录（含 staged_setup_v2 自身）
+        bool staging_deleted = false;
+        for (int i = 0; i < 40; ++i) {
+            if (!fs::exists(temp_upd_staging, ec)) {
+                staging_deleted = true;
+                break;
+            }
+            Sleep(150);
+        }
+        if (!staging_deleted) {
+            std::fprintf(stderr, "Temporary update staging directory was not cleaned up after silent upgrade\n");
+            return 33;
+        }
+    }
+
     std::printf("installer_test passed.\n");
     return 0;
 }

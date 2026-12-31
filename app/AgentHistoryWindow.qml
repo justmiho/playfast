@@ -15,7 +15,7 @@ Window {
     minimumWidth: 420
     minimumHeight: 320
     // WS_SYSMENU (WindowSystemMenuHint) is required on Win32 for the native titlebar close button.
-    flags: Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint | Qt.WindowCloseButtonHint | Qt.WindowStaysOnTopHint
+    flags: Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint | Qt.WindowCloseButtonHint
     color: darkMode ? "#151820" : "#F9FBFF"
 
     readonly property color cardBg: darkMode ? "#222733" : "#FFFFFF"

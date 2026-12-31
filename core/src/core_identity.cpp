@@ -5,6 +5,18 @@
 #include "log.h"
 #include "net/identity.h"
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <chrono>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <new>
@@ -13,6 +25,27 @@
 #ifndef PF_VERSION_STRING
 #  define PF_VERSION_STRING "0.0.0-dev"
 #endif
+
+namespace pf {
+
+int64_t clock_now_us()
+{
+#if defined(_WIN32)
+    static const int64_t frequency = [] {
+        LARGE_INTEGER value{};
+        QueryPerformanceFrequency(&value);
+        return value.QuadPart;
+    }();
+    LARGE_INTEGER value{};
+    QueryPerformanceCounter(&value);
+    return (value.QuadPart / frequency) * 1000000 + (value.QuadPart % frequency) * 1000000 / frequency;
+#else
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+#endif
+}
+
+} // namespace pf
 
 namespace {
 
@@ -35,6 +68,11 @@ extern "C" {
 const char *pf_version_string(void)
 {
     return PF_VERSION_STRING;
+}
+
+int64_t pf_clock_now_us(void)
+{
+    return pf::clock_now_us();
 }
 
 const char *pf_result_string(pf_result result)

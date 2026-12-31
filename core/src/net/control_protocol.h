@@ -24,6 +24,7 @@ constexpr size_t kControlFrameHeaderSize = 4;
 constexpr size_t kMaxControlPayload = 266240; // 260 KiB（完整容纳 256x256 未压缩 RGBA32 光标或 256 KiB 剪贴板文本 + 协议头）
 constexpr size_t kMaxClipboardBytes = 256 * 1024;
 constexpr size_t kMaxDisplayCount = 32;
+constexpr size_t kMaxDisplayModeCount = 64;
 
 // 硬件编解码能力位掩码（两端各自按本机硬编 / 硬解能力填写，绝不含软编软解）。
 // 低 3 位为默认 YUV 4:2:0 能力，bit[5:3] 为硬件 YUV 4:4:4 能力。
@@ -104,6 +105,9 @@ enum class ControlMessageType : uint8_t {
     stream_capabilities = 13,
     set_view_size = 14,
     agent_session = 15,
+    set_bitrate = 16,
+    display_modes = 17,
+    set_display_mode = 18,
 };
 
 enum class ClipboardFormat : uint8_t {
@@ -237,6 +241,34 @@ struct SetViewSizeMsg {
     uint32_t height = 0; // 控制端显示视口物理像素高；0 表示不限制
 };
 
+struct SetBitrateMsg {
+    uint32_t bitrate_kbps = 0; // 0 表示恢复默认；非 0 为目标/上限码率（kbps）
+    bool disable_abr = false;  // false = ABR 自适应上限，true = 固定码率
+};
+
+struct DisplayModeItem {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t refresh_hz = 0;
+};
+
+struct DisplayModesMsg {
+    uint32_t display_index = 0;
+    uint32_t current_width = 0;
+    uint32_t current_height = 0;
+    uint32_t current_refresh_hz = 0;
+    uint32_t original_width = 0;
+    uint32_t original_height = 0;
+    bool modified = false;
+    std::vector<DisplayModeItem> modes;
+};
+
+struct SetDisplayModeMsg {
+    uint32_t width = 0;      // width == 0 && height == 0 表示恢复连接前原始物理分辨率
+    uint32_t height = 0;
+    uint32_t refresh_hz = 0; // 0 表示由被控端挑选该分辨率下最高刷新率
+};
+
 std::vector<uint8_t> encode_auth_init(const AuthInitMsg &msg);
 bool decode_auth_init(const uint8_t *payload, size_t len, AuthInitMsg &out);
 
@@ -278,6 +310,12 @@ bool decode_stream_capabilities(const uint8_t *payload, size_t len, StreamCapabi
 
 std::vector<uint8_t> encode_set_view_size(const SetViewSizeMsg &msg);
 bool decode_set_view_size(const uint8_t *payload, size_t len, SetViewSizeMsg &out);
+std::vector<uint8_t> encode_set_bitrate(const SetBitrateMsg &msg);
+bool decode_set_bitrate(const uint8_t *payload, size_t len, SetBitrateMsg &out);
+std::vector<uint8_t> encode_display_modes(const DisplayModesMsg &msg);
+bool decode_display_modes(const uint8_t *payload, size_t len, DisplayModesMsg &out);
+std::vector<uint8_t> encode_set_display_mode(const SetDisplayModeMsg &msg);
+bool decode_set_display_mode(const uint8_t *payload, size_t len, SetDisplayModeMsg &out);
 std::vector<uint8_t> encode_agent_session(const uint8_t *payload, size_t len);
 
 // 流式帧解码器：应对 QUIC stream 任意拆包/粘包。

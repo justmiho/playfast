@@ -1,0 +1,718 @@
+// Platform-neutral JNI bindings for pf::client (playfast::client_common).
+// Used in BOTH:
+//   - Android APK (compiled into libplayfast_jni.so)
+//   - Host JVM JUnit tests (compiled into playfast_client_jni.dll / .so / .dylib)
+//
+// Red lines:
+//   - Zero <android/*> headers.
+//   - All arbitrary UTF-8 strings / JSON payloads cross JNI as jbyteArray (standard UTF-8),
+//     NEVER NewStringUTF / GetStringUTFChars, so 4-byte UTF-8 emojis (U+1F399 etc.) never abort CheckJNI.
+
+#include "playfast/client_common.h"
+
+#include <jni.h>
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace pf::client;
+
+std::string bytes_to_string(JNIEnv *env, jbyteArray arr)
+{
+    if (env == nullptr || arr == nullptr) {
+        return {};
+    }
+    const jsize len = env->GetArrayLength(arr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(len), '\0');
+    env->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte *>(out.data()));
+    return out;
+}
+
+jbyteArray string_to_bytes(JNIEnv *env, const std::string &s)
+{
+    const jsize len = static_cast<jsize>(s.size());
+    jbyteArray out = env->NewByteArray(len);
+    if (out != nullptr && len > 0) {
+        env->SetByteArrayRegion(out, 0, len, reinterpret_cast<const jbyte *>(s.data()));
+    }
+    return out;
+}
+
+jbyteArray string_to_bytes_wiped(JNIEnv *env, std::string &s)
+{
+    jbyteArray out = string_to_bytes(env, s);
+    secure_wipe(s);
+    return out;
+}
+
+jobjectArray make_bytes_pair(JNIEnv *env, const std::string &first, const std::string &second)
+{
+    jclass cls = env->FindClass("[B");
+    jobjectArray arr = env->NewObjectArray(2, cls, nullptr);
+    jbyteArray a = string_to_bytes(env, first);
+    jbyteArray b = string_to_bytes(env, second);
+    env->SetObjectArrayElement(arr, 0, a);
+    env->SetObjectArrayElement(arr, 1, b);
+    env->DeleteLocalRef(a);
+    env->DeleteLocalRef(b);
+    env->DeleteLocalRef(cls);
+    return arr;
+}
+
+struct ReducerHolder {
+    std::mutex mutex;
+    AgentProtocolReducer reducer;
+
+    explicit ReducerHolder(AgentReducerOptions opts) : reducer(std::move(opts)) {}
+};
+
+ReducerHolder *from_reducer_handle(jlong handle)
+{
+    return reinterpret_cast<ReducerHolder *>(static_cast<uintptr_t>(handle));
+}
+
+jbyteArray finish_step(JNIEnv *env, ReducerHolder *h, const std::vector<AgentSideEffect> &fx)
+{
+    const bool need_hydrate = h->reducer.consume_pending_hydrate();
+    std::string env_json = h->reducer.dump_step_envelope_json(fx, need_hydrate);
+    return string_to_bytes_wiped(env, env_json);
+}
+
+jbyteArray finish_state_only(JNIEnv *env, ReducerHolder *h)
+{
+    std::string env_json = h->reducer.dump_step_envelope_json({}, false);
+    return string_to_bytes_wiped(env, env_json);
+}
+
+} // namespace
+
+extern "C" {
+
+// ---------------------------------------------------------------------------
+// Item 2: Validation & Device History
+// ---------------------------------------------------------------------------
+JNIEXPORT jboolean JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_isValidDeviceIdInput(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return is_valid_device_id_input(bytes_to_string(env, raw)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizeDeviceId(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, normalize_device_id(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_formatDeviceId(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, format_device_id(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_isValidAccessCode(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    std::string s = bytes_to_string(env, raw);
+    const bool ok = is_valid_access_code(s);
+    secure_wipe(s);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_isValidFingerprint(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return is_valid_cert_fingerprint(bytes_to_string(env, raw), true) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizePlatform(
+    JNIEnv *env, jclass, jbyteArray raw, jbyteArray fallback)
+{
+    return string_to_bytes(env, normalize_platform(bytes_to_string(env, raw), bytes_to_string(env, fallback)));
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_splitServerKeyAndAddress(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    std::string input = bytes_to_string(env, raw);
+    auto [key, addr] = split_server_key_and_address(input);
+    secure_wipe(input);
+    jobjectArray out = make_bytes_pair(env, key, addr);
+    secure_wipe(key);
+    return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_isValidServerKey(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    std::string key = bytes_to_string(env, raw);
+    const bool ok = is_valid_server_key(key);
+    secure_wipe(key);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_deviceHistoryUpsertJson(
+    JNIEnv *env, jclass, jbyteArray list_json, jbyteArray device_id, jbyteArray host_name, jbyteArray platform,
+    jbyteArray cert_fingerprint, jbyteArray encrypted_access_code, jlong now_ms, jint preferred_codec,
+    jbyteArray direct_address)
+{
+    DeviceHistoryStore store;
+    store.from_json(bytes_to_string(env, list_json), "windows");
+    SavedDeviceRecord rec;
+    rec.device_id = bytes_to_string(env, device_id);
+    rec.host_name = bytes_to_string(env, host_name);
+    rec.platform = bytes_to_string(env, platform);
+    rec.cert_fingerprint = bytes_to_string(env, cert_fingerprint);
+    rec.encrypted_access_code = bytes_to_string(env, encrypted_access_code);
+    rec.last_connected_epoch_ms = static_cast<int64_t>(now_ms);
+    rec.preferred_codec = codec_id_to_name(static_cast<int>(preferred_codec));
+    rec.last_direct_address = bytes_to_string(env, direct_address);
+    store.upsert_confirmed(rec, true);
+    return string_to_bytes(env, store.to_json("windows"));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_deviceHistoryInvalidateCodeJson(
+    JNIEnv *env, jclass, jbyteArray list_json, jbyteArray device_id)
+{
+    DeviceHistoryStore store;
+    store.from_json(bytes_to_string(env, list_json), "windows");
+    store.clear_credential(bytes_to_string(env, device_id));
+    return string_to_bytes(env, store.to_json("windows"));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_deviceHistoryRemoveJson(
+    JNIEnv *env, jclass, jbyteArray list_json, jbyteArray device_id)
+{
+    DeviceHistoryStore store;
+    store.from_json(bytes_to_string(env, list_json), "windows");
+    store.remove(bytes_to_string(env, device_id));
+    return string_to_bytes(env, store.to_json("windows"));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_deviceHistoryNormalizeJson(
+    JNIEnv *env, jclass, jbyteArray list_json)
+{
+    DeviceHistoryStore store;
+    store.from_json(bytes_to_string(env, list_json), "windows");
+    return string_to_bytes(env, store.to_json("windows"));
+}
+
+// ---------------------------------------------------------------------------
+// Item 3: Update URLs, SemVer, manifest.json & SHA-256
+// ---------------------------------------------------------------------------
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizeBaseUrl(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, normalize_base_url(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_resolveUpdateBaseUrl(
+    JNIEnv *env, jclass, jbyteArray source_id, jbyteArray custom_url)
+{
+    return string_to_bytes(env, resolve_update_base_url(bytes_to_string(env, source_id), bytes_to_string(env, custom_url)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_joinUpdateUrl(
+    JNIEnv *env, jclass, jbyteArray base_url, jbyteArray rel_or_abs)
+{
+    return string_to_bytes(env, join_update_url(bytes_to_string(env, base_url), bytes_to_string(env, rel_or_abs)));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_isValidSha256Hex(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return is_valid_sha256_hex(bytes_to_string(env, raw)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_sanitizeApkFileName(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, sanitize_package_file_name(bytes_to_string(env, raw), ".apk"));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_compareVersions(
+    JNIEnv *env, jclass, jbyteArray lhs, jbyteArray rhs)
+{
+    return static_cast<jint>(compare_versions(bytes_to_string(env, lhs), bytes_to_string(env, rhs)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_checkAndroidManifestJson(
+    JNIEnv *env, jclass, jbyteArray manifest_json, jbyteArray base_url, jbyteArray current_version)
+{
+    const ManifestUpdateResult res = check_manifest_update(
+        bytes_to_string(env, manifest_json), bytes_to_string(env, base_url), bytes_to_string(env, current_version),
+        "android-arm64", "android", ".apk", "Android");
+    return string_to_bytes(env, dump_manifest_update_result_json(res));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_sha256FileHex(
+    JNIEnv *env, jclass, jbyteArray utf8_path)
+{
+    std::string hex;
+    std::string err;
+    if (!sha256_file_hex(bytes_to_string(env, utf8_path), hex, err)) {
+        return nullptr;
+    }
+    return string_to_bytes(env, hex);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_shouldSweepCachedApk(
+    JNIEnv *env, jclass, jbyteArray file_name, jbyteArray current_version)
+{
+    return should_sweep_cached_apk(bytes_to_string(env, file_name), bytes_to_string(env, current_version)) ? JNI_TRUE
+                                                                                                             : JNI_FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// Item 1: Agent Settings & Protocol Reducer
+// ---------------------------------------------------------------------------
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_cleanAsciiField(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    std::string s = bytes_to_string(env, raw);
+    std::string cleaned = clean_ascii_field(s);
+    secure_wipe(s);
+    return string_to_bytes_wiped(env, cleaned);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizeDialect(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, normalize_dialect(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizeAsrMode(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, normalize_asr_mode(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizeAsrProfile(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, normalize_asr_profile(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_selectDialectPresets(
+    JNIEnv *env, jclass, jbyteArray current_url, jbyteArray current_model, jbyteArray next_dialect)
+{
+    auto [url, model] = select_dialect_presets(
+        bytes_to_string(env, current_url), bytes_to_string(env, current_model), bytes_to_string(env, next_dialect));
+    return make_bytes_pair(env, url, model);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_buildRemoteConfigPayloadJson(
+    JNIEnv *env, jclass, jbyteArray dialect, jbyteArray url, jbyteArray model, jbyteArray plain_api_key,
+    jbyteArray asr_mode, jbyteArray asr_profile, jbyteArray asr_endpoint, jbyteArray asr_model,
+    jbyteArray plain_asr_api_key, jint capture_max_edge, jint capture_jpeg_quality, jbyteArray device_target,
+    jbyteArray display_target, jboolean virtual_cursor, jboolean route_replies_to_captions, jboolean tts_enabled,
+    jint max_steps_per_task, jint click_hover_ms, jint click_hold_ms, jboolean remote_esc_stop,
+    jboolean include_secrets)
+{
+    AgentSettingsData cfg;
+    cfg.dialect = bytes_to_string(env, dialect);
+    cfg.url = bytes_to_string(env, url);
+    cfg.model = bytes_to_string(env, model);
+    cfg.asr_mode = bytes_to_string(env, asr_mode);
+    cfg.asr_profile = bytes_to_string(env, asr_profile);
+    cfg.asr_endpoint = bytes_to_string(env, asr_endpoint);
+    cfg.asr_model = bytes_to_string(env, asr_model);
+    cfg.capture_max_edge = static_cast<int>(capture_max_edge);
+    cfg.capture_jpeg_quality = static_cast<int>(capture_jpeg_quality);
+    cfg.device_target = bytes_to_string(env, device_target);
+    cfg.display_target = bytes_to_string(env, display_target);
+    cfg.virtual_cursor = (virtual_cursor == JNI_TRUE);
+    cfg.route_replies_to_captions = (route_replies_to_captions == JNI_TRUE);
+    cfg.tts_enabled = (tts_enabled == JNI_TRUE);
+    cfg.max_steps_per_task = static_cast<int>(max_steps_per_task);
+    cfg.click_hover_ms = static_cast<int>(click_hover_ms);
+    cfg.click_hold_ms = static_cast<int>(click_hold_ms);
+    cfg.remote_esc_stop = (remote_esc_stop == JNI_TRUE);
+
+    std::string api_key = bytes_to_string(env, plain_api_key);
+    std::string asr_key = bytes_to_string(env, plain_asr_api_key);
+    std::string json = build_remote_config_payload_json(cfg, api_key, asr_key, include_secrets == JNI_TRUE);
+    secure_wipe(api_key);
+    secure_wipe(asr_key);
+    return string_to_bytes_wiped(env, json);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_sanitizeModelDisplayText(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, sanitize_model_display_text(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_inkColorHex(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, ink_color_hex(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerCreate(
+    JNIEnv *, jclass, jint msg_ws_json, jint msg_rpc_request, jint msg_rpc_response, jint msg_host_status)
+{
+    AgentReducerOptions opts;
+    opts.msg_ws_json = static_cast<uint32_t>(msg_ws_json);
+    opts.msg_rpc_request = static_cast<uint32_t>(msg_rpc_request);
+    opts.msg_rpc_response = static_cast<uint32_t>(msg_rpc_response);
+    opts.msg_host_status = static_cast<uint32_t>(msg_host_status);
+    opts.require_local_config = true;
+    opts.hydrate_on_bar_visible = false;
+    opts.initial_bar_visible = true;
+    auto *h = new ReducerHolder(std::move(opts));
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(h));
+}
+
+JNIEXPORT void JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerDestroy(
+    JNIEnv *, jclass, jlong handle)
+{
+    delete from_reducer_handle(handle);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerUpdateSettingsMeta(
+    JNIEnv *env, jclass, jlong handle, jboolean is_configured, jboolean virtual_cursor,
+    jboolean route_replies_to_captions, jboolean tts_enabled, jbyteArray display_target)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    h->reducer.update_settings_meta(is_configured == JNI_TRUE, virtual_cursor == JNI_TRUE,
+                                    route_replies_to_captions == JNI_TRUE, tts_enabled == JNI_TRUE,
+                                    bytes_to_string(env, display_target));
+    return finish_state_only(env, h);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerOnTunnelMessage(
+    JNIEnv *env, jclass, jlong handle, jint kind, jbyteArray json_utf8, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    auto fx = h->reducer.on_tunnel_message(static_cast<uint32_t>(kind), bytes_to_string(env, json_utf8),
+                                           static_cast<int64_t>(now_ms));
+    return finish_step(env, h, fx);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerFulfillHydrate(
+    JNIEnv *env, jclass, jlong handle, jbyteArray cfg_payload_json, jbyteArray device_target)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    std::string cfg = bytes_to_string(env, cfg_payload_json);
+    auto fx = h->reducer.fulfill_hydrate(std::move(cfg), bytes_to_string(env, device_target));
+    return finish_step(env, h, fx);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerOnToolbarAiClicked(
+    JNIEnv *env, jclass, jlong handle)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.on_toolbar_ai_clicked());
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerSetBarVisible(
+    JNIEnv *env, jclass, jlong handle, jboolean visible)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.set_bar_visible(visible == JNI_TRUE));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerSetBarExpanded(
+    JNIEnv *env, jclass, jlong handle, jboolean expanded)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.set_bar_expanded(expanded == JNI_TRUE));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerToggleDrawer(
+    JNIEnv *env, jclass, jlong handle, jbyteArray drawer)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    h->reducer.toggle_drawer(bytes_to_string(env, drawer));
+    return finish_state_only(env, h);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerSyncUpdatedConfig(
+    JNIEnv *env, jclass, jlong handle)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.sync_updated_config());
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerPushPartialConfig(
+    JNIEnv *env, jclass, jlong handle, jbyteArray patch_json)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.push_partial_config(bytes_to_string(env, patch_json)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerSetLive(
+    JNIEnv *env, jclass, jlong handle, jboolean on, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.set_live(on == JNI_TRUE, static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerStartPushToTalk(
+    JNIEnv *env, jclass, jlong handle, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.start_push_to_talk(static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerFinishPushToTalk(
+    JNIEnv *env, jclass, jlong handle, jlong now_ms, jboolean cancelled)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.finish_push_to_talk(static_cast<int64_t>(now_ms), cancelled == JNI_TRUE));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerOnMicSilenceDetected(
+    JNIEnv *env, jclass, jlong handle, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.on_mic_silence_detected(static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerOnMicError(
+    JNIEnv *env, jclass, jlong handle, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.on_mic_error(static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerSendText(
+    JNIEnv *env, jclass, jlong handle, jbyteArray text, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.send_text(bytes_to_string(env, text), static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerSetGoal(
+    JNIEnv *env, jclass, jlong handle, jbyteArray text, jboolean start_now, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(
+        env, h, h->reducer.set_goal(bytes_to_string(env, text), start_now == JNI_TRUE, static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerPauseGoal(
+    JNIEnv *env, jclass, jlong handle)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.pause_goal());
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerResumeGoal(
+    JNIEnv *env, jclass, jlong handle, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.resume_goal(static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerToggleGoalRunning(
+    JNIEnv *env, jclass, jlong handle, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.toggle_goal_running(static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerClearGoal(
+    JNIEnv *env, jclass, jlong handle)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.clear_goal());
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerRerunTask(
+    JNIEnv *env, jclass, jlong handle, jbyteArray title, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.rerun_task(bytes_to_string(env, title), static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerClearCompletedTasks(
+    JNIEnv *env, jclass, jlong handle)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    h->reducer.clear_completed_tasks();
+    return finish_state_only(env, h);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerClearReply(
+    JNIEnv *env, jclass, jlong handle)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    h->reducer.clear_reply();
+    return finish_state_only(env, h);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerClearInk(
+    JNIEnv *env, jclass, jlong handle)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    h->reducer.clear_ink();
+    return finish_state_only(env, h);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerOnTtsSpeakingChanged(
+    JNIEnv *env, jclass, jlong handle, jboolean speaking)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.on_tts_speaking_changed(speaking == JNI_TRUE));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerStopTask(
+    JNIEnv *env, jclass, jlong handle, jboolean pause_live, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return finish_step(env, h, h->reducer.stop_task(pause_live == JNI_TRUE, static_cast<int64_t>(now_ms)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerTickExpiry(
+    JNIEnv *env, jclass, jlong handle, jlong now_ms)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    if (!h->reducer.tick_expiry(static_cast<int64_t>(now_ms))) {
+        return nullptr;
+    }
+    return finish_state_only(env, h);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerReset(
+    JNIEnv *env, jclass, jlong handle)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    h->reducer.reset(true);
+    return finish_state_only(env, h);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_agentReducerGetStateJson(
+    JNIEnv *env, jclass, jlong handle)
+{
+    auto *h = from_reducer_handle(handle);
+    if (h == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lock(h->mutex);
+    return string_to_bytes(env, h->reducer.dump_state_json());
+}
+
+} // extern "C"

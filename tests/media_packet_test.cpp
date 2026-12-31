@@ -1,5 +1,6 @@
 // 媒体包的分包和重组（core/src/net/media_packet.h）。纯逻辑，不需要显卡和网络。
 
+#include "bitstream_dimensions.h"
 #include "net/clock_sync.h"
 #include "net/fec.h"
 #include "net/media_packet.h"
@@ -1309,10 +1310,180 @@ void test_reference_history()
     CHECK(gaps.frames_lost() == 3 && gaps.frames_delivered() == 6);
 }
 
+struct TestBitWriter {
+    std::vector<uint8_t> bytes;
+    int bit_count = 0;
+
+    void write_bit(uint32_t b)
+    {
+        if ((bit_count & 7) == 0) {
+            bytes.push_back(0);
+        }
+        if (b != 0) {
+            bytes.back() |= static_cast<uint8_t>(1u << (7 - (bit_count & 7)));
+        }
+        ++bit_count;
+    }
+
+    void write_bits(uint32_t count, uint32_t val)
+    {
+        for (int i = static_cast<int>(count) - 1; i >= 0; --i) {
+            write_bit((val >> i) & 1u);
+        }
+    }
+
+    void write_ue(uint32_t val)
+    {
+        const uint32_t code = val + 1u;
+        uint32_t bits = 0;
+        for (uint32_t t = code; t > 0; t >>= 1) {
+            ++bits;
+        }
+        for (uint32_t i = 0; i + 1u < bits; ++i) {
+            write_bit(0);
+        }
+        write_bits(bits, code);
+    }
+};
+
+std::vector<uint8_t> make_annexb_nal(uint8_t hdr0, bool two_byte_hdr, uint8_t hdr1, const std::vector<uint8_t> &rbsp)
+{
+    std::vector<uint8_t> out = {0x00, 0x00, 0x00, 0x01, hdr0};
+    if (two_byte_hdr) {
+        out.push_back(hdr1);
+    }
+    int zeros = 0;
+    for (uint8_t b : rbsp) {
+        if (zeros >= 2 && b <= 0x03) {
+            out.push_back(0x03);
+            zeros = 0;
+        }
+        out.push_back(b);
+        zeros = (b == 0) ? (zeros + 1) : 0;
+    }
+    return out;
+}
+
+void test_bitstream_dimensions()
+{
+    auto make_h264 = [](uint32_t w, uint32_t h) {
+        const uint32_t mbs_w = (w + 15u) / 16u;
+        const uint32_t mbs_h = (h + 15u) / 16u;
+        const uint32_t pad_w = mbs_w * 16u - w;
+        const uint32_t pad_h = mbs_h * 16u - h;
+        TestBitWriter bw;
+        bw.write_bits(8, 100); // High profile
+        bw.write_bits(8, 0);
+        bw.write_bits(8, 41);
+        bw.write_ue(0); // sps_id
+        bw.write_ue(1); // chroma_format_idc = 4:2:0
+        bw.write_ue(0); // bit_depth_luma_minus8
+        bw.write_ue(0); // bit_depth_chroma_minus8
+        bw.write_bit(0); // qpprime_y_zero_transform_bypass_flag
+        bw.write_bit(0); // seq_scaling_matrix_present_flag
+        bw.write_ue(0); // log2_max_frame_num_minus4
+        bw.write_ue(0); // pic_order_cnt_type
+        bw.write_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        bw.write_ue(2); // max_num_ref_frames
+        bw.write_bit(0); // gaps
+        bw.write_ue(mbs_w - 1u);
+        bw.write_ue(mbs_h - 1u);
+        bw.write_bit(1); // frame_mbs_only_flag
+        bw.write_bit(1); // direct_8x8
+        if (pad_w > 0 || pad_h > 0) {
+            bw.write_bit(1);
+            bw.write_ue(0);
+            bw.write_ue(pad_w / 2u);
+            bw.write_ue(0);
+            bw.write_ue(pad_h / 2u);
+        } else {
+            bw.write_bit(0);
+        }
+        return make_annexb_nal(0x67, false, 0, bw.bytes);
+    };
+
+    auto make_hevc = [](uint32_t w, uint32_t h) {
+        const uint32_t coded_w = ((w + 15u) / 16u) * 16u;
+        const uint32_t coded_h = ((h + 15u) / 16u) * 16u;
+        const uint32_t pad_w = coded_w - w;
+        const uint32_t pad_h = coded_h - h;
+        TestBitWriter bw;
+        bw.write_bits(4, 0); // vps_id
+        bw.write_bits(3, 0); // max_sub_layers_minus1
+        bw.write_bit(1);     // temporal_nesting
+        for (int i = 0; i < 12; ++i) {
+            bw.write_bits(8, 0); // profile_tier_level(1, 0)
+        }
+        bw.write_ue(0); // sps_id
+        bw.write_ue(1); // chroma_format_idc = 4:2:0
+        bw.write_ue(coded_w);
+        bw.write_ue(coded_h);
+        if (pad_w > 0 || pad_h > 0) {
+            bw.write_bit(1);
+            bw.write_ue(0);
+            bw.write_ue(pad_w / 2u);
+            bw.write_ue(0);
+            bw.write_ue(pad_h / 2u);
+        } else {
+            bw.write_bit(0);
+        }
+        return make_annexb_nal(0x42, true, 0x01, bw.bytes); // nal_type 33
+    };
+
+    auto make_av1 = [](uint32_t w, uint32_t h) {
+        TestBitWriter bw;
+        bw.write_bits(3, 0); // seq_profile
+        bw.write_bit(0);     // still_picture
+        bw.write_bit(0);     // reduced_still
+        bw.write_bit(0);     // timing_info_present
+        bw.write_bit(0);     // initial_display_delay_present
+        bw.write_bits(5, 0); // operating_points_cnt_minus_1
+        bw.write_bits(12, 0); // operating_point_idc
+        bw.write_bits(5, 8);  // seq_level_idx (> 7 -> tier bit)
+        bw.write_bit(0);      // seq_tier
+        bw.write_bits(4, 15); // frame_width_bits_minus_1 (16 bits)
+        bw.write_bits(4, 15); // frame_height_bits_minus_1 (16 bits)
+        bw.write_bits(16, w - 1u);
+        bw.write_bits(16, h - 1u);
+        std::vector<uint8_t> obu;
+        obu.push_back(0x0Au); // OBU_SEQUENCE_HEADER (1 << 3) | obu_has_size_field (0x02)
+        obu.push_back(static_cast<uint8_t>(bw.bytes.size()));
+        obu.insert(obu.end(), bw.bytes.begin(), bw.bytes.end());
+        return obu;
+    };
+
+    uint32_t w = 0;
+    uint32_t h = 0;
+    const auto h264_1600 = make_h264(1600, 900);
+    CHECK(pf::parse_bitstream_dimensions(PF_CODEC_H264, h264_1600.data(), h264_1600.size(), w, h));
+    CHECK(w == 1600 && h == 900);
+
+    const auto h264_1080 = make_h264(1920, 1080);
+    CHECK(pf::parse_bitstream_dimensions(PF_CODEC_H264, h264_1080.data(), h264_1080.size(), w, h));
+    CHECK(w == 1920 && h == 1080);
+
+    const auto hevc_1600 = make_hevc(1600, 900);
+    CHECK(pf::parse_bitstream_dimensions(PF_CODEC_HEVC, hevc_1600.data(), hevc_1600.size(), w, h));
+    CHECK(w == 1600 && h == 900);
+
+    const auto hevc_1080 = make_hevc(1920, 1080);
+    CHECK(pf::parse_bitstream_dimensions(PF_CODEC_HEVC, hevc_1080.data(), hevc_1080.size(), w, h));
+    CHECK(w == 1920 && h == 1080);
+
+    const auto av1_1600 = make_av1(1600, 900);
+    CHECK(pf::parse_bitstream_dimensions(PF_CODEC_AV1, av1_1600.data(), av1_1600.size(), w, h));
+    CHECK(w == 1600 && h == 900);
+
+    const auto av1_1080 = make_av1(1920, 1080);
+    CHECK(pf::parse_bitstream_dimensions(PF_CODEC_AV1, av1_1080.data(), av1_1080.size(), w, h));
+    CHECK(w == 1920 && h == 1080);
+}
+
 } // namespace
 
 int main()
 {
+    test_bitstream_dimensions();
     test_sizes();
     test_reorder_and_duplicates();
     test_first_frame_must_be_keyframe();

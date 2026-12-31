@@ -4,6 +4,12 @@ target_link_libraries(core_smoke PRIVATE playfast::core)
 
 add_test(NAME core_smoke COMMAND core_smoke)
 
+add_executable(client_common_test client_common_test.cpp)
+target_include_directories(client_common_test PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
+target_compile_definitions(client_common_test PRIVATE PF_REPO_ROOT="${PROJECT_SOURCE_DIR}")
+target_link_libraries(client_common_test PRIVATE playfast::client_common)
+add_test(NAME client_common_test COMMAND client_common_test)
+
 if(WIN32 AND TARGET playfast_ui)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Quick)
     if(TARGET Qt6::qmltestrunner)
@@ -12,14 +18,26 @@ if(WIN32 AND TARGET playfast_ui)
     endif()
     add_executable(device_history_test device_history_test.cpp ${PROJECT_SOURCE_DIR}/app/DeviceHistory.cpp)
     target_include_directories(device_history_test PRIVATE ${PROJECT_SOURCE_DIR}/app ${PROJECT_SOURCE_DIR}/core/include)
-    target_link_libraries(device_history_test PRIVATE Qt6::Core playfast::builtin_server crypt32)
+    target_link_libraries(device_history_test PRIVATE Qt6::Core playfast::client_common playfast::builtin_server crypt32)
     add_test(NAME device_history_test COMMAND device_history_test)
     set_tests_properties(device_history_test PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     add_executable(agent_settings_test agent_settings_test.cpp ${PROJECT_SOURCE_DIR}/app/AgentSettings.cpp)
     target_include_directories(agent_settings_test PRIVATE ${PROJECT_SOURCE_DIR}/app ${PROJECT_SOURCE_DIR}/core/include)
-    target_link_libraries(agent_settings_test PRIVATE Qt6::Core crypt32)
+    target_link_libraries(agent_settings_test PRIVATE Qt6::Core playfast::client_common crypt32)
     add_test(NAME agent_settings_test COMMAND agent_settings_test)
     set_tests_properties(agent_settings_test PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+    add_executable(auto_update_test
+        auto_update_test.cpp
+        ${PROJECT_SOURCE_DIR}/app/PackageManager.h
+        ${PROJECT_SOURCE_DIR}/app/PackageManager.cpp
+    )
+    set_target_properties(auto_update_test PROPERTIES AUTOMOC ON)
+    target_include_directories(auto_update_test PRIVATE ${PROJECT_SOURCE_DIR}/app ${PROJECT_SOURCE_DIR}/core/include)
+    target_link_libraries(auto_update_test PRIVATE Qt6::Core playfast::client_common winhttp bcrypt shell32 advapi32 user32 ws2_32)
+    add_dependencies(auto_update_test playfast)
+    add_test(NAME auto_update_test COMMAND auto_update_test)
+    set_tests_properties(auto_update_test PROPERTIES TIMEOUT 45
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     add_executable(window_resize_test window_resize_test.cpp)
     target_link_libraries(window_resize_test PRIVATE Qt6::Quick user32 comctl32)
     add_dependencies(window_resize_test playfast_ui)

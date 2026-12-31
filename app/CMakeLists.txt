@@ -65,7 +65,7 @@ qt_add_qml_module(playfast_ui
 )
 
 target_include_directories(playfast_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(playfast_ui PRIVATE Qt6::Quick Qt6::QuickControls2 playfast::identity playfast::builtin_server)
+target_link_libraries(playfast_ui PRIVATE Qt6::Quick Qt6::QuickControls2 playfast::identity playfast::client_common playfast::builtin_server)
 if(WIN32)
     if(PLAYFAST_BUILD_AGENT)
         target_compile_definitions(playfast_ui PRIVATE PF_AGENT_UI=1)

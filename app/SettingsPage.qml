@@ -38,7 +38,13 @@ FocusScope {
     readonly property bool relayOnline: Boolean(backend && backend.signalingOnline)
     readonly property string appVersion: backend && backend.coreVersion ? backend.coreVersion : "0.1.0"
     readonly property string qtVersionText: backend && backend.qtVersion ? backend.qtVersion : ""
+    readonly property var pkgs: backend && backend.packages ? backend.packages : null
     readonly property bool updateChecking: Boolean(backend && backend.updateCheckBusy)
+    readonly property bool updateAvailable: Boolean(backend && backend.updateAvailable)
+    readonly property bool updateDownloading: Boolean(backend && backend.updateDownloading)
+    readonly property bool updateError: Boolean(backend && backend.updateError)
+    readonly property double updateProgress: backend && backend.updateProgress !== undefined ? Number(backend.updateProgress) : 0
+    readonly property string updateAvailableVersion: backend && backend.updateAvailableVersion ? String(backend.updateAvailableVersion) : ""
     readonly property string updateStatusText: backend && backend.updateCheckStatus ? backend.updateCheckStatus : ""
 
     readonly property color sidebarBg: darkMode ? "#0a0a0c" : "#f5f6f8"
@@ -1502,63 +1508,274 @@ FocusScope {
                         }
                     }
 
-                    // 检查更新行
-                    RowLayout {
+                    // 检查更新与手动一键升级区（纯手动模式：不后台静默轮询，升级/取消自动清理全部临时文件）
+                    ColumnLayout {
                         Layout.topMargin: 22
                         Layout.bottomMargin: 20
                         Layout.fillWidth: true
-                        spacing: 16
+                        spacing: 12
 
-                        ColumnLayout {
+                        RowLayout {
                             Layout.fillWidth: true
-                            spacing: 4
+                            spacing: 12
 
-                            Text {
-                                text: qsTr("检查更新")
-                                color: page.ink
-                                font.pixelSize: 15
-                                font.weight: Font.DemiBold
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+
+                                Text {
+                                    text: qsTr("版本更新")
+                                    color: page.ink
+                                    font.pixelSize: 15
+                                    font.weight: Font.DemiBold
+                                }
+
+                                Text {
+                                    objectName: "aboutUpdateStatus"
+                                    Layout.fillWidth: true
+                                    text: page.updateStatusText.length
+                                        ? page.updateStatusText
+                                        : qsTr("当前版本 v%1").arg(page.appVersion)
+                                    color: page.updateError
+                                        ? page.warning
+                                        : (page.updateAvailable
+                                           ? page.accent
+                                           : (page.updateStatusText.indexOf("最新") >= 0 ? page.success : page.muted))
+                                    font.pixelSize: 13
+                                    wrapMode: Text.Wrap
+                                }
                             }
 
-                            Text {
-                                objectName: "aboutUpdateStatus"
-                                Layout.fillWidth: true
-                                text: page.updateStatusText.length
-                                    ? page.updateStatusText
-                                    : qsTr("当前版本 v%1").arg(page.appVersion)
-                                color: page.updateStatusText.indexOf("最新") >= 0 ? page.success : page.muted
-                                font.pixelSize: 13
-                                wrapMode: Text.Wrap
+                            RowLayout {
+                                spacing: 8
+
+                                Button {
+                                    id: applyUpdateButton
+                                    objectName: "applyUpdateButton"
+                                    visible: page.updateAvailable && !page.updateDownloading
+                                    implicitHeight: 36
+                                    leftPadding: 16
+                                    rightPadding: 16
+                                    hoverEnabled: true
+                                    enabled: !page.updateChecking && !page.updateDownloading
+                                    text: page.updateAvailableVersion.length
+                                        ? qsTr("立即更新 v%1").arg(page.updateAvailableVersion)
+                                        : qsTr("立即更新")
+                                    contentItem: Text {
+                                        text: applyUpdateButton.text
+                                        color: page.contrastingInk(page.accent)
+                                        font.pixelSize: 13
+                                        font.weight: Font.DemiBold
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    background: Rectangle {
+                                        radius: 9
+                                        color: applyUpdateButton.down
+                                            ? Qt.darker(page.accent, 1.15)
+                                            : (applyUpdateButton.hovered ? Qt.lighter(page.accent, 1.08) : page.accent)
+                                    }
+                                    onClicked: {
+                                        if (page.backend && typeof page.backend.startUpdate === "function")
+                                            page.backend.startUpdate()
+                                    }
+                                }
+
+                                Button {
+                                    id: cancelUpdateButton
+                                    objectName: "cancelUpdateButton"
+                                    visible: page.updateDownloading
+                                    implicitHeight: 36
+                                    leftPadding: 16
+                                    rightPadding: 16
+                                    hoverEnabled: true
+                                    text: qsTr("取消")
+                                    contentItem: Text {
+                                        text: cancelUpdateButton.text
+                                        color: page.ink
+                                        font.pixelSize: 13
+                                        font.weight: Font.Medium
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    background: Rectangle {
+                                        radius: 9
+                                        color: cancelUpdateButton.down
+                                            ? page.activeFill
+                                            : (cancelUpdateButton.hovered ? page.hoverFill : page.panel)
+                                        border.color: cancelUpdateButton.visualFocus ? page.accent : page.line
+                                    }
+                                    onClicked: {
+                                        if (page.backend && typeof page.backend.cancelUpdate === "function")
+                                            page.backend.cancelUpdate()
+                                    }
+                                }
+
+                                Button {
+                                    id: checkUpdateButton
+                                    objectName: "checkUpdateButton"
+                                    visible: !page.updateDownloading
+                                    implicitHeight: 36
+                                    leftPadding: 16
+                                    rightPadding: 16
+                                    hoverEnabled: true
+                                    enabled: !page.updateChecking
+                                    text: page.updateChecking
+                                        ? qsTr("检查中…")
+                                        : (page.updateAvailable ? qsTr("重新检查") : qsTr("检查更新"))
+                                    contentItem: Text {
+                                        text: checkUpdateButton.text
+                                        color: checkUpdateButton.enabled ? page.ink : page.muted
+                                        font.pixelSize: 13
+                                        font.weight: Font.Medium
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    background: Rectangle {
+                                        radius: 9
+                                        color: !checkUpdateButton.enabled
+                                            ? page.well
+                                            : (checkUpdateButton.down ? page.activeFill : (checkUpdateButton.hovered ? page.hoverFill : page.panel))
+                                        border.color: checkUpdateButton.visualFocus ? page.accent : page.line
+                                    }
+                                    onClicked: {
+                                        if (page.backend && typeof page.backend.checkForUpdates === "function")
+                                            page.backend.checkForUpdates()
+                                    }
+                                }
                             }
                         }
 
-                        Button {
-                            id: checkUpdateButton
-                            objectName: "checkUpdateButton"
-                            implicitHeight: 36
-                            leftPadding: 16
-                            rightPadding: 16
-                            hoverEnabled: true
-                            enabled: !page.updateChecking
-                            text: page.updateChecking ? qsTr("检查中…") : qsTr("检查更新")
-                            contentItem: Text {
-                                text: checkUpdateButton.text
-                                color: checkUpdateButton.enabled ? page.ink : page.muted
-                                font.pixelSize: 13
-                                font.weight: Font.Medium
-                                horizontalAlignment: Text.AlignHCenter
+                        // 下载与解压进度条
+                        Rectangle {
+                            id: updateProgressTrack
+                            objectName: "updateProgressBar"
+                            visible: page.updateDownloading
+                            Layout.fillWidth: true
+                            height: 6
+                            radius: 3
+                            color: page.well
+
+                            Rectangle {
+                                width: Math.max(6, Math.round(parent.width * Math.max(0, Math.min(1, page.updateProgress))))
+                                height: parent.height
+                                radius: 3
+                                color: page.accent
+                                Behavior on width { NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
+                            }
+                        }
+
+                        // 下载源快捷切换（与 AI 助手数据包共用同一源配置）
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            visible: Boolean(page.pkgs && page.pkgs.sourcePresets && page.pkgs.sourcePresets.length > 0)
+
+                            Text {
+                                height: 26
+                                text: qsTr("下载源：")
+                                color: page.muted
+                                font.pixelSize: 12
                                 verticalAlignment: Text.AlignVCenter
                             }
-                            background: Rectangle {
-                                radius: 9
-                                color: !checkUpdateButton.enabled
-                                    ? page.well
-                                    : (checkUpdateButton.down ? page.activeFill : (checkUpdateButton.hovered ? page.hoverFill : page.panel))
-                                border.color: checkUpdateButton.visualFocus ? page.accent : page.line
+
+                            Repeater {
+                                model: page.pkgs ? page.pkgs.sourcePresets : []
+                                delegate: Rectangle {
+                                    id: aboutSrcChip
+                                    required property var modelData
+                                    readonly property bool selected: Boolean(page.pkgs && page.pkgs.sourceId === modelData.id)
+                                    objectName: "aboutSource-" + modelData.id
+                                    implicitHeight: 26
+                                    implicitWidth: aboutSrcLbl.implicitWidth + 18
+                                    radius: 13
+                                    color: selected
+                                        ? Qt.rgba(page.accent.r, page.accent.g, page.accent.b, page.darkMode ? 0.22 : 0.12)
+                                        : page.panel
+                                    border.width: 1
+                                    border.color: selected ? page.accent : page.line
+
+                                    Text {
+                                        id: aboutSrcLbl
+                                        anchors.centerIn: parent
+                                        text: aboutSrcChip.modelData.label
+                                        color: aboutSrcChip.selected ? page.accent : page.ink
+                                        font.pixelSize: 12
+                                        font.weight: aboutSrcChip.selected ? Font.DemiBold : Font.Normal
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        enabled: !page.updateChecking && !page.updateDownloading
+                                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                        onClicked: {
+                                            if (!page.pkgs) return
+                                            const custom = aboutCustomUrlInput ? aboutCustomUrlInput.text : page.pkgs.customSourceUrl
+                                            page.pkgs.setDownloadSource(aboutSrcChip.modelData.id, custom)
+                                        }
+                                    }
+                                }
                             }
-                            onClicked: {
-                                if (typeof page.backend.checkForUpdates === "function")
-                                    page.backend.checkForUpdates()
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            visible: Boolean(page.pkgs && page.pkgs.sourceId === "custom")
+
+                            TextField {
+                                id: aboutCustomUrlInput
+                                objectName: "aboutCustomSourceInput"
+                                Layout.fillWidth: true
+                                implicitHeight: 34
+                                font.pixelSize: 12
+                                color: page.ink
+                                placeholderTextColor: page.muted
+                                placeholderText: qsTr("https://mirror.example.com/playfast/releases/latest/")
+                                text: page.pkgs ? page.pkgs.customSourceUrl : ""
+                                enabled: !page.updateChecking && !page.updateDownloading
+                                ContextMenu.menu: AppTextContextMenu {
+                                    targetField: aboutCustomUrlInput
+                                    darkMode: page.darkMode
+                                }
+                                background: Rectangle {
+                                    radius: 8
+                                    color: page.inset
+                                    border.width: 1
+                                    border.color: aboutCustomUrlInput.activeFocus ? page.accent : page.line
+                                }
+                                onEditingFinished: {
+                                    if (page.pkgs) page.pkgs.setDownloadSource("custom", text)
+                                }
+                            }
+
+                            Button {
+                                id: saveAboutCustomBtn
+                                objectName: "aboutSaveCustomSourceBtn"
+                                implicitHeight: 34
+                                leftPadding: 14
+                                rightPadding: 14
+                                hoverEnabled: true
+                                enabled: !page.updateChecking && !page.updateDownloading
+                                text: qsTr("应用源")
+                                contentItem: Text {
+                                    text: saveAboutCustomBtn.text
+                                    color: saveAboutCustomBtn.enabled ? page.ink : page.muted
+                                    font.pixelSize: 12
+                                    font.weight: Font.Medium
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                                background: Rectangle {
+                                    radius: 8
+                                    color: saveAboutCustomBtn.down
+                                        ? page.activeFill
+                                        : (saveAboutCustomBtn.hovered ? page.hoverFill : page.panel)
+                                    border.color: page.line
+                                }
+                                onClicked: {
+                                    if (page.pkgs) page.pkgs.setDownloadSource("custom", aboutCustomUrlInput.text)
+                                }
                             }
                         }
                     }

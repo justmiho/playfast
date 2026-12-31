@@ -1,17 +1,17 @@
 #pragma once
 
 #include "AgentSettings.h"
+#include "playfast/client_common.h"
 
-#include <QJsonObject>
 #include <QObject>
 #include <QTimer>
 #include <QVariantList>
-#include <QVariantMap>
 
 #include <atomic>
 #include <functional>
+#include <vector>
 
-// Controller-side MiniSkydive client state & protocol bridge.
+// Controller-side MiniSkydive client wrapper backed by cross-platform pf::client::AgentProtocolReducer.
 // Speaks 100% unmodified upstream /v1/session WebSocket + /v1/* HTTP RPC
 // over Playfast's authenticated encrypted QUIC control stream.
 class AgentController : public QObject {
@@ -30,9 +30,20 @@ class AgentController : public QObject {
 
     // Reply card & bottom caption
     Q_PROPERTY(QString replyText READ replyText NOTIFY replyChanged)
+    Q_PROPERTY(QString replyRole READ replyRole NOTIFY replyChanged)
+    Q_PROPERTY(int replySeq READ replySeq NOTIFY replyChanged)
     Q_PROPERTY(bool replyWarning READ replyWarning NOTIFY replyChanged)
     Q_PROPERTY(bool replyVoice READ replyVoice NOTIFY replyChanged)
     Q_PROPERTY(QString captionText READ captionText NOTIFY replyChanged)
+    Q_PROPERTY(QString captionRole READ captionRole NOTIFY replyChanged)
+    Q_PROPERTY(int captionSeq READ captionSeq NOTIFY replyChanged)
+
+    // Persistent Goal Mode (continuous goal execution bar)
+    Q_PROPERTY(QString goalText READ goalText NOTIFY goalChanged)
+    Q_PROPERTY(QString goalState READ goalState NOTIFY goalChanged)
+    Q_PROPERTY(bool hasGoal READ hasGoal NOTIFY goalChanged)
+    Q_PROPERTY(bool goalRunning READ goalRunning NOTIFY goalChanged)
+    Q_PROPERTY(bool goalBarShown READ goalBarShown WRITE setGoalBarShown NOTIFY goalChanged)
 
     // Tasks & history
     Q_PROPERTY(QVariantList tasks READ tasks NOTIFY tasksChanged)
@@ -64,6 +75,11 @@ class AgentController : public QObject {
     Q_PROPERTY(bool virtualCursor READ virtualCursor NOTIFY settingsChanged)
     Q_PROPERTY(bool routeRepliesToCaptions READ routeRepliesToCaptions NOTIFY settingsChanged)
     Q_PROPERTY(bool ttsEnabled READ ttsEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(int maxStepsPerTask READ maxStepsPerTask NOTIFY settingsChanged)
+    Q_PROPERTY(int clickHoverMs READ clickHoverMs NOTIFY settingsChanged)
+    Q_PROPERTY(int clickHoldMs READ clickHoldMs NOTIFY settingsChanged)
+    Q_PROPERTY(bool gameClickMode READ gameClickMode NOTIFY settingsChanged)
+    Q_PROPERTY(bool remoteEscStop READ remoteEscStop NOTIFY settingsChanged)
     Q_PROPERTY(QString saveNotice READ saveNotice NOTIFY settingsChanged)
     Q_PROPERTY(bool saveNoticeOk READ saveNoticeOk NOTIFY settingsChanged)
     Q_PROPERTY(bool saving READ saving NOTIFY settingsChanged)
@@ -83,30 +99,41 @@ public:
     void onMicError();
 
     // Getters
-    bool hostAvailable() const { return m_hostAvailable; }
-    bool connected() const { return m_sessionConnected; }
-    bool barVisible() const { return m_barVisible; }
+    bool hostAvailable() const { return m_reducer.state().host_available; }
+    bool connected() const { return m_reducer.state().session_connected; }
+    bool barVisible() const { return m_reducer.state().bar_visible; }
     void setBarVisible(bool visible);
-    bool liveOn() const { return m_liveOn; }
-    bool busy() const;
-    QString statusLabel() const { return m_statusLabel; }
-    QString statusDetail() const { return m_statusDetail; }
-    QString statusBadge() const;
-    QString statusColor() const;
+    bool liveOn() const { return m_reducer.state().live_on; }
+    bool busy() const { return m_reducer.state().busy(); }
+    QString statusLabel() const { return QString::fromStdString(m_reducer.state().status_label); }
+    QString statusDetail() const { return QString::fromStdString(m_reducer.state().status_detail); }
+    QString statusBadge() const { return QString::fromStdString(m_reducer.state().status_badge()); }
+    QString statusColor() const { return QString::fromStdString(m_reducer.state().status_color()); }
 
-    QString replyText() const { return m_replyText; }
-    bool replyWarning() const { return m_replyWarning; }
-    bool replyVoice() const { return m_replyVoice; }
-    QString captionText() const { return m_captionText; }
+    QString replyText() const { return QString::fromStdString(m_reducer.state().reply_text); }
+    QString replyRole() const { return QString::fromStdString(m_reducer.state().reply_role); }
+    int replySeq() const { return m_reducer.state().reply_seq; }
+    bool replyWarning() const { return m_reducer.state().reply_warning; }
+    bool replyVoice() const { return m_reducer.state().reply_voice; }
+    QString captionText() const { return QString::fromStdString(m_reducer.state().caption_text); }
+    QString captionRole() const { return QString::fromStdString(m_reducer.state().caption_role); }
+    int captionSeq() const { return m_reducer.state().caption_seq; }
+
+    QString goalText() const { return QString::fromStdString(m_reducer.state().goal_text); }
+    QString goalState() const { return QString::fromStdString(m_reducer.state().goal_state); }
+    bool hasGoal() const { return m_reducer.state().has_goal(); }
+    bool goalRunning() const { return m_reducer.state().goal_running(); }
+    bool goalBarShown() const { return m_reducer.state().goal_bar_shown || m_reducer.state().has_goal(); }
+    void setGoalBarShown(bool shown);
 
     QVariantList tasks() const { return m_tasks; }
-    bool hasActiveTask() const;
+    bool hasActiveTask() const { return m_reducer.state().has_active_task(); }
 
     QVariantList inkItems() const { return m_inkItems; }
-    bool cursorVisible() const { return m_cursorVisible && m_settings.virtualCursor; }
-    double cursorNx() const { return m_cursorNx; }
-    double cursorNy() const { return m_cursorNy; }
-    QString cursorVerb() const { return m_cursorVerb; }
+    bool cursorVisible() const { return m_reducer.state().cursor_visible && m_settings.virtualCursor; }
+    double cursorNx() const { return m_reducer.state().cursor_nx; }
+    double cursorNy() const { return m_reducer.state().cursor_ny; }
+    QString cursorVerb() const { return QString::fromStdString(m_reducer.state().cursor_verb); }
     QVariantList ripples() const { return m_ripples; }
 
     QString dialect() const { return m_settings.dialect; }
@@ -126,9 +153,14 @@ public:
     bool virtualCursor() const { return m_settings.virtualCursor; }
     bool routeRepliesToCaptions() const { return m_settings.routeRepliesToCaptions; }
     bool ttsEnabled() const { return m_settings.ttsEnabled; }
-    QString saveNotice() const { return m_saveNotice; }
-    bool saveNoticeOk() const { return m_saveNoticeOk; }
-    bool saving() const { return m_saving; }
+    int maxStepsPerTask() const { return m_settings.maxStepsPerTask; }
+    int clickHoverMs() const { return m_settings.clickHoverMs; }
+    int clickHoldMs() const { return m_settings.clickHoldMs; }
+    bool gameClickMode() const { return m_settings.clickHoldMs >= 20; }
+    bool remoteEscStop() const { return m_settings.remoteEscStop; }
+    QString saveNotice() const { return QString::fromStdString(m_reducer.state().save_notice); }
+    bool saveNoticeOk() const { return m_reducer.state().save_notice_ok; }
+    bool saving() const { return m_reducer.state().saving_config; }
 
     // Invokable actions from QML (100% matching upstream Windows companion)
     Q_INVOKABLE void sendText(const QString &text);
@@ -142,9 +174,19 @@ public:
     Q_INVOKABLE void clearCompletedTasks();
     Q_INVOKABLE void rerunTask(const QString &title);
 
+    Q_INVOKABLE void setGoal(const QString &text, bool startNow = true);
+    Q_INVOKABLE void pauseGoal();
+    Q_INVOKABLE void resumeGoal();
+    Q_INVOKABLE void toggleGoalRunning();
+    Q_INVOKABLE void clearGoal();
+
     Q_INVOKABLE void setVirtualCursor(bool on);
     Q_INVOKABLE void setRouteRepliesToCaptions(bool on);
     Q_INVOKABLE void setTtsEnabled(bool on);
+    Q_INVOKABLE void setMaxStepsPerTask(int steps);
+    Q_INVOKABLE void setClickTiming(int hoverMs, int holdMs);
+    Q_INVOKABLE void setGameClickMode(bool gameCompatible);
+    Q_INVOKABLE void setRemoteEscStop(bool on);
     Q_INVOKABLE void setDeviceTarget(const QString &target);
     Q_INVOKABLE void setDisplayTarget(const QString &target);
     Q_INVOKABLE void refreshRemoteDisplays();
@@ -161,61 +203,29 @@ signals:
     void stateChanged();
     void uiChanged();
     void replyChanged();
+    void goalChanged();
     void tasksChanged();
     void overlayChanged();
     void settingsChanged();
     void openSettingsRequested();
 
 private:
-    void sendWsJson(const QJsonObject &obj);
-    int sendRpc(const QString &method, const QString &path, const QJsonObject &body = {});
-    void hydrateRemoteConfig();
-    void handleWsEvent(const QJsonObject &msg);
-    void handleRpcResponse(const QJsonObject &resp);
-    void showSay(const QString &text, bool isWarning = false);
-    void upsertTask(const QJsonObject &data);
-    void endStaleTasks();
+    void applyEffects(const std::vector<pf::client::AgentSideEffect> &fx);
+    void syncReducerSettingsMeta();
+    void syncCachesFromState(bool forceAll = false);
+    void syncPlayfastConfigPatch();
     void tickExpiry();
     void speakNative(const QString &text, double rate);
     void stopNativeTts();
 
     SendLineFn m_sendLine;
     AgentSettings m_settings;
-
-    bool m_remoteActive = false;
-    bool m_hostAvailable = false;
-    bool m_sessionConnected = false;
-    bool m_barVisible = false;
-    bool m_liveOn = false;
-    QString m_sessionId;
-    QString m_statusLabel = QStringLiteral("Offline");
-    QString m_statusDetail;
-
-    QString m_replyText;
-    bool m_replyWarning = false;
-    bool m_replyVoice = false;
-    qint64 m_replyExpiryMs = 0;
-
-    QString m_captionText;
-    qint64 m_captionExpiryMs = 0;
+    pf::client::AgentProtocolReducer m_reducer;
 
     QVariantList m_tasks;
     QVariantList m_inkItems;
-    bool m_cursorVisible = false;
-    double m_cursorNx = 0.5;
-    double m_cursorNy = 0.5;
-    QString m_cursorVerb;
-    qint64 m_cursorExpiryMs = 0;
     QVariantList m_ripples;
-
     QVariantList m_remoteDisplays;
-    int m_nextRpcId = 1;
-    int m_pendingConfigRpcId = 0;
-    int m_pendingDisplaysRpcId = 0;
-    QString m_saveNotice;
-    bool m_saveNoticeOk = true;
-    bool m_saving = false;
-    qint64 m_lastEscMs = 0;
 
     QTimer m_expiryTimer;
     std::atomic<quint64> m_ttsGen{0};

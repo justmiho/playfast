@@ -2,9 +2,11 @@
 
 #include "CredentialBlob.h"
 #include "playfast/builtin_server.h"
+#include "playfast/client_common.h"
 #include "playfast/server_key.h"
 
 #include <QSettings>
+#include <string>
 #include <utility>
 
 namespace ServerSettings {
@@ -60,23 +62,15 @@ inline bool resolveEffective(const QString &userAddress, const QString &userKey,
 
 inline bool normalize(QString &address, QString &key)
 {
-    address = address.trimmed();
-    key = key.trimmed();
-    const auto at = address.indexOf('@');
-    if (at >= 0) {
-        const auto embedded = address.left(at).trimmed();
-        address = address.mid(at + 1).trimmed();
-        if (embedded.isEmpty() || (!key.isEmpty() && key != embedded))
-            return false;
-        key = embedded;
+    std::string addr = address.toStdString();
+    std::string secret = key.toStdString();
+    const bool ok = pf::client::normalize_server_address_and_key(addr, secret);
+    if (ok) {
+        address = QString::fromStdString(addr);
+        key = QString::fromStdString(secret);
     }
-    if (address.isEmpty())
-        return key.isEmpty();
-    for (const auto c : std::as_const(address)) {
-        if (c == '@' || !c.isPrint() || c.isSpace())
-            return false;
-    }
-    return pf::valid_server_key(key.toStdString());
+    pf::client::secure_wipe(secret);
+    return ok;
 }
 
 inline bool save(QSettings &settings, const QString &address, const QString &key)

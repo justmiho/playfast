@@ -14,6 +14,7 @@
 
 #include "SessionLauncher.h"
 #include "ServerSettings.h"
+#include "playfast/client_common.h"
 #include "../launcher/session_exit.h"
 
 #include "playfast/core.h"
@@ -63,27 +64,7 @@ constexpr int kRelaySwitchBusyRetries = 6;
 
 bool isValidDirectIpTarget(const QString &target)
 {
-    static const QRegularExpression ipv4Pattern(
-        QStringLiteral("\\A(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}\\z"));
-    static const QRegularExpression portPattern(QStringLiteral("\\A[1-9]\\d{0,4}\\z"));
-    const QStringList parts = target.split(QLatin1Char(':'));
-    if (parts.size() > 2 || parts.isEmpty()) {
-        return false;
-    }
-    if (!ipv4Pattern.match(parts[0]).hasMatch() || parts[0] == QStringLiteral("0.0.0.0")) {
-        return false;
-    }
-    if (parts.size() == 2) {
-        if (!portPattern.match(parts[1]).hasMatch()) {
-            return false;
-        }
-        bool ok = false;
-        const int port = parts[1].toInt(&ok);
-        if (!ok || port < 1 || port > 65535) {
-            return false;
-        }
-    }
-    return true;
+    return pf::client::is_valid_direct_ip_target(target.toStdString());
 }
 
 QString normalizeThemeMode(const QString &raw)
@@ -111,22 +92,15 @@ void applyThemeMode(const QString &mode)
 
 bool isValidDirectAuthEvent(const QByteArray &event)
 {
-    static const QRegularExpression fpPattern(QStringLiteral("\\A[0-9a-f]{64}\\z"));
-    const auto parts = event.trimmed().split(' ');
-    return parts.size() >= 3 && parts.size() <= 5
-        && parts[0] == "PF_AUTHENTICATED"
-        && DeviceHistory::validId(QString::fromLatin1(parts[1]))
-        && fpPattern.match(QString::fromLatin1(parts[2])).hasMatch();
+    return pf::client::parse_authenticated_event(std::string_view(event.constData(), static_cast<size_t>(event.size())))
+        .has_value();
 }
 
 QString extractAuthDeviceId(const QByteArray &event)
 {
-    const auto parts = event.trimmed().split(' ');
-    if (parts.size() < 3 || parts.size() > 5 || parts[0] != "PF_AUTHENTICATED") {
-        return {};
-    }
-    const QString id = QString::fromLatin1(parts[1]);
-    return DeviceHistory::validId(id) ? id : QString();
+    const auto peer =
+        pf::client::parse_authenticated_event(std::string_view(event.constData(), static_cast<size_t>(event.size())));
+    return peer ? QString::fromStdString(peer->device_id) : QString();
 }
 
 QString codecCliName(int codec)
@@ -145,20 +119,16 @@ QString codecCliName(int codec)
 
 QString extractAuthHostName(const QByteArray &event)
 {
-    const auto parts = event.trimmed().split(' ');
-    if (parts.size() < 4 || parts.size() > 5 || parts[0] != "PF_AUTHENTICATED" || parts[3] == "-") {
-        return {};
-    }
-    return QUrl::fromPercentEncoding(parts[3]).trimmed();
+    const auto peer =
+        pf::client::parse_authenticated_event(std::string_view(event.constData(), static_cast<size_t>(event.size())));
+    return peer ? QString::fromStdString(peer->host_name) : QString();
 }
 
 QString extractAuthPlatform(const QByteArray &event)
 {
-    const auto parts = event.trimmed().split(' ');
-    if (parts.size() != 5 || parts[0] != "PF_AUTHENTICATED") {
-        return {};
-    }
-    return DeviceHistory::normalizePlatform(QUrl::fromPercentEncoding(parts[4]));
+    const auto peer =
+        pf::client::parse_authenticated_event(std::string_view(event.constData(), static_cast<size_t>(event.size())));
+    return peer ? QString::fromStdString(peer->platform) : QString();
 }
 
 QString formatTargetDisplay(const QString &target, const DeviceHistory &history)
@@ -168,15 +138,7 @@ QString formatTargetDisplay(const QString &target, const DeviceHistory &history)
     }
     static const QRegularExpression allDigits(QStringLiteral("\\A[0-9]+\\z"));
     if (allDigits.match(target).hasMatch()) {
-        QString grouped;
-        grouped.reserve(target.size() + target.size() / 3);
-        for (qsizetype i = 0; i < target.size(); ++i) {
-            if (i > 0 && (i % 3) == 0) {
-                grouped.append(QLatin1Char(' '));
-            }
-            grouped.append(target[i]);
-        }
-        return grouped;
+        return QString::fromStdString(pf::client::format_device_id(target.toStdString()));
     }
     return target;
 }
@@ -417,6 +379,13 @@ SessionLauncher::SessionLauncher(QObject *parent)
     m_installedBuild = detectInstalledBuild();
 #endif
     m_packages = new PackageManager(m_installedBuild, this);
+    connect(m_packages, &PackageManager::appUpdateChanged, this, &SessionLauncher::updateCheckChanged);
+    connect(m_packages, &PackageManager::appUpdateQuitRequested, this, [this] {
+        stopActiveSessionProcess(false);
+        stopLocalHost();
+        emit quitRequested();
+        QTimer::singleShot(120, qApp, &QCoreApplication::quit);
+    });
     applyThemeMode(m_themeMode);
     reloadIdentity();
     refreshLocalAddresses();
@@ -1355,24 +1324,60 @@ QString SessionLauncher::qtVersion() const
     return QString::fromLatin1(qVersion());
 }
 
+bool SessionLauncher::updateCheckBusy() const
+{
+    return m_packages && m_packages->appUpdateCheckBusy();
+}
+
+QString SessionLauncher::updateCheckStatus() const
+{
+    return m_packages ? m_packages->appUpdateStatus() : QString();
+}
+
+bool SessionLauncher::updateAvailable() const
+{
+    return m_packages && m_packages->appUpdateAvailable();
+}
+
+bool SessionLauncher::updateDownloading() const
+{
+    return m_packages && m_packages->appUpdateDownloading();
+}
+
+bool SessionLauncher::updateError() const
+{
+    return m_packages && m_packages->appUpdateError();
+}
+
+double SessionLauncher::updateProgress() const
+{
+    return m_packages ? m_packages->appUpdateProgress() : 0.0;
+}
+
+QString SessionLauncher::updateAvailableVersion() const
+{
+    return m_packages ? m_packages->appUpdateVersion() : QString();
+}
+
 void SessionLauncher::checkForUpdates()
 {
-    if (m_updateCheckBusy) {
-        return;
+    if (m_packages) {
+        m_packages->checkForAppUpdates(coreVersion());
     }
-    m_updateCheckBusy = true;
-    m_updateCheckStatus = tr("正在检查更新…");
-    emit updateCheckChanged();
+}
 
-    QPointer<SessionLauncher> guard(this);
-    QTimer::singleShot(450, this, [guard] {
-        if (!guard) {
-            return;
-        }
-        guard->m_updateCheckBusy = false;
-        guard->m_updateCheckStatus = tr("当前已是最新版本（v%1）").arg(guard->coreVersion());
-        emit guard->updateCheckChanged();
-    });
+void SessionLauncher::startUpdate()
+{
+    if (m_packages) {
+        m_packages->startAppUpdate();
+    }
+}
+
+void SessionLauncher::cancelUpdate()
+{
+    if (m_packages) {
+        m_packages->cancelAppUpdate();
+    }
 }
 
 void SessionLauncher::openExternalUrl(const QString &url) const
@@ -2122,6 +2127,12 @@ void SessionLauncher::reconnectDevice(const QString &deviceId)
         emit sessionError(deviceId, tr("请重新输入伙伴的配对码"));
         return;
     }
+    const bool hasServer = !m_serverAddress.isEmpty() || ServerSettings::hasBuiltin();
+    const auto route = m_history.resolveReconnectRoute(deviceId, hasServer);
+    if (route.kind == pf::client::ReconnectRouteKind::DirectIp) {
+        startSession(QString::fromStdString(route.target), code, QString::fromStdString(route.cert_fingerprint));
+        return;
+    }
     startSession(deviceId, code, device->fingerprint);
 }
 
@@ -2225,13 +2236,13 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
         } else {
             sessionArgs << QStringLiteral("--builtin-server");
         }
-        if (!fingerprint.isEmpty())
-            sessionArgs << QStringLiteral("--fingerprint") << fingerprint;
         if (useCustomServer)
             sessionArgs << QStringLiteral("--server-key-stdin");
         if (useForceRelay)
             sessionArgs << QStringLiteral("--force-relay");
     }
+    if (!fingerprint.isEmpty())
+        sessionArgs << QStringLiteral("--fingerprint") << fingerprint;
     if (usedSavedFormat) {
         sessionArgs << QStringLiteral("--codec") << savedCodec
                     << QStringLiteral("--chroma") << (savedChroma444 ? QStringLiteral("444") : QStringLiteral("420"));
@@ -2303,7 +2314,16 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
             if (!*authenticated && trimmed.startsWith("PF_AUTHENTICATED ")) {
                 bool confirmed = false;
                 if (directIp) {
-                    confirmed = isValidDirectAuthEvent(trimmed);
+                    const QString authId = extractAuthDeviceId(trimmed);
+                    if (!authId.isEmpty() && m_history.confirm(authId, code, trimmed, fingerprint)) {
+                        confirmed = true;
+                        m_history.setDirectAddress(authId, target);
+                        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+                        m_history.save(settings);
+                        emit recentDevicesChanged();
+                    } else {
+                        confirmed = isValidDirectAuthEvent(trimmed) && fingerprint.isEmpty();
+                    }
                 } else if (m_history.confirm(target, code, trimmed, fingerprint)) {
                     confirmed = true;
                     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
@@ -2327,9 +2347,7 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                             }
                         } else {
                             const QString authId = extractAuthDeviceId(trimmed);
-                            m_remoteSessionDeviceId = (!authId.isEmpty() && m_history.find(authId) != nullptr)
-                                ? authId
-                                : QString();
+                            m_remoteSessionDeviceId = authId;
                             m_remoteSessionDirectIp = true;
                         }
                         const QString hostName = extractAuthHostName(trimmed);

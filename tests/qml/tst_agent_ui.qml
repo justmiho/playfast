@@ -21,9 +21,18 @@ Item {
             property string statusDetail: ""
             property color statusColor: "#10B981"
             property string replyText: ""
+            property string replyRole: "ai"
+            property int replySeq: 0
             property bool replyWarning: false
             property bool replyVoice: false
             property string captionText: ""
+            property string captionRole: "ai"
+            property int captionSeq: 0
+            property string goalText: ""
+            property string goalState: ""
+            property bool hasGoal: goalText.length > 0
+            property bool goalRunning: goalText.length > 0 && goalState === "running"
+            property bool goalBarShown: false
             property var tasks: [
                 { key: "s1/t1", taskId: "t1", title: "在记事本输入测试文字", state: "done", notes: ["已定位窗口", "已完成输入"] }
             ]
@@ -54,6 +63,11 @@ Item {
             property bool virtualCursor: true
             property bool routeRepliesToCaptions: true
             property bool ttsEnabled: false
+            property int maxStepsPerTask: 160
+            property int clickHoverMs: 30
+            property int clickHoldMs: 45
+            property bool gameClickMode: clickHoldMs >= 20
+            property bool remoteEscStop: false
             property bool saving: false
             property string saveNotice: ""
             property bool saveNoticeOk: false
@@ -68,12 +82,41 @@ Item {
             signal settingsChanged()
             signal stateChanged()
             signal replyChanged()
+            signal goalChanged()
             signal overlayChanged()
             signal uiChanged()
 
-            function sendText(t) { sentTexts.push(t) }
+            function sendText(t) {
+                sentTexts.push(t)
+                captionText = t
+                captionRole = "user"
+                captionSeq += 1
+            }
             function toggleLive() { liveToggleCount += 1; liveOn = !liveOn }
-            function stopTask(pauseVoice) { stopCount += 1 }
+            function stopTask(pauseVoice) {
+                stopCount += 1
+                if (goalRunning) goalState = "paused"
+            }
+            function setGoal(t, startNow) {
+                const c = String(t || "").trim()
+                if (!c.length) { clearGoal(); return }
+                goalText = c
+                goalState = startNow ? "running" : "paused"
+            }
+            function pauseGoal() { if (goalText.length) goalState = "paused" }
+            function resumeGoal() { if (goalText.length) goalState = "running" }
+            function toggleGoalRunning() {
+                if (!goalText.length) return
+                goalState = (goalState === "running") ? "paused" : "running"
+            }
+            function clearGoal() {
+                goalText = ""
+                goalState = ""
+                goalBarShown = false
+            }
+            function setMaxStepsPerTask(n) { maxStepsPerTask = n }
+            function setGameClickMode(g) { clickHoverMs = g ? 30 : 10; clickHoldMs = g ? 45 : 0 }
+            function setRemoteEscStop(v) { remoteEscStop = v }
             function rerunTask(title) { sentTexts.push(title) }
             function clearReply() { replyText = "" }
             function clearInk() { clearInkCount += 1; inkItems = [] }
@@ -148,21 +191,63 @@ Item {
             const agent = createTemporaryObject(mockAgentComponent, stage)
             const win = createTemporaryObject(floatingComponent, stage, { agent: agent })
             verify(win !== null)
+            verify((win.flags & Qt.WindowStaysOnTopHint) === 0, "AgentFloatingWindow must not force global topmost")
             win.show()
             wait(50)
 
-            // Verify all 4 right-hand tool icons have real non-zero layout dimensions!
+            // Verify all 5 right-hand tool icons (Goal + Ink + API + Activity + Settings) have real non-zero layout dimensions!
+            const goalBtn = findChild(win, "agentToolGoal")
             const inkBtn = findChild(win, "agentToolInk")
             const apiBtn = findChild(win, "agentToolApi")
             const actBtn = findChild(win, "agentToolActivity")
             const cfgBtn = findChild(win, "agentToolSettings")
+            verify(goalBtn && goalBtn.width >= 28 && goalBtn.height >= 28, "goalBtn collapsed")
             verify(inkBtn && inkBtn.width >= 28 && inkBtn.height >= 28, "inkBtn collapsed: " + (inkBtn ? inkBtn.width : -1))
             verify(apiBtn && apiBtn.width >= 28 && apiBtn.height >= 28, "apiBtn collapsed")
             verify(actBtn && actBtn.width >= 28 && actBtn.height >= 28, "actBtn collapsed")
             verify(cfgBtn && cfgBtn.width >= 28 && cfgBtn.height >= 28, "cfgBtn collapsed")
 
-            // Toggle drawers and verify height expands cleanly.
+            // Goal bar is completely hidden when there is no goal!
+            const goalBar = findChild(win, "agentGoalBar")
+            verify(goalBar !== null && !goalBar.visible, "Goal bar must stay hidden when no goal exists")
             const baseH = win.height
+            compare(baseH, 54)
+
+            // Click target button -> opens slim Goal Bar above capsule in input mode
+            win.handleGoalButtonClicked()
+            wait(30)
+            verify(goalBar.visible)
+            verify(win.editingGoal)
+            verify(win.height > baseH)
+            verify(agent.goalBarShown)
+
+            const goalInput = findChild(win, "agentGoalInput")
+            const goalStatus = findChild(win, "agentGoalStatusLabel")
+            const goalDelBtn = findChild(win, "agentGoalDeleteBtn")
+            const goalToggleBtn = findChild(win, "agentGoalToggleBtn")
+            verify(goalInput !== null && goalInput.visible)
+
+            // Type goal and commit -> displays "进行的目标"
+            goalInput.text = "帮我打完这把云顶之弈排位"
+            win.commitGoalEdit(true)
+            wait(20)
+            verify(!win.editingGoal)
+            verify(goalBar.visible)
+            compare(agent.goalText, "帮我打完这把云顶之弈排位")
+            compare(goalStatus.text, "进行的目标")
+
+            // Pause goal -> displays "暂停的目标"
+            mouseClick(goalToggleBtn)
+            wait(20)
+            compare(agent.goalState, "paused")
+            compare(goalStatus.text, "暂停的目标")
+
+            // Delete goal -> disappears completely ("删了就没有了")
+            mouseClick(goalDelBtn)
+            wait(20)
+            verify(!goalBar.visible)
+            compare(agent.goalText, "")
+            compare(win.height, baseH)
             win.toggleDrawer("api")
             verify(win.activeDrawer === "api")
             verify(win.height > baseH)
@@ -187,9 +272,19 @@ Item {
             compare(agent.sentTexts.length, 1)
             compare(agent.sentTexts[0], "打开记事本")
 
-            // Reply card visibility
+            // Reply card visibility & "你说：" vs "✦ AI：" role differentiation
+            const replyArea = findChild(win, "agentReplyTextArea")
+            agent.replyRole = "ai"
             agent.replyText = "已完成测试回复"
             verify(win.showReplyCard)
+            verify(replyArea !== null)
+            compare(replyArea.text, "✦ AI：已完成测试回复")
+            compare(replyArea.color, Qt.color("#67E8F9"))
+
+            agent.replyRole = "user"
+            agent.replyText = "打开记事本"
+            compare(replyArea.text, "你说：打开记事本")
+            compare(replyArea.color, Qt.color("#FFFFFF"))
             win.close()
         }
 
@@ -202,15 +297,31 @@ Item {
             // Overlay renders ink, cursor, ripples, caption cleanly
             const ov = createTemporaryObject(overlayComponent, stage, { agent: agent })
             verify(ov !== null)
+            verify((ov.flags & Qt.WindowStaysOnTopHint) === 0, "AgentOverlayWindow must not force global topmost")
             verify(ov.hasVisuals)
+            agent.captionRole = "ai"
             agent.captionText = "正在点击按钮"
             ov.show()
             wait(40)
+            const capLbl = findChild(ov, "agentCaptionLabel")
+            const capPill = findChild(ov, "agentCaptionPill")
+            verify(capLbl !== null && capPill !== null)
+            compare(capLbl.text, "✦ AI：正在点击按钮")
+            compare(capLbl.color, Qt.color("#67E8F9"))
+            compare(capPill.anchors.bottomMargin, 92)
+
+            agent.captionRole = "user"
+            agent.captionText = "开始排队"
+            agent.goalBarShown = true
+            compare(capLbl.text, "你说：开始排队")
+            compare(capLbl.color, Qt.color("#FFFFFF"))
+            tryCompare(capPill.anchors, "bottomMargin", 138, 400)
             ov.close()
 
             // History window renders tasks and has both WS_SYSMENU titlebar close + in-window close button
             const hist = createTemporaryObject(historyComponent, stage, { agent: agent })
             verify(hist !== null)
+            verify((hist.flags & Qt.WindowStaysOnTopHint) === 0, "AgentHistoryWindow must not force global topmost")
             verify((hist.flags & Qt.WindowSystemMenuHint) !== 0)
             verify((hist.flags & Qt.WindowCloseButtonHint) !== 0)
             hist.show()

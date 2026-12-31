@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../decoder.h"
+#include "d3d11_util.h"
 
 #include <cstdint>
 #include <memory>

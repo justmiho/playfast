@@ -9,7 +9,8 @@ Window {
     required property var agent
     required property bool darkMode
 
-    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+    // Owned by main window via transientParent: floats above embedded SDL WS_CHILD viewport without bleeding onto desktop when minimized/unfocused.
+    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
     color: "transparent"
 
     readonly property bool hasVisuals: Boolean(
@@ -168,37 +169,82 @@ Window {
         }
     }
 
-    // Bottom Reply Caption Pill (upstream-faithful translucent caption)
-    Rectangle {
+    // Bottom Frameless Subtitle ("你说：..." vs "✦ AI：...", pure outlined cinema-style text without any outer box)
+    Item {
+        id: captionPill
+        objectName: "agentCaptionPill"
         visible: Boolean(overlay.agent && overlay.agent.captionText.length > 0)
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: 92
-        radius: 20
-        width: Math.min(overlay.width - 64, capRow.implicitWidth + 32)
-        height: capRow.implicitHeight + 20
-        color: overlay.darkMode ? "#CC14161B" : "#E8FCFEFF"
-        border.width: 1
-        border.color: overlay.darkMode ? "#495064" : "#D9E3F1"
+        anchors.bottomMargin: (overlay.agent && overlay.agent.goalBarShown) ? 138 : 92
+        Behavior on anchors.bottomMargin {
+            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+        }
+        width: Math.min(720, Math.max(160, overlay.width - 56))
+        height: capLabel.implicitHeight + 8
 
-        Row {
-            id: capRow
+        readonly property string capRole: (overlay.agent && overlay.agent.captionRole !== undefined && String(overlay.agent.captionRole).length > 0)
+                                          ? String(overlay.agent.captionRole)
+                                          : "ai"
+        readonly property color userInk: "#FFFFFF"
+        readonly property color aiInk: "#67E8F9"
+        readonly property color warnInk: "#FBBF24"
+        readonly property color roleInk: capRole === "warning" ? warnInk : (capRole === "user" ? userInk : aiInk)
+        readonly property string rolePrefix: capRole === "warning" ? "⚠ " : (capRole === "user" ? qsTr("你说：") : "✦ AI：")
+        readonly property string fullText: (overlay.agent && overlay.agent.captionText.length > 0) ? (rolePrefix + overlay.agent.captionText) : ""
+
+        transform: Translate { id: capSlide; y: 0 }
+
+        property int seenSeq: -1
+        readonly property int currentSeq: (overlay.agent && overlay.agent.captionSeq !== undefined) ? overlay.agent.captionSeq : 0
+        onCurrentSeqChanged: {
+            if (visible && currentSeq !== seenSeq) {
+                seenSeq = currentSeq
+                capEnterAnim.restart()
+            }
+        }
+        onVisibleChanged: if (visible) capEnterAnim.restart()
+
+        ParallelAnimation {
+            id: capEnterAnim
+            NumberAnimation { target: captionPill; property: "opacity"; from: 0.25; to: 1.0; duration: 160; easing.type: Easing.OutCubic }
+            NumberAnimation { target: capSlide; property: "y"; from: 6; to: 0; duration: 160; easing.type: Easing.OutCubic }
+        }
+
+        // Soft drop-shadow pass for subtitle legibility over bright/white desktop content
+        Label {
+            x: capLabel.x
+            y: capLabel.y + 1.5
+            width: capLabel.width
+            text: captionPill.fullText
+            textFormat: Text.PlainText
+            horizontalAlignment: Text.AlignHCenter
+            color: "#AD000000"
+            style: Text.Outline
+            styleColor: "#AD000000"
+            font.pixelSize: 16
+            font.weight: Font.Medium
+            wrapMode: Text.Wrap
+            maximumLineCount: 6
+            elide: Text.ElideRight
+        }
+
+        Label {
+            id: capLabel
+            objectName: "agentCaptionLabel"
             anchors.centerIn: parent
-            spacing: 10
-            Label {
-                text: "◉"
-                color: overlay.darkMode ? "#64F0FF" : "#067CA6"
-                font.pixelSize: 15
-                anchors.verticalCenter: parent.verticalCenter
-            }
-            Label {
-                width: Math.min(500, overlay.width - 120, implicitWidth)
-                text: overlay.agent ? overlay.agent.captionText : ""
-                textFormat: Text.PlainText
-                color: overlay.darkMode ? "#FFFFFF" : "#293F59"
-                font.pixelSize: 15
-                wrapMode: Text.Wrap
-            }
+            width: parent.width
+            text: captionPill.fullText
+            textFormat: Text.PlainText
+            horizontalAlignment: Text.AlignHCenter
+            color: captionPill.roleInk
+            style: Text.Outline
+            styleColor: "#E607090D"
+            font.pixelSize: 16
+            font.weight: Font.Medium
+            wrapMode: Text.Wrap
+            maximumLineCount: 6
+            elide: Text.ElideRight
         }
     }
 }

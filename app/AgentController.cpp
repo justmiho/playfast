@@ -3,9 +3,11 @@
 #include "playfast/agent.h"
 
 #include <QDateTime>
-#include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QSettings>
+#include <QStringList>
+#include <QVariantMap>
 
 #include <algorithm>
 #include <thread>
@@ -29,39 +31,6 @@ qint64 nowMs()
     return QDateTime::currentMSecsSinceEpoch();
 }
 
-QString inkColorHex(const QString &name)
-{
-    static const QHash<QString, QString> kPalette = {
-        {QStringLiteral("coral"), QStringLiteral("#FF685C")},
-        {QStringLiteral("amber"), QStringLiteral("#FFB547")},
-        {QStringLiteral("gold"), QStringLiteral("#F5C451")},
-        {QStringLiteral("sky"), QStringLiteral("#38BDF8")},
-        {QStringLiteral("cyan"), QStringLiteral("#22D3EE")},
-        {QStringLiteral("mint"), QStringLiteral("#34D399")},
-        {QStringLiteral("emerald"), QStringLiteral("#10B981")},
-        {QStringLiteral("green"), QStringLiteral("#22C55E")},
-        {QStringLiteral("rose"), QStringLiteral("#F472B6")},
-        {QStringLiteral("pink"), QStringLiteral("#EC4899")},
-        {QStringLiteral("red"), QStringLiteral("#EF4444")},
-        {QStringLiteral("violet"), QStringLiteral("#A78BFA")},
-        {QStringLiteral("purple"), QStringLiteral("#9333EA")},
-        {QStringLiteral("blue"), QStringLiteral("#3B82F6")},
-        {QStringLiteral("orange"), QStringLiteral("#FB923C")},
-        {QStringLiteral("yellow"), QStringLiteral("#FACC15")},
-        {QStringLiteral("white"), QStringLiteral("#F8FAFC")},
-        {QStringLiteral("ink"), QStringLiteral("#162235")},
-        {QStringLiteral("black"), QStringLiteral("#111827")},
-        {QStringLiteral("gray"), QStringLiteral("#94A3B8")},
-        {QStringLiteral("grey"), QStringLiteral("#94A3B8")},
-        {QStringLiteral("brown"), QStringLiteral("#92400E")},
-    };
-    const QString key = name.trimmed().toLower();
-    if (key.startsWith(QLatin1Char('#')) && (key.size() == 7 || key.size() == 4)) {
-        return key;
-    }
-    return kPalette.value(key, QStringLiteral("#38BDF8"));
-}
-
 void wipeQByteArray(QByteArray &buf)
 {
     if (!buf.isEmpty()) {
@@ -75,13 +44,126 @@ void wipeQByteArray(QByteArray &buf)
     buf.clear();
 }
 
+pf::client::AgentReducerOptions makeDesktopReducerOptions()
+{
+    pf::client::AgentReducerOptions opts;
+    opts.msg_ws_json = PF_AGENT_MSG_WS_JSON;
+    opts.msg_rpc_request = PF_AGENT_MSG_RPC_REQUEST;
+    opts.msg_rpc_response = PF_AGENT_MSG_RPC_RESPONSE;
+    opts.msg_host_status = PF_AGENT_MSG_HOST_STATUS;
+    opts.require_local_config = false;
+    opts.hydrate_on_bar_visible = true;
+    opts.initial_bar_visible = false;
+    opts.messages.host_unavailable = "当前未连接到被控端 MiniSkydive 服务，请连接后再试。";
+    opts.messages.mic_error = "无法打开本机麦克风，请检查 Windows 隐私 → 麦克风设置。";
+    opts.messages.uipi_error =
+        "目标窗口为管理员权限（Windows UIPI 拦截）。请在被控端 Playfast「设置 → 后台被控与管理员权限控制」安装并启用 SYSTEM 后台服务，或以管理员权限运行被控端。";
+    opts.messages.config_saved_offline = "已保存到本机，连接后自动生效";
+    opts.messages.config_applying = "正在应用…";
+    opts.messages.config_applied = "设置已生效";
+    opts.messages.stale_task_note = "连接已断开，任务已中断。";
+    opts.messages.goal_staged_offline = "当前未连接到被控端 MiniSkydive 服务，目标已暂存。";
+    opts.messages.goal_resume_offline = "当前未连接到被控端 MiniSkydive 服务，请连接后再试。";
+    return opts;
+}
+
+QVariantList buildTasksModel(const std::vector<pf::client::AgentTaskRow> &tasks)
+{
+    QVariantList out;
+    out.reserve(static_cast<qsizetype>(tasks.size()));
+    for (const auto &t : tasks) {
+        QStringList notes;
+        notes.reserve(static_cast<qsizetype>(t.notes.size()));
+        for (const auto &n : t.notes) {
+            notes.append(QString::fromStdString(n));
+        }
+        QVariantMap row;
+        row.insert(QStringLiteral("key"), QString::fromStdString(t.key));
+        row.insert(QStringLiteral("taskId"), QString::fromStdString(t.task_id));
+        row.insert(QStringLiteral("title"), QString::fromStdString(t.title));
+        row.insert(QStringLiteral("state"), QString::fromStdString(t.state));
+        row.insert(QStringLiteral("notes"), notes);
+        row.insert(QStringLiteral("at"), static_cast<qint64>(t.at_epoch_s));
+        out.append(row);
+    }
+    return out;
+}
+
+QVariantList buildInkModel(const std::vector<pf::client::AgentInkItem> &items)
+{
+    QVariantList out;
+    out.reserve(static_cast<qsizetype>(items.size()));
+    for (const auto &it : items) {
+        QVariantMap row;
+        row.insert(QStringLiteral("shape"), QString::fromStdString(it.shape));
+        row.insert(QStringLiteral("color"), QString::fromStdString(it.color_hex));
+        row.insert(QStringLiteral("width"), static_cast<double>(it.width));
+        row.insert(QStringLiteral("text"), QString::fromStdString(it.text));
+        row.insert(QStringLiteral("expiresAt"), static_cast<qint64>(it.expires_at_ms));
+        QVariantList pts;
+        pts.reserve(static_cast<qsizetype>(it.points.size()));
+        for (const auto &p : it.points) {
+            QVariantMap pm;
+            pm.insert(QStringLiteral("x"), static_cast<double>(p.x));
+            pm.insert(QStringLiteral("y"), static_cast<double>(p.y));
+            pts.append(pm);
+        }
+        row.insert(QStringLiteral("points"), pts);
+        if (it.has_xy) {
+            row.insert(QStringLiteral("nx"), static_cast<double>(it.nx));
+            row.insert(QStringLiteral("ny"), static_cast<double>(it.ny));
+        }
+        out.append(row);
+    }
+    return out;
+}
+
+QVariantList buildRipplesModel(const std::vector<pf::client::AgentRipple> &ripples)
+{
+    QVariantList out;
+    out.reserve(static_cast<qsizetype>(ripples.size()));
+    for (const auto &r : ripples) {
+        QVariantMap row;
+        row.insert(QStringLiteral("nx"), static_cast<double>(r.nx));
+        row.insert(QStringLiteral("ny"), static_cast<double>(r.ny));
+        row.insert(QStringLiteral("startedAt"), static_cast<qint64>(r.started_at_ms));
+        row.insert(QStringLiteral("expiresAt"), static_cast<qint64>(r.expires_at_ms));
+        out.append(row);
+    }
+    return out;
+}
+
+QVariantList buildDisplaysModel(const std::vector<pf::client::AgentRemoteDisplay> &displays)
+{
+    QVariantList out;
+    out.reserve(static_cast<qsizetype>(displays.size()));
+    for (const auto &d : displays) {
+        QVariantMap row;
+        row.insert(QStringLiteral("id"), QString::fromStdString(d.id));
+        row.insert(QStringLiteral("device"), QString::fromStdString(d.device));
+        row.insert(QStringLiteral("width"), d.width);
+        row.insert(QStringLiteral("height"), d.height);
+        out.append(row);
+    }
+    return out;
+}
+
 } // namespace
 
 AgentController::AgentController(QObject *parent)
-    : QObject(parent)
+    : QObject(parent),
+      m_reducer(makeDesktopReducerOptions(), [this]() -> std::pair<std::string, std::string> {
+          const QJsonObject cfg = m_settings.buildRemoteConfigPayload(true);
+          QByteArray compact = QJsonDocument(cfg).toJson(QJsonDocument::Compact);
+          std::string json(compact.constData(), static_cast<size_t>(compact.size()));
+          wipeQByteArray(compact);
+          return {std::move(json), m_settings.deviceTarget.toStdString()};
+      })
 {
     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.load(settings);
+    syncReducerSettingsMeta();
+    syncCachesFromState(true);
 
     m_expiryTimer.setInterval(120);
     connect(&m_expiryTimer, &QTimer::timeout, this, &AgentController::tickExpiry);
@@ -98,46 +180,76 @@ void AgentController::setSendCallback(SendLineFn fn)
     m_sendLine = std::move(fn);
 }
 
+void AgentController::syncReducerSettingsMeta()
+{
+    const bool configured = !m_settings.url.isEmpty() || m_settings.hasApiKey();
+    m_reducer.update_settings_meta(configured, m_settings.virtualCursor, m_settings.routeRepliesToCaptions,
+                                   m_settings.ttsEnabled, m_settings.displayTarget.toStdString());
+}
+
+void AgentController::syncCachesFromState(bool forceAll)
+{
+    const auto &st = m_reducer.state();
+    m_tasks = buildTasksModel(st.tasks);
+    m_inkItems = buildInkModel(st.ink_items);
+    m_ripples = buildRipplesModel(st.ripples);
+    m_remoteDisplays = buildDisplaysModel(st.remote_displays);
+    if (forceAll) {
+        return;
+    }
+}
+
+void AgentController::applyEffects(const std::vector<pf::client::AgentSideEffect> &fx)
+{
+    for (const auto &f : fx) {
+        switch (f.kind) {
+        case pf::client::AgentSideEffectKind::SendTunnel:
+            if (m_sendLine) {
+                if (f.tunnel_kind == PF_AGENT_MSG_WS_JSON) {
+                    QByteArray line = QByteArrayLiteral("AI_WS ") +
+                                      QByteArray(f.text.data(), static_cast<qsizetype>(f.text.size())) + '\n';
+                    m_sendLine(line);
+                } else if (f.tunnel_kind == PF_AGENT_MSG_RPC_REQUEST) {
+                    QByteArray line = QByteArrayLiteral("AI_RPC ") +
+                                      QByteArray(f.text.data(), static_cast<qsizetype>(f.text.size())) + '\n';
+                    m_sendLine(line);
+                    wipeQByteArray(line);
+                }
+            }
+            break;
+        case pf::client::AgentSideEffectKind::SetMicActive:
+            if (m_sendLine) {
+                m_sendLine(f.mic_on ? QByteArrayLiteral("AI_MIC 1\n") : QByteArrayLiteral("AI_MIC 0\n"));
+            }
+            break;
+        case pf::client::AgentSideEffectKind::SpeakTts:
+            speakNative(QString::fromStdString(f.text), static_cast<double>(f.tts_rate));
+            break;
+        case pf::client::AgentSideEffectKind::StopTts:
+            stopNativeTts();
+            break;
+        }
+    }
+}
+
 void AgentController::onRemoteConnected()
 {
-    m_remoteActive = true;
-    if (m_hostAvailable) {
-        if (!m_sessionConnected) {
-            m_statusLabel = QStringLiteral("Paused");
-            m_statusDetail.clear();
-            if (m_barVisible || !m_settings.url.isEmpty() || m_settings.hasApiKey()) {
-                hydrateRemoteConfig();
-                refreshRemoteDisplays();
-            }
-        }
-    } else {
-        m_sessionConnected = false;
-        m_liveOn = false;
-        m_statusLabel = QStringLiteral("Connecting");
-        m_statusDetail.clear();
-    }
+    syncReducerSettingsMeta();
+    const auto fx = m_reducer.on_remote_connected();
+    applyEffects(fx);
+    syncCachesFromState();
     emit stateChanged();
 }
 
 void AgentController::onRemoteDisconnected()
 {
     stopNativeTts();
-    m_remoteActive = false;
-    m_hostAvailable = false;
-    m_sessionConnected = false;
-    m_barVisible = false;
-    m_liveOn = false;
-    m_sessionId.clear();
-    m_statusLabel = QStringLiteral("Offline");
-    m_statusDetail.clear();
-    m_remoteDisplays.clear();
-    m_saving = false;
-    m_pendingConfigRpcId = 0;
-    m_pendingDisplaysRpcId = 0;
-    endStaleTasks();
-    clearInk();
-    clearReply();
-    clearCaption();
+    m_reducer.reset(false);
+    syncCachesFromState();
+    emit goalChanged();
+    emit tasksChanged();
+    emit overlayChanged();
+    emit replyChanged();
     emit stateChanged();
     emit uiChanged();
     emit settingsChanged();
@@ -145,631 +257,149 @@ void AgentController::onRemoteDisconnected()
 
 void AgentController::setBarVisible(bool visible)
 {
-    if (m_barVisible == visible) return;
-    m_barVisible = visible;
+    if (m_reducer.state().bar_visible == visible) return;
+    const auto fx = m_reducer.set_bar_visible(visible);
+    applyEffects(fx);
     emit uiChanged();
-    // Lazily start MiniSkydive on the host when user opens the bar for the first time.
-    if (m_barVisible && m_remoteActive && m_hostAvailable && !m_sessionConnected) {
-        hydrateRemoteConfig();
-        refreshRemoteDisplays();
-    }
-}
-
-bool AgentController::busy() const
-{
-    if (hasActiveTask()) return true;
-    auto isWorking = [](const QString &raw) {
-        const QString s = raw.trimmed().toLower();
-        return s == QStringLiteral("working") || s == QStringLiteral("thinking") || s == QStringLiteral("planning")
-            || s == QStringLiteral("action") || s == QStringLiteral("search") || s == QStringLiteral("tool");
-    };
-    return isWorking(m_statusLabel) || isWorking(m_statusDetail);
-}
-
-QString AgentController::statusBadge() const
-{
-    const QString raw = (m_statusDetail.isEmpty() ? m_statusLabel : m_statusDetail).trimmed().toLower();
-    if (raw == QStringLiteral("listening")) return tr("监听中");
-    if (raw == QStringLiteral("live")) return tr("在线");
-    if (raw == QStringLiteral("hearing")) return tr("识别中");
-    if (raw == QStringLiteral("thinking")) return tr("思考中");
-    if (raw == QStringLiteral("planning")) return tr("规划中");
-    if (raw == QStringLiteral("working") || raw == QStringLiteral("action")) return tr("执行中");
-    if (raw == QStringLiteral("search")) return tr("检索中");
-    if (raw == QStringLiteral("tool")) return tr("工具");
-    if (raw == QStringLiteral("paused")) return tr("已暂停");
-    if (raw == QStringLiteral("idle")) return tr("待机");
-    if (raw == QStringLiteral("connecting")) return tr("同步中");
-    if (raw == QStringLiteral("reconnecting")) return tr("重连中");
-    if (!m_hostAvailable) return tr("离线");
-    return m_liveOn ? tr("监听中") : tr("已暂停");
-}
-
-QString AgentController::statusColor() const
-{
-    if (!m_hostAvailable) return QStringLiteral("#F59E0B");
-    if (busy()) return QStringLiteral("#22D3EE");
-    const QString raw = m_statusLabel.trimmed().toLower();
-    if (raw == QStringLiteral("hearing")) return QStringLiteral("#38BDF8");
-    if (m_liveOn) return QStringLiteral("#10B981");
-    return QStringLiteral("#94A3B8");
-}
-
-bool AgentController::hasActiveTask() const
-{
-    for (const QVariant &item : m_tasks) {
-        if (item.toMap().value(QStringLiteral("state")).toString() == QStringLiteral("active")) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void AgentController::sendWsJson(const QJsonObject &obj)
-{
-    if (!m_remoteActive || !m_sendLine) return;
-    QByteArray line = QByteArrayLiteral("AI_WS ") + QJsonDocument(obj).toJson(QJsonDocument::Compact) + '\n';
-    m_sendLine(line);
-}
-
-int AgentController::sendRpc(const QString &method, const QString &path, const QJsonObject &body)
-{
-    if (!m_remoteActive || !m_sendLine) return 0;
-    const int id = m_nextRpcId++;
-    QJsonObject req;
-    req.insert(QStringLiteral("id"), id);
-    req.insert(QStringLiteral("method"), method);
-    req.insert(QStringLiteral("path"), path);
-    if (!body.isEmpty()) req.insert(QStringLiteral("body"), body);
-    QByteArray line = QByteArrayLiteral("AI_RPC ") + QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n';
-    const bool ok = m_sendLine(line);
-    wipeQByteArray(line);
-    return ok ? id : 0;
-}
-
-void AgentController::hydrateRemoteConfig()
-{
-    if (!m_remoteActive || !m_hostAvailable) return;
-    QJsonObject cfg = m_settings.buildRemoteConfigPayload(true);
-    m_pendingConfigRpcId = sendRpc(QStringLiteral("POST"), QStringLiteral("/v1/config"), cfg);
-    if (!m_settings.deviceTarget.isEmpty()) {
-        QJsonObject dev;
-        dev.insert(QStringLiteral("device_target"), m_settings.deviceTarget);
-        sendRpc(QStringLiteral("POST"), QStringLiteral("/v1/device"), dev);
-    }
-}
-
-void AgentController::refreshRemoteDisplays()
-{
-    if (!m_remoteActive || !m_hostAvailable) return;
-    m_pendingDisplaysRpcId = sendRpc(QStringLiteral("GET"), QStringLiteral("/v1/displays"));
 }
 
 void AgentController::onTunnelMessage(quint32 kind, const QByteArray &jsonUtf8)
 {
-    QJsonParseError err{};
-    const QJsonDocument doc = QJsonDocument::fromJson(jsonUtf8, &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject()) return;
-    const QJsonObject obj = doc.object();
+    const auto before = m_reducer.state();
+    const auto fx = m_reducer.on_tunnel_message(
+        kind, std::string_view(jsonUtf8.constData(), static_cast<size_t>(jsonUtf8.size())), nowMs());
+    applyEffects(fx);
+    const auto &after = m_reducer.state();
+    syncCachesFromState();
 
-    if (kind == PF_AGENT_MSG_HOST_STATUS) {
-        const bool avail = obj.value(QStringLiteral("available")).toBool(false);
-        m_hostAvailable = avail;
-        if (!avail) {
-            m_sessionConnected = false;
-            m_statusLabel = QStringLiteral("Offline");
-            m_statusDetail.clear();
-            const QString msg = obj.value(QStringLiteral("error")).toString();
-            if (!msg.isEmpty()) showSay(msg, true);
-        } else {
-            m_statusLabel = QStringLiteral("Paused");
-            m_statusDetail.clear();
-            if (m_barVisible || !m_settings.url.isEmpty() || m_settings.hasApiKey()) {
-                hydrateRemoteConfig();
-                refreshRemoteDisplays();
-            }
-        }
-        emit stateChanged();
-        return;
+    if (before.save_notice != after.save_notice || before.save_notice_ok != after.save_notice_ok ||
+        before.saving_config != after.saving_config ||
+        before.remote_displays.size() != after.remote_displays.size() || kind == PF_AGENT_MSG_RPC_RESPONSE) {
+        emit settingsChanged();
     }
-
-    if (kind == PF_AGENT_MSG_RPC_RESPONSE) {
-        handleRpcResponse(obj);
-        return;
+    if (before.reply_seq != after.reply_seq || before.caption_seq != after.caption_seq ||
+        before.reply_text != after.reply_text || before.caption_text != after.caption_text) {
+        emit replyChanged();
     }
-
-    if (kind == PF_AGENT_MSG_WS_JSON) {
-        handleWsEvent(obj);
+    if (before.goal_text != after.goal_text || before.goal_state != after.goal_state ||
+        before.goal_bar_shown != after.goal_bar_shown) {
+        emit goalChanged();
     }
+    if (before.tasks.size() != after.tasks.size() || !m_tasks.isEmpty() || kind == PF_AGENT_MSG_WS_JSON) {
+        emit tasksChanged();
+    }
+    if (before.cursor_visible != after.cursor_visible || before.cursor_nx != after.cursor_nx ||
+        before.cursor_ny != after.cursor_ny || before.ink_items.size() != after.ink_items.size() ||
+        before.ripples.size() != after.ripples.size()) {
+        emit overlayChanged();
+    }
+    emit stateChanged();
 }
 
 void AgentController::onMicError()
 {
-    if (m_liveOn) {
-        setLive(false);
-    }
-    showSay(tr("无法打开本机麦克风，请检查 Windows 隐私 → 麦克风设置。"), true);
-}
-
-void AgentController::handleRpcResponse(const QJsonObject &resp)
-{
-    const int id = resp.value(QStringLiteral("id")).toInt();
-    const int status = resp.value(QStringLiteral("status")).toInt();
-    const QJsonObject body = resp.value(QStringLiteral("body")).toObject();
-
-    if (id != 0 && id == m_pendingConfigRpcId) {
-        m_pendingConfigRpcId = 0;
-        const bool ok = (status >= 200 && status < 300);
-        if (m_saving) {
-            m_saving = false;
-            m_saveNoticeOk = ok;
-            m_saveNotice = ok ? tr("设置已生效") : tr("已保存到本机，远端同步失败");
-            emit settingsChanged();
-        }
-        if (ok) {
-            m_sessionConnected = true;
-            emit stateChanged();
-        }
-        return;
-    }
-
-    if (id != 0 && id == m_pendingDisplaysRpcId) {
-        m_pendingDisplaysRpcId = 0;
-        if (status >= 200 && status < 300) {
-            const QJsonArray arr = body.value(QStringLiteral("displays")).toArray();
-            QVariantList out;
-            for (const QJsonValue &v : arr) {
-                const QJsonObject d = v.toObject();
-                QVariantMap row;
-                row.insert(QStringLiteral("id"), QString::number(d.value(QStringLiteral("id")).toInt()));
-                row.insert(QStringLiteral("device"), d.value(QStringLiteral("device")).toString());
-                row.insert(QStringLiteral("width"), d.value(QStringLiteral("width")).toInt());
-                row.insert(QStringLiteral("height"), d.value(QStringLiteral("height")).toInt());
-                out.append(row);
-            }
-            m_remoteDisplays = std::move(out);
-            emit settingsChanged();
-        }
-    }
-}
-
-void AgentController::handleWsEvent(const QJsonObject &msg)
-{
-    const QString etype = msg.value(QStringLiteral("type")).toString();
-    const QJsonObject d = msg.value(QStringLiteral("data")).toObject();
-
-    if (etype == QStringLiteral("session.created")) {
-        m_sessionConnected = true;
-        m_sessionId = d.value(QStringLiteral("session")).toString();
-        m_statusLabel = m_liveOn ? QStringLiteral("Listening") : QStringLiteral("Paused");
-        m_statusDetail.clear();
-        endStaleTasks();
-        emit stateChanged();
-        return;
-    }
-
-    if (etype == QStringLiteral("live.state")) {
-        const bool on = d.value(QStringLiteral("on")).toBool(false);
-        m_liveOn = on;
-        if (m_sendLine) {
-            m_sendLine(on ? QByteArrayLiteral("AI_MIC 1\n") : QByteArrayLiteral("AI_MIC 0\n"));
-        }
-        if (!busy()) {
-            m_statusLabel = on ? QStringLiteral("Listening") : QStringLiteral("Paused");
-            m_statusDetail.clear();
-        }
-        emit stateChanged();
-        return;
-    }
-
-    if (etype == QStringLiteral("computer.label.updated")) {
-        QString label = d.value(QStringLiteral("label")).toString();
-        QString detail = d.value(QStringLiteral("detail")).toString();
-        if (label.isEmpty()) label = m_liveOn ? QStringLiteral("Listening") : QStringLiteral("Paused");
-        const QString eff = detail.isEmpty() ? label : detail;
-        if (!m_liveOn && (eff.compare(QStringLiteral("idle"), Qt::CaseInsensitive) == 0
-                          || eff.compare(QStringLiteral("listening"), Qt::CaseInsensitive) == 0)) {
-            label = QStringLiteral("Paused");
-            detail.clear();
-        }
-        m_statusLabel = label;
-        m_statusDetail = detail;
-        emit stateChanged();
-        return;
-    }
-
-    if (etype == QStringLiteral("live.activity")) {
-        if (d.value(QStringLiteral("active")).toBool(false)) {
-            m_statusLabel = QStringLiteral("Hearing");
-            m_statusDetail.clear();
-            emit stateChanged();
-        }
-        return;
-    }
-
-    if (etype == QStringLiteral("live.transcript")) {
-        const QString txt = d.value(QStringLiteral("text")).toString().trimmed();
-        if (!txt.isEmpty()) {
-            showSay(QStringLiteral("🎙 ") + txt, false);
-        }
-        return;
-    }
-
-    if (etype == QStringLiteral("say")) {
-        const QString txt = d.value(QStringLiteral("text")).toString().trimmed();
-        if (!txt.isEmpty()) {
-            showSay(txt, false);
-        }
-        return;
-    }
-
-    if (etype == QStringLiteral("task.updated")) {
-        upsertTask(d);
-        return;
-    }
-
-    if (etype == QStringLiteral("ink.draw")) {
-        const QString shape = d.value(QStringLiteral("shape")).toString().trimmed().toLower();
-        if (shape == QStringLiteral("clear")) {
-            clearInk();
-            return;
-        }
-        if (shape == QStringLiteral("caption")) {
-            const QString txt = d.value(QStringLiteral("text")).toString().trimmed();
-            const qint64 ttl = std::clamp<qint64>(d.value(QStringLiteral("ttl_ms")).toInteger(6500), 1500, 30000);
-            if (!txt.isEmpty()) {
-                m_captionText = txt;
-                m_captionExpiryMs = nowMs() + ttl;
-                emit replyChanged();
-            }
-            return;
-        }
-        QVariantMap item;
-        item.insert(QStringLiteral("shape"), shape);
-        item.insert(QStringLiteral("color"), inkColorHex(d.value(QStringLiteral("color")).toString()));
-        item.insert(QStringLiteral("width"), d.value(QStringLiteral("width")).toDouble(4.0));
-        item.insert(QStringLiteral("text"), d.value(QStringLiteral("text")).toString());
-        const qint64 ttl = std::clamp<qint64>(d.value(QStringLiteral("ttl_ms")).toInteger(5500), 1000, 25000);
-        item.insert(QStringLiteral("expiresAt"), nowMs() + ttl);
-
-        const double fw = std::max(1.0, d.value(QStringLiteral("frame_width")).toDouble(1000.0));
-        const double fh = std::max(1.0, d.value(QStringLiteral("frame_height")).toDouble(1000.0));
-        const QJsonArray pts = d.value(QStringLiteral("points")).toArray();
-        QVariantList normPts;
-        for (const QJsonValue &pv : pts) {
-            const QJsonArray pair = pv.toArray();
-            if (pair.size() >= 2) {
-                QVariantMap p;
-                double x = pair[0].toDouble();
-                double y = pair[1].toDouble();
-                if (x > 1.5 || y > 1.5) {
-                    x /= fw;
-                    y /= fh;
-                }
-                p.insert(QStringLiteral("x"), std::clamp(x, 0.0, 1.0));
-                p.insert(QStringLiteral("y"), std::clamp(y, 0.0, 1.0));
-                normPts.append(p);
-            }
-        }
-        item.insert(QStringLiteral("points"), normPts);
-        if (d.contains(QStringLiteral("x")) && d.contains(QStringLiteral("y"))) {
-            double x = d.value(QStringLiteral("x")).toDouble();
-            double y = d.value(QStringLiteral("y")).toDouble();
-            if (x > 1.5 || y > 1.5) {
-                x /= fw;
-                y /= fh;
-            }
-            item.insert(QStringLiteral("nx"), std::clamp(x, 0.0, 1.0));
-            item.insert(QStringLiteral("ny"), std::clamp(y, 0.0, 1.0));
-        }
-        if (m_inkItems.size() >= 40) m_inkItems.removeFirst();
-        m_inkItems.append(item);
-        emit overlayChanged();
-        return;
-    }
-
-    if (etype == QStringLiteral("cursor.move")) {
-        if (d.contains(QStringLiteral("nx")) && d.contains(QStringLiteral("ny"))) {
-            m_cursorNx = std::clamp(d.value(QStringLiteral("nx")).toDouble(), 0.0, 1.0);
-            m_cursorNy = std::clamp(d.value(QStringLiteral("ny")).toDouble(), 0.0, 1.0);
-            m_cursorVerb = d.value(QStringLiteral("verb")).toString(QStringLiteral("move"));
-            m_cursorVisible = true;
-            m_cursorExpiryMs = nowMs() + 4500;
-            emit overlayChanged();
-        }
-        return;
-    }
-
-    if (etype == QStringLiteral("touch.ripple")) {
-        if (d.contains(QStringLiteral("nx")) && d.contains(QStringLiteral("ny"))) {
-            QVariantMap r;
-            r.insert(QStringLiteral("nx"), std::clamp(d.value(QStringLiteral("nx")).toDouble(), 0.0, 1.0));
-            r.insert(QStringLiteral("ny"), std::clamp(d.value(QStringLiteral("ny")).toDouble(), 0.0, 1.0));
-            r.insert(QStringLiteral("startedAt"), nowMs());
-            r.insert(QStringLiteral("expiresAt"), nowMs() + 650);
-            if (m_ripples.size() >= 8) m_ripples.removeFirst();
-            m_ripples.append(r);
-            emit overlayChanged();
-        }
-        return;
-    }
-
-    if (etype == QStringLiteral("tts.speak")) {
-        const QString txt = d.value(QStringLiteral("text")).toString().trimmed();
-        const double rate = d.value(QStringLiteral("rate")).toDouble(1.0);
-        if (m_settings.ttsEnabled && !txt.isEmpty()) {
-            speakNative(txt, rate);
-        }
-        return;
-    }
-
-    if (etype == QStringLiteral("tts.stop")) {
-        stopNativeTts();
-        return;
-    }
-
-    if (etype == QStringLiteral("error")) {
-        const QString code = d.value(QStringLiteral("code")).toString();
-        QString errMsg = d.value(QStringLiteral("message")).toString().trimmed();
-        if (code == QStringLiteral("uipi")) {
-            errMsg = tr("目标窗口为管理员权限（Windows UIPI 拦截）。请在被控端 Playfast「设置 → 后台被控与管理员权限控制」安装并启用 SYSTEM 后台服务，或以管理员权限运行被控端。");
-        }
-        if (!errMsg.isEmpty()) {
-            showSay(errMsg.left(240), true);
-        }
-    }
-}
-
-void AgentController::showSay(const QString &text, bool isWarning)
-{
-    const QString trimmed = text.trimmed();
-    if (trimmed.isEmpty()) return;
-    const bool isVoice = trimmed.startsWith(QStringLiteral("🎙"));
-    const QString clean = isVoice ? trimmed.mid(1).trimmed() : trimmed;
-
-    if (!isWarning && m_settings.routeRepliesToCaptions && clean.size() <= 140 && clean.count(QLatin1Char('\n')) <= 3) {
-        m_replyText.clear();
-        m_replyWarning = false;
-        m_replyVoice = false;
-        m_replyExpiryMs = 0;
-        m_captionText = clean;
-        m_captionExpiryMs = nowMs() + 6500;
-    } else {
-        m_captionText.clear();
-        m_captionExpiryMs = 0;
-        m_replyText = clean;
-        m_replyWarning = isWarning;
-        m_replyVoice = isVoice;
-        const qint64 durMs = std::clamp<qint64>(clean.size() * 100, 8000, 40000);
-        m_replyExpiryMs = nowMs() + durMs;
-    }
+    const auto fx = m_reducer.on_mic_error(nowMs());
+    applyEffects(fx);
     emit replyChanged();
-}
-
-void AgentController::upsertTask(const QJsonObject &data)
-{
-    const QString rawId = data.value(QStringLiteral("task_id")).toVariant().toString();
-    if (rawId.isEmpty()) return;
-    const QString key = m_sessionId.isEmpty() ? rawId : (m_sessionId + QLatin1Char('/') + rawId);
-    const QString title = data.value(QStringLiteral("title")).toString();
-    const QString state = data.value(QStringLiteral("state")).toString(QStringLiteral("active"));
-    QStringList notes;
-    for (const QJsonValue &nv : data.value(QStringLiteral("notes")).toArray()) {
-        const QString s = nv.toString().trimmed();
-        if (!s.isEmpty()) notes.append(s);
-    }
-
-    for (int i = 0; i < m_tasks.size(); ++i) {
-        QVariantMap row = m_tasks[i].toMap();
-        if (row.value(QStringLiteral("key")).toString() == key) {
-            if (!title.isEmpty()) row.insert(QStringLiteral("title"), title);
-            row.insert(QStringLiteral("state"), state);
-            row.insert(QStringLiteral("notes"), notes);
-            m_tasks[i] = row;
-            emit tasksChanged();
-            emit stateChanged();
-            return;
-        }
-    }
-
-    QVariantMap row;
-    row.insert(QStringLiteral("key"), key);
-    row.insert(QStringLiteral("taskId"), rawId);
-    row.insert(QStringLiteral("title"), title);
-    row.insert(QStringLiteral("state"), state);
-    row.insert(QStringLiteral("notes"), notes);
-    row.insert(QStringLiteral("at"), QDateTime::currentSecsSinceEpoch());
-    m_tasks.prepend(row);
-    while (m_tasks.size() > 50) m_tasks.removeLast();
-    emit tasksChanged();
     emit stateChanged();
-}
-
-void AgentController::endStaleTasks()
-{
-    bool changed = false;
-    for (int i = 0; i < m_tasks.size(); ++i) {
-        QVariantMap row = m_tasks[i].toMap();
-        if (row.value(QStringLiteral("state")).toString() == QStringLiteral("active")) {
-            row.insert(QStringLiteral("state"), QStringLiteral("stopped"));
-            QStringList notes = row.value(QStringLiteral("notes")).toStringList();
-            const QString note = tr("连接已断开，任务已中断。");
-            if (!notes.contains(note)) notes.append(note);
-            row.insert(QStringLiteral("notes"), notes);
-            m_tasks[i] = row;
-            changed = true;
-        }
-    }
-    if (changed) emit tasksChanged();
 }
 
 void AgentController::tickExpiry()
 {
-    const qint64 now = nowMs();
-    bool replyDirty = false;
-    if (!m_replyText.isEmpty() && m_replyExpiryMs > 0 && now >= m_replyExpiryMs) {
-        m_replyText.clear();
-        m_replyWarning = false;
-        m_replyVoice = false;
-        m_replyExpiryMs = 0;
-        replyDirty = true;
-    }
-    if (!m_captionText.isEmpty() && m_captionExpiryMs > 0 && now >= m_captionExpiryMs) {
-        m_captionText.clear();
-        m_captionExpiryMs = 0;
-        replyDirty = true;
-    }
-    if (replyDirty) emit replyChanged();
+    const auto beforeReply = m_reducer.state().reply_text;
+    const auto beforeCaption = m_reducer.state().caption_text;
+    const auto beforeReplySeq = m_reducer.state().reply_seq;
+    const auto beforeCaptionSeq = m_reducer.state().caption_seq;
+    const bool beforeCursor = m_reducer.state().cursor_visible;
+    const size_t beforeInk = m_reducer.state().ink_items.size();
+    const size_t beforeRipples = m_reducer.state().ripples.size();
+    const auto beforeLabel = m_reducer.state().status_label;
+    const auto beforeDetail = m_reducer.state().status_detail;
 
-    bool overlayDirty = false;
-    if (m_cursorVisible && m_cursorExpiryMs > 0 && now >= m_cursorExpiryMs) {
-        m_cursorVisible = false;
-        m_cursorExpiryMs = 0;
-        overlayDirty = true;
+    if (!m_reducer.tick_expiry(nowMs())) {
+        return;
     }
-    if (!m_inkItems.isEmpty()) {
-        QVariantList kept;
-        kept.reserve(m_inkItems.size());
-        for (const QVariant &v : m_inkItems) {
-            if (v.toMap().value(QStringLiteral("expiresAt")).toLongLong() > now) {
-                kept.append(v);
-            } else {
-                overlayDirty = true;
-            }
-        }
-        if (overlayDirty) m_inkItems = std::move(kept);
+    const auto &after = m_reducer.state();
+    syncCachesFromState();
+    if (beforeReply != after.reply_text || beforeCaption != after.caption_text ||
+        beforeReplySeq != after.reply_seq || beforeCaptionSeq != after.caption_seq) {
+        emit replyChanged();
     }
-    if (!m_ripples.isEmpty()) {
-        QVariantList kept;
-        bool removed = false;
-        for (const QVariant &v : m_ripples) {
-            if (v.toMap().value(QStringLiteral("expiresAt")).toLongLong() > now) {
-                kept.append(v);
-            } else {
-                removed = true;
-            }
-        }
-        if (removed) {
-            m_ripples = std::move(kept);
-            overlayDirty = true;
-        }
+    if (beforeCursor != after.cursor_visible || beforeInk != after.ink_items.size() ||
+        beforeRipples != after.ripples.size()) {
+        emit overlayChanged();
     }
-    if (overlayDirty) emit overlayChanged();
+    if (beforeLabel != after.status_label || beforeDetail != after.status_detail) {
+        emit stateChanged();
+    }
 }
 
 void AgentController::sendText(const QString &text)
 {
-    const QString cleaned = text.trimmed();
-    if (cleaned.isEmpty()) return;
-    if (!m_remoteActive || !m_hostAvailable) {
-        showSay(tr("当前未连接到被控端 MiniSkydive 服务，请连接后再试。"), true);
-        return;
-    }
-    if (!m_sessionConnected) {
-        hydrateRemoteConfig();
-    }
-    QJsonObject data;
-    data.insert(QStringLiteral("text"), cleaned);
-    QJsonObject msg;
-    msg.insert(QStringLiteral("type"), QStringLiteral("input.text.append"));
-    msg.insert(QStringLiteral("data"), data);
-    sendWsJson(msg);
+    const auto fx = m_reducer.send_text(text.toStdString(), nowMs());
+    applyEffects(fx);
+    emit replyChanged();
+    emit stateChanged();
 }
 
 void AgentController::toggleLive()
 {
-    setLive(!m_liveOn);
+    setLive(!m_reducer.state().live_on);
 }
 
 void AgentController::setLive(bool on)
 {
-    if (!m_remoteActive || !m_hostAvailable) {
-        if (on) showSay(tr("当前未连接到被控端 MiniSkydive 服务。"), true);
-        return;
-    }
-    if (on && !m_sessionConnected) {
-        hydrateRemoteConfig();
-    }
-    m_liveOn = on;
-    if (m_sendLine) {
-        m_sendLine(on ? QByteArrayLiteral("AI_MIC 1\n") : QByteArrayLiteral("AI_MIC 0\n"));
-    }
-    QJsonObject msg;
-    msg.insert(QStringLiteral("type"), on ? QStringLiteral("live.start") : QStringLiteral("live.stop"));
-    msg.insert(QStringLiteral("data"), QJsonObject{});
-    sendWsJson(msg);
-    if (!busy()) {
-        m_statusLabel = on ? QStringLiteral("Listening") : QStringLiteral("Paused");
-        m_statusDetail.clear();
-    }
+    const auto fx = m_reducer.set_live(on, nowMs());
+    applyEffects(fx);
+    emit replyChanged();
     emit stateChanged();
 }
 
 void AgentController::stopTask(bool pauseLive)
 {
-    stopNativeTts();
-    if (!m_remoteActive || !m_hostAvailable) return;
-    QJsonObject data;
-    data.insert(QStringLiteral("scope"), pauseLive ? QStringLiteral("escape") : QStringLiteral("user"));
-    QJsonObject msg;
-    msg.insert(QStringLiteral("type"), QStringLiteral("computer.input.nack"));
-    msg.insert(QStringLiteral("data"), data);
-    sendWsJson(msg);
-    if (pauseLive && m_liveOn) {
-        m_liveOn = false;
-        if (m_sendLine) m_sendLine(QByteArrayLiteral("AI_MIC 0\n"));
-        m_statusLabel = QStringLiteral("Paused");
-        m_statusDetail.clear();
-        emit stateChanged();
-    }
+    const auto fx = m_reducer.stop_task(pauseLive, nowMs());
+    applyEffects(fx);
+    syncCachesFromState();
+    emit goalChanged();
+    emit tasksChanged();
+    emit stateChanged();
 }
 
 void AgentController::handleEscapeKey()
 {
-    const qint64 now = nowMs();
-    const bool isDouble = (m_lastEscMs > 0 && (now - m_lastEscMs) <= 600);
-    m_lastEscMs = now;
-    stopTask(isDouble);
+    const auto fx = m_reducer.handle_escape_key(nowMs());
+    applyEffects(fx);
+    syncCachesFromState();
+    emit goalChanged();
+    emit tasksChanged();
+    emit stateChanged();
 }
 
 void AgentController::clearReply()
 {
-    if (m_replyText.isEmpty() && !m_replyWarning) return;
-    m_replyText.clear();
-    m_replyWarning = false;
-    m_replyVoice = false;
-    m_replyExpiryMs = 0;
+    m_reducer.clear_reply();
     emit replyChanged();
 }
 
 void AgentController::clearCaption()
 {
-    if (m_captionText.isEmpty()) return;
-    m_captionText.clear();
-    m_captionExpiryMs = 0;
+    m_reducer.clear_caption();
     emit replyChanged();
 }
 
 void AgentController::clearInk()
 {
-    if (m_inkItems.isEmpty() && !m_cursorVisible && m_ripples.isEmpty()) return;
-    m_inkItems.clear();
-    m_cursorVisible = false;
-    m_cursorExpiryMs = 0;
-    m_ripples.clear();
+    m_reducer.clear_ink();
+    syncCachesFromState();
     emit overlayChanged();
 }
 
 void AgentController::clearCompletedTasks()
 {
-    QVariantList activeOnly;
-    for (const QVariant &v : m_tasks) {
-        if (v.toMap().value(QStringLiteral("state")).toString() == QStringLiteral("active")) {
-            activeOnly.append(v);
-        }
-    }
-    if (activeOnly.size() != m_tasks.size()) {
-        m_tasks = std::move(activeOnly);
+    const size_t before = m_reducer.state().tasks.size();
+    m_reducer.clear_completed_tasks();
+    if (m_reducer.state().tasks.size() != before) {
+        syncCachesFromState();
         emit tasksChanged();
     }
 }
@@ -779,17 +409,120 @@ void AgentController::rerunTask(const QString &title)
     sendText(title);
 }
 
+void AgentController::setGoalBarShown(bool shown)
+{
+    if (m_reducer.state().goal_bar_shown == shown) return;
+    m_reducer.set_goal_bar_shown(shown);
+    emit goalChanged();
+}
+
+void AgentController::setGoal(const QString &text, bool startNow)
+{
+    const auto fx = m_reducer.set_goal(text.toStdString(), startNow, nowMs());
+    applyEffects(fx);
+    emit goalChanged();
+    emit replyChanged();
+    emit stateChanged();
+}
+
+void AgentController::pauseGoal()
+{
+    const auto fx = m_reducer.pause_goal();
+    applyEffects(fx);
+    syncCachesFromState();
+    emit goalChanged();
+    emit tasksChanged();
+    emit stateChanged();
+}
+
+void AgentController::resumeGoal()
+{
+    const auto fx = m_reducer.resume_goal(nowMs());
+    applyEffects(fx);
+    emit goalChanged();
+    emit replyChanged();
+    emit stateChanged();
+}
+
+void AgentController::toggleGoalRunning()
+{
+    const auto fx = m_reducer.toggle_goal_running(nowMs());
+    applyEffects(fx);
+    syncCachesFromState();
+    emit goalChanged();
+    emit tasksChanged();
+    emit replyChanged();
+    emit stateChanged();
+}
+
+void AgentController::clearGoal()
+{
+    const auto fx = m_reducer.clear_goal();
+    applyEffects(fx);
+    syncCachesFromState();
+    emit goalChanged();
+    emit tasksChanged();
+    emit stateChanged();
+}
+
+void AgentController::syncPlayfastConfigPatch()
+{
+    const std::string patch = pf::client::build_playfast_patch_json(
+        m_settings.maxStepsPerTask, m_settings.clickHoverMs, m_settings.clickHoldMs, m_settings.remoteEscStop);
+    applyEffects(m_reducer.push_partial_config(patch));
+}
+
+void AgentController::setMaxStepsPerTask(int steps)
+{
+    const int clamped = std::clamp(steps, pf::client::kMinMaxStepsPerTask, pf::client::kMaxMaxStepsPerTask);
+    if (m_settings.maxStepsPerTask == clamped) return;
+    m_settings.maxStepsPerTask = clamped;
+    QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(s);
+    syncPlayfastConfigPatch();
+    emit settingsChanged();
+}
+
+void AgentController::setClickTiming(int hoverMs, int holdMs)
+{
+    const int normHover = std::clamp(hoverMs, pf::client::kMinClickMs, pf::client::kMaxClickMs);
+    const int normHold = std::clamp(holdMs, pf::client::kMinClickMs, pf::client::kMaxClickMs);
+    if (m_settings.clickHoverMs == normHover && m_settings.clickHoldMs == normHold) return;
+    m_settings.clickHoverMs = normHover;
+    m_settings.clickHoldMs = normHold;
+    QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(s);
+    syncPlayfastConfigPatch();
+    emit settingsChanged();
+}
+
+void AgentController::setGameClickMode(bool gameCompatible)
+{
+    if (gameCompatible) {
+        setClickTiming(30, 45);
+    } else {
+        setClickTiming(10, 0);
+    }
+}
+
+void AgentController::setRemoteEscStop(bool on)
+{
+    if (m_settings.remoteEscStop == on) return;
+    m_settings.remoteEscStop = on;
+    QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(s);
+    syncPlayfastConfigPatch();
+    emit settingsChanged();
+}
+
 void AgentController::setVirtualCursor(bool on)
 {
     if (m_settings.virtualCursor == on) return;
     m_settings.virtualCursor = on;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.save(s);
-    if (m_remoteActive && m_hostAvailable) {
-        QJsonObject payload;
-        payload.insert(QStringLiteral("virtual_cursor"), on);
-        sendRpc(QStringLiteral("POST"), QStringLiteral("/v1/config"), payload);
-    }
+    syncReducerSettingsMeta();
+    applyEffects(m_reducer.push_partial_config(on ? R"({"virtual_cursor":true})" : R"({"virtual_cursor":false})"));
     emit settingsChanged();
     emit overlayChanged();
 }
@@ -800,6 +533,7 @@ void AgentController::setRouteRepliesToCaptions(bool on)
     m_settings.routeRepliesToCaptions = on;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.save(s);
+    syncReducerSettingsMeta();
     emit settingsChanged();
 }
 
@@ -810,44 +544,39 @@ void AgentController::setTtsEnabled(bool on)
     if (!on) stopNativeTts();
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.save(s);
-    if (m_remoteActive && m_hostAvailable) {
-        QJsonObject tts;
-        tts.insert(QStringLiteral("enabled"), on);
-        QJsonObject payload;
-        payload.insert(QStringLiteral("tts"), tts);
-        sendRpc(QStringLiteral("POST"), QStringLiteral("/v1/config"), payload);
-    }
+    syncReducerSettingsMeta();
+    applyEffects(m_reducer.push_partial_config(on ? R"({"tts":{"enabled":true}})" : R"({"tts":{"enabled":false}})"));
     emit settingsChanged();
 }
 
 void AgentController::setDeviceTarget(const QString &target)
 {
-    const QString norm = (target == QStringLiteral("android")) ? QStringLiteral("android") : QStringLiteral("windows");
+    const QString norm = QString::fromStdString(pf::client::normalize_device_target(target.toStdString()));
     if (m_settings.deviceTarget == norm) return;
     m_settings.deviceTarget = norm;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.save(s);
-    if (m_remoteActive && m_hostAvailable) {
-        QJsonObject dev;
-        dev.insert(QStringLiteral("device_target"), norm);
-        sendRpc(QStringLiteral("POST"), QStringLiteral("/v1/device"), dev);
-    }
+    applyEffects(m_reducer.push_device_target(norm.toStdString()));
     emit settingsChanged();
 }
 
 void AgentController::setDisplayTarget(const QString &target)
 {
-    const QString norm = target.trimmed().isEmpty() ? QStringLiteral("auto") : target.trimmed();
+    const QString norm = QString::fromStdString(pf::client::normalize_display_target(target.toStdString()));
     if (m_settings.displayTarget == norm) return;
     m_settings.displayTarget = norm;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.save(s);
-    if (m_remoteActive && m_hostAvailable) {
-        QJsonObject payload;
-        payload.insert(QStringLiteral("display_target"), norm);
-        sendRpc(QStringLiteral("POST"), QStringLiteral("/v1/config"), payload);
-    }
+    syncReducerSettingsMeta();
+    const QJsonObject payload{{QStringLiteral("display_target"), norm}};
+    const QByteArray json = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+    applyEffects(m_reducer.push_partial_config(std::string_view(json.constData(), static_cast<size_t>(json.size()))));
     emit settingsChanged();
+}
+
+void AgentController::refreshRemoteDisplays()
+{
+    applyEffects(m_reducer.refresh_remote_displays());
 }
 
 void AgentController::saveConfig(const QString &dialect, const QString &url, const QString &model,
@@ -857,17 +586,14 @@ void AgentController::saveConfig(const QString &dialect, const QString &url, con
                                  const QString &asrApiKey, bool clearAsrApiKey,
                                  int captureMaxEdge, int captureJpegQuality, bool quick)
 {
-    if (!quick && (captureMaxEdge < 640 || captureMaxEdge > 3840 || captureJpegQuality < 30 || captureJpegQuality > 95)) {
-        m_saveNoticeOk = false;
-        m_saveNotice = tr("请输入整数，最长边 640–3840，质量 30–95。");
+    if (!quick && (captureMaxEdge < pf::client::kMinCaptureEdge || captureMaxEdge > pf::client::kMaxCaptureEdge ||
+                   captureJpegQuality < pf::client::kMinJpegQuality || captureJpegQuality > pf::client::kMaxJpegQuality)) {
+        m_reducer.set_save_notice("请输入整数，最长边 640–3840，质量 30–95。", false);
         emit settingsChanged();
         return;
     }
 
-    if (dialect == QStringLiteral("deepseek") || dialect == QStringLiteral("openai_realtime")
-        || dialect == QStringLiteral("gemini_live")) {
-        m_settings.dialect = dialect;
-    }
+    m_settings.dialect = QString::fromStdString(pf::client::normalize_dialect(dialect.toStdString()));
     m_settings.url = AgentSettings::cleanAsciiField(url);
     m_settings.model = AgentSettings::cleanAsciiField(model);
     if (clearApiKey) {
@@ -876,12 +602,8 @@ void AgentController::saveConfig(const QString &dialect, const QString &url, con
         m_settings.setApiKey(apiKey);
     }
 
-    if (asrMode == QStringLiteral("local") || asrMode == QStringLiteral("http")) {
-        m_settings.asrMode = asrMode;
-    }
-    if (!asrProfile.trimmed().isEmpty()) {
-        m_settings.asrProfile = asrProfile.trimmed();
-    }
+    m_settings.asrMode = QString::fromStdString(pf::client::normalize_asr_mode(asrMode.toStdString()));
+    m_settings.asrProfile = QString::fromStdString(pf::client::normalize_asr_profile(asrProfile.toStdString()));
     m_settings.asrEndpoint = AgentSettings::cleanAsciiField(asrEndpoint);
     m_settings.asrModel = AgentSettings::cleanAsciiField(asrModel);
     if (clearAsrApiKey) {
@@ -897,24 +619,16 @@ void AgentController::saveConfig(const QString &dialect, const QString &url, con
 
     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.save(settings);
-
-    if (m_remoteActive && m_hostAvailable) {
-        m_saving = true;
-        m_saveNotice = tr("正在应用…");
-        m_saveNoticeOk = true;
-        hydrateRemoteConfig();
-    } else {
-        m_saving = false;
-        m_saveNoticeOk = true;
-        m_saveNotice = tr("已保存到本机，连接后自动生效");
-    }
+    syncReducerSettingsMeta();
+    const auto fx = m_reducer.sync_updated_config();
+    applyEffects(fx);
     emit settingsChanged();
 }
 
 void AgentController::clearSaveNotice()
 {
-    if (m_saveNotice.isEmpty()) return;
-    m_saveNotice.clear();
+    if (m_reducer.state().save_notice.empty()) return;
+    m_reducer.clear_save_notice();
     emit settingsChanged();
 }
 
@@ -925,10 +639,7 @@ void AgentController::speakNative(const QString &text, double rate)
     const std::wstring wtext = text.toStdWString();
     const long sapiRate = std::clamp<long>(static_cast<long>((rate - 1.0) * 10.0), -10, 10);
     QObject *guard = this;
-    QJsonObject startMsg;
-    startMsg.insert(QStringLiteral("type"), QStringLiteral("tts.state"));
-    startMsg.insert(QStringLiteral("data"), QJsonObject{{QStringLiteral("speaking"), true}});
-    sendWsJson(startMsg);
+    applyEffects(m_reducer.on_tts_speaking_changed(true));
 
     std::thread([this, guard, gen, wtext, sapiRate]() {
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return;
@@ -945,10 +656,7 @@ void AgentController::speakNative(const QString &text, double rate)
         if (m_ttsGen.load() == gen) {
             QMetaObject::invokeMethod(guard, [this, gen]() {
                 if (m_ttsGen.load() == gen) {
-                    QJsonObject doneMsg;
-                    doneMsg.insert(QStringLiteral("type"), QStringLiteral("tts.state"));
-                    doneMsg.insert(QStringLiteral("data"), QJsonObject{{QStringLiteral("speaking"), false}});
-                    sendWsJson(doneMsg);
+                    applyEffects(m_reducer.on_tts_speaking_changed(false));
                 }
             }, Qt::QueuedConnection);
         }

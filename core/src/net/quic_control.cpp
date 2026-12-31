@@ -750,6 +750,15 @@ struct QuicControlClient::Impl {
             }
             break;
         }
+        case ControlMessageType::display_modes: {
+            if (state == State::authenticated && config.on_display_modes) {
+                DisplayModesMsg msg;
+                if (decode_display_modes(frame.payload.data(), frame.payload.size(), msg)) {
+                    config.on_display_modes(msg);
+                }
+            }
+            break;
+        }
         case ControlMessageType::agent_session: {
             if (state == State::authenticated && config.on_agent_message) {
                 config.on_agent_message(std::move(frame.payload));
@@ -1055,6 +1064,35 @@ bool QuicControlClient::send_set_view_size(const SetViewSizeMsg &msg, uint64_t n
         return false;
     }
     std::vector<uint8_t> encoded = encode_set_view_size(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    impl_->tx.enqueue(std::move(encoded));
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    return true;
+}
+
+bool QuicControlClient::send_set_bitrate(const SetBitrateMsg &msg, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (impl_->conn == nullptr || impl_->state != State::authenticated || impl_->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_set_bitrate(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    impl_->tx.enqueue(std::move(encoded));
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    return true;
+}
+
+bool QuicControlClient::send_set_display_mode(const SetDisplayModeMsg &msg, uint64_t now_ns,
+                                              const SendDatagramFn &send)
+{
+    if (impl_->conn == nullptr || impl_->state != State::authenticated || impl_->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_set_display_mode(msg);
     if (encoded.empty()) {
         return false;
     }
@@ -1406,8 +1444,9 @@ struct QuicControlHost::Impl {
                 }
 
                 const uint32_t stream_id = random_u32_nonzero();
-                const uint32_t bitrate = init.preferred_bitrate_kbps != 0 ? init.preferred_bitrate_kbps
-                                                                          : host->config.default_bitrate_kbps;
+                const uint32_t bitrate = init.preferred_bitrate_kbps != 0
+                    ? std::clamp<uint32_t>(init.preferred_bitrate_kbps, PF_MIN_BITRATE_KBPS, PF_MAX_BITRATE_KBPS)
+                    : host->config.default_bitrate_kbps;
 
                 pending_peer.endpoint = remote;
                 pending_peer.media_client_id = init.media_client_id;
@@ -1522,6 +1561,24 @@ struct QuicControlHost::Impl {
                     SetViewSizeMsg msg;
                     if (decode_set_view_size(frame.payload.data(), frame.payload.size(), msg)) {
                         host->callbacks.on_set_view_size(msg);
+                    }
+                }
+                break;
+            }
+            case ControlMessageType::set_bitrate: {
+                if (phase == Phase::authenticated && is_active && host->callbacks.on_set_bitrate) {
+                    SetBitrateMsg msg;
+                    if (decode_set_bitrate(frame.payload.data(), frame.payload.size(), msg)) {
+                        host->callbacks.on_set_bitrate(msg);
+                    }
+                }
+                break;
+            }
+            case ControlMessageType::set_display_mode: {
+                if (phase == Phase::authenticated && is_active && host->callbacks.on_set_display_mode) {
+                    SetDisplayModeMsg msg;
+                    if (decode_set_display_mode(frame.payload.data(), frame.payload.size(), msg)) {
+                        host->callbacks.on_set_display_mode(msg);
                     }
                 }
                 break;
@@ -1925,6 +1982,24 @@ bool QuicControlHost::send_display_list(const DisplayListMsg &msg, uint64_t now_
         return false;
     }
     std::vector<uint8_t> encoded = encode_display_list(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    if (!sc->tx.enqueue(std::move(encoded), true)) {
+        return false;
+    }
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    return true;
+}
+
+bool QuicControlHost::send_display_modes(const DisplayModesMsg &msg, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (impl_->active_conn == nullptr || impl_->active_conn->phase != Impl::ServerConn::Phase::authenticated
+        || impl_->active_conn->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_display_modes(msg);
     if (encoded.empty()) {
         return false;
     }

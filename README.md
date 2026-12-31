@@ -30,6 +30,8 @@
 | `server/` | `playfast-server` | 独立跨平台信令与高并发 4B 裸 UDP 中继服务端（无 Qt/SDL/FFmpeg/D3D11 依赖） |
 | `core/` | `playfast_core` | 核心静态库，对外暴露纯 C ABI（`core/include/playfast/core.h`） |
 | `tools/` | `playfast-*` | 硬件能力探测（`probe`）、参考帧失效验证（`refprobe`）、延迟标尺（`ticker`）、中继压测（`relay_bench`） |
+| `android/` | `com.playfast.android` | 独立 Android 控制端工程（Kotlin + Jetpack Compose + NDK `AMediaCodec` 纯硬解零拷贝 + `AAudio`） |
+| `packaging/` | `release.ps1` | 全平台统一打包发布脚本（Windows 双形态/数据包 + Android 正式签名 APK + 统一 `manifest.json`） |
 | `tests/` | 测试套件 | C/C++ 单元与集成测试、真 GPU 管线测试、QML UI 测试与多进程/弱网脚本 |
 | `vcpkg-overlay/` | overlay ports | 仓库内置的 vcpkg 自定义端口（`libvpl`） |
 
@@ -77,6 +79,16 @@ cmake -B build-server -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLAYFAST_SERVER_ONLY
 cmake --build build-server
 ```
 
+### 打包与多端发布
+
+```powershell
+# 一键打包 Windows + Android 到 build\dist\0.1.0\ 并合并生成统一 manifest.json
+.\packaging\release.ps1 -Version 0.1.0
+
+# 打包并发布到 GitHub Releases（强校验 Android 正式签名并排除 debug APK）
+.\packaging\release.ps1 -Version 0.1.0 -Publish
+```
+
 ## 运行与命令行速查
 
 ```text
@@ -92,6 +104,7 @@ playfast server [options]   启动单端口信令与 4B UDP 中继服务器（�
 ## 文档导航
 
 - [技术方案与架构设计](docs/design.md)
+- [Android 控制端架构与开发细则](docs/android-architecture.md)
 - [桌面端主界面与配置说明](docs/desktop-home.md)
 - [Linux 信令与中继服务器部署指南](docs/linux-server-deploy.md)
 - [内存与显存优化说明](docs/memory-optimization.md)

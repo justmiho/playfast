@@ -5,8 +5,9 @@
 CMakeUserPresets.json
 *.local.cmake
 
-# Local MCP connection bundle contains a private transport URL.
+# Local MCP connection bundle & prototype scratch
 /dsh-bundles/pc-c1c91751-mcp/
+/.alps-dsh/
 
 # 本地运行生成的服务器密钥与数据文件
 server.key
@@ -25,3 +26,10 @@ __pycache__/
 .vs/
 .vscode/
 .idea/
+
+# Android 正式签名证书与私有配置（保存在独立私有库 .signing，严禁入主库）
+/.signing/
+keystore.properties
+*.jks
+*.keystore
+*.p12

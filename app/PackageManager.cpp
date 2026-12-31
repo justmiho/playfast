@@ -1,4 +1,5 @@
 #include "PackageManager.h"
+#include "playfast/client_common.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -25,26 +26,14 @@
 #  endif
 #  include <windows.h>
 #  include <bcrypt.h>
+#  include <shellapi.h>
 #  include <winhttp.h>
+#  include <winsvc.h>
 #endif
 
+#include <cwctype>
+
 namespace {
-
-constexpr const char *kDefaultGithubBase = "https://github.com/justmiho/playfast/releases/latest/download/";
-constexpr const char *kMirrorGhfastBase = "https://ghfast.top/https://github.com/justmiho/playfast/releases/latest/download/";
-constexpr const char *kMirrorGhproxyBase = "https://gh-proxy.com/https://github.com/justmiho/playfast/releases/latest/download/";
-
-QString normalizeBaseUrl(const QString &raw)
-{
-    QString s = raw.trimmed();
-    while (s.endsWith(QLatin1Char('/'))) {
-        s.chop(1);
-    }
-    if (!s.isEmpty()) {
-        s.append(QLatin1Char('/'));
-    }
-    return s;
-}
 
 QString readManifestVersion(const QString &jsonPath)
 {
@@ -113,58 +102,14 @@ bool isValidVoicePackDir(const QString &dirPath)
 #if defined(_WIN32)
 bool computeFileSha256Hex(const QString &filePath, QString &outHex, QString &err)
 {
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
-        err = QStringLiteral("BCryptOpenAlgorithmProvider failed");
-        return false;
-    }
-    DWORD objLen = 0, cbData = 0, hashLen = 0;
-    if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &cbData, 0) != 0
-        || BCryptGetProperty(hAlg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashLen), sizeof(hashLen), &cbData, 0) != 0) {
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-        err = QStringLiteral("BCryptGetProperty failed");
-        return false;
-    }
-    std::vector<UCHAR> obj(objLen);
-    std::vector<UCHAR> digest(hashLen);
-    if (BCryptCreateHash(hAlg, &hHash, obj.data(), objLen, nullptr, 0, 0) != 0) {
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-        err = QStringLiteral("BCryptCreateHash failed");
-        return false;
-    }
-
-    QFile f(filePath);
-    if (!f.open(QIODevice::ReadOnly)) {
-        BCryptDestroyHash(hHash);
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-        err = QStringLiteral("无法读取已下载文件进行校验");
-        return false;
-    }
-    std::vector<char> buf(65536);
-    while (!f.atEnd()) {
-        const qint64 n = f.read(buf.data(), static_cast<qint64>(buf.size()));
-        if (n < 0) {
-            BCryptDestroyHash(hHash);
-            BCryptCloseAlgorithmProvider(hAlg, 0);
-            err = QStringLiteral("读取文件失败");
-            return false;
-        }
-        if (n > 0 && BCryptHashData(hHash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(n), 0) != 0) {
-            BCryptDestroyHash(hHash);
-            BCryptCloseAlgorithmProvider(hAlg, 0);
-            err = QStringLiteral("SHA-256 计算失败");
-            return false;
-        }
-    }
-    const bool ok = (BCryptFinishHash(hHash, digest.data(), hashLen, 0) == 0);
-    BCryptDestroyHash(hHash);
-    BCryptCloseAlgorithmProvider(hAlg, 0);
+    std::string hex;
+    std::string error;
+    const bool ok = pf::client::sha256_file_hex(filePath.toStdString(), hex, error);
     if (!ok) {
-        err = QStringLiteral("BCryptFinishHash failed");
+        err = QString::fromStdString(error);
         return false;
     }
-    outHex = QString::fromLatin1(QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size())).toHex());
+    outHex = QString::fromStdString(hex);
     return true;
 }
 
@@ -396,6 +341,7 @@ PackageManager::PackageManager(bool installedBuild, QObject *parent)
     }
     m_packagesDir = chooseWritablePackagesDir();
     refreshStatus();
+    sweepStaleUpdateTempDirs(QDir::tempPath());
 }
 
 PackageManager::~PackageManager()
@@ -406,6 +352,7 @@ PackageManager::~PackageManager()
     }
     if (m_aiCore.cancelFlag) m_aiCore.cancelFlag->store(true, std::memory_order_release);
     if (m_voicePack.cancelFlag) m_voicePack.cancelFlag->store(true, std::memory_order_release);
+    if (m_appUpdateCancelFlag) m_appUpdateCancelFlag->store(true, std::memory_order_release);
 }
 
 bool PackageManager::supported() const
@@ -436,34 +383,12 @@ QVariantList PackageManager::sourcePresets() const
 
 QString PackageManager::resolveBaseUrl(const QString &sourceId, const QString &customUrl)
 {
-    if (sourceId == QStringLiteral("ghfast")) {
-        return QString::fromLatin1(kMirrorGhfastBase);
-    }
-    if (sourceId == QStringLiteral("ghproxy")) {
-        return QString::fromLatin1(kMirrorGhproxyBase);
-    }
-    if (sourceId == QStringLiteral("custom")) {
-        return normalizeBaseUrl(customUrl);
-    }
-    return QString::fromLatin1(kDefaultGithubBase);
+    return QString::fromStdString(pf::client::resolve_update_base_url(sourceId.toStdString(), customUrl.toStdString()));
 }
 
 QString PackageManager::joinUrl(const QString &baseUrl, const QString &relativeOrAbsolute)
 {
-    const QString rel = relativeOrAbsolute.trimmed();
-    if (rel.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)
-        || rel.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)) {
-        return rel;
-    }
-    const QString base = normalizeBaseUrl(baseUrl);
-    if (base.isEmpty()) {
-        return rel;
-    }
-    QString cleanRel = rel;
-    while (cleanRel.startsWith(QLatin1Char('/'))) {
-        cleanRel.remove(0, 1);
-    }
-    return base + cleanRel;
+    return QString::fromStdString(pf::client::join_update_url(baseUrl.toStdString(), relativeOrAbsolute.toStdString()));
 }
 
 QString PackageManager::effectiveSourceUrl() const
@@ -536,6 +461,17 @@ void PackageManager::setDownloadSource(const QString &sourceId, const QString &c
     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
     settings.setValue(QStringLiteral("packages/sourceId"), m_sourceId);
     settings.setValue(QStringLiteral("packages/customSourceUrl"), m_customSourceUrl);
+    if (!m_appUpdateCheckBusy && !m_appUpdateDownloading && m_appUpdateAvailable) {
+        m_appUpdateAvailable = false;
+        m_appUpdateVersion.clear();
+        m_appUpdateFileName.clear();
+        m_appUpdateSha256.clear();
+        m_appUpdateDownloadUrl.clear();
+        m_appUpdateBytes = 0;
+        m_appUpdateError = false;
+        m_appUpdateStatus.clear();
+        emit appUpdateChanged();
+    }
     emit sourceChanged();
 }
 
@@ -646,24 +582,18 @@ void PackageManager::installPackage(const QString &packageId)
             return;
         }
 
-        const QJsonDocument doc = QJsonDocument::fromJson(manifestBytes);
-        if (!doc.isObject()) {
-            finishWithError(tr("下载源返回的 manifest.json 格式无效"));
+        const auto pack = pf::client::parse_manifest_data_pack(
+            std::string_view(manifestBytes.constData(), static_cast<size_t>(manifestBytes.size())),
+            baseUrl.toStdString(), pkgId.toStdString());
+        if (!pack.ok) {
+            finishWithError(QString::fromStdString(pack.error_message));
             return;
         }
-        const QJsonObject root = doc.object();
-        const QJsonObject pkgObj = root.value(QStringLiteral("packages")).toObject().value(pkgId).toObject();
-        const QString fileName = pkgObj.value(QStringLiteral("file")).toString().trimmed();
-        const QString expectedSha = pkgObj.value(QStringLiteral("sha256")).toString().trimmed().toLower();
-        const QString pkgVersion = pkgObj.value(QStringLiteral("version")).toString(
-            root.value(QStringLiteral("version")).toString()).trimmed();
-        const qint64 declaredSize = static_cast<qint64>(pkgObj.value(QStringLiteral("size")).toDouble(0.0));
-        if (fileName.isEmpty()) {
-            finishWithError(tr("当前下载源的清单中未包含 %1 数据包").arg(pkgId));
-            return;
-        }
-
-        const QString pkgUrl = joinUrl(baseUrl, fileName);
+        const QString fileName = QString::fromStdString(pack.file_name);
+        const QString expectedSha = QString::fromStdString(pack.sha256);
+        const QString pkgVersion = QString::fromStdString(pack.version);
+        const qint64 declaredSize = static_cast<qint64>(pack.size_bytes);
+        const QString pkgUrl = QString::fromStdString(pack.download_url);
         QDir().mkpath(targetRoot);
         const QString partZip = QDir(targetRoot).filePath(QStringLiteral(".%1.zip.part").arg(pkgId));
         const QString stagingDir = QDir(targetRoot).filePath(QStringLiteral(".%1.staging").arg(pkgId));
@@ -780,4 +710,554 @@ void PackageManager::removePackage(const QString &packageId)
     }
     slot->status = tr("已移除数据包");
     refreshStatus();
+}
+
+namespace {
+
+#if defined(_WIN32)
+std::wstring quoteWinCliArg(const QString &arg)
+{
+    const std::wstring w = QDir::toNativeSeparators(arg).toStdWString();
+    std::wstring out = L"\"";
+    out += w;
+    if (!out.empty() && out.back() == L'\\') {
+        out.push_back(L'\\');
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+bool isCurrentProcessElevatedWin()
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD retLen = 0;
+    const BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &retLen);
+    CloseHandle(token);
+    return ok != FALSE && elev.TokenIsElevated != 0;
+}
+
+bool isPlayfastServicePresentWin(bool requireRunningFromAppDir, const QString &appDir)
+{
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm == nullptr) {
+        return false;
+    }
+    const DWORD access = requireRunningFromAppDir ? (SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG) : SERVICE_QUERY_STATUS;
+    SC_HANDLE svc = OpenServiceW(scm, L"PlayfastService", access);
+    if (svc == nullptr) {
+        CloseServiceHandle(scm);
+        return false;
+    }
+    bool match = !requireRunningFromAppDir;
+    if (requireRunningFromAppDir) {
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD needed = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)
+            && ssp.dwCurrentState != SERVICE_STOPPED) {
+            DWORD cfgBytes = 0;
+            QueryServiceConfigW(svc, nullptr, 0, &cfgBytes);
+            if (cfgBytes > 0) {
+                std::vector<unsigned char> buf(cfgBytes);
+                auto *cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW *>(buf.data());
+                if (QueryServiceConfigW(svc, cfg, cfgBytes, &cfgBytes) && cfg->lpBinaryPathName != nullptr) {
+                    QString bin = QString::fromWCharArray(cfg->lpBinaryPathName).trimmed();
+                    if (bin.startsWith(QLatin1Char('"'))) {
+                        bin.remove(0, 1);
+                    }
+                    bin = QDir::cleanPath(QDir::fromNativeSeparators(bin)).toLower();
+                    QString prefix = QDir::cleanPath(QDir::fromNativeSeparators(appDir)).toLower();
+                    if (!prefix.endsWith(QLatin1Char('/'))) {
+                        prefix.append(QLatin1Char('/'));
+                    }
+                    if (bin.startsWith(prefix)) {
+                        match = true;
+                    }
+                }
+            }
+        }
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return match;
+}
+
+bool isWindowsPidAlive(DWORD pid)
+{
+    if (pid == 0) {
+        return false;
+    }
+    if (pid == GetCurrentProcessId()) {
+        return true;
+    }
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (h != nullptr) {
+        const bool alive = (WaitForSingleObject(h, 0) == WAIT_TIMEOUT);
+        CloseHandle(h);
+        return alive;
+    }
+    return GetLastError() == ERROR_ACCESS_DENIED;
+}
+#endif
+
+} // namespace
+
+int PackageManager::compareVersions(const QString &lhs, const QString &rhs)
+{
+    return pf::client::compare_versions(lhs.toStdString(), rhs.toStdString());
+}
+
+int PackageManager::sweepStaleUpdateTempDirs(const QString &tempRootDir)
+{
+    int removed = 0;
+#if defined(_WIN32)
+    if (tempRootDir.isEmpty()) {
+        return 0;
+    }
+    QDir root(tempRootDir);
+    if (!root.exists()) {
+        return 0;
+    }
+    const QString prefix = QStringLiteral("playfast_update_stage_");
+    const QFileInfoList entries =
+        root.entryInfoList({QStringLiteral("playfast_update_stage_*")}, QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QFileInfo &fi : entries) {
+        const QString name = fi.fileName();
+        if (!name.startsWith(prefix)) {
+            continue;
+        }
+        const QString rest = name.mid(prefix.size());
+        const qsizetype sep = rest.indexOf(QLatin1Char('_'));
+        const QString pidToken = (sep >= 0) ? rest.left(sep) : rest;
+        bool okPid = false;
+        const ulong pidVal = pidToken.toULong(&okPid);
+        if (!okPid || pidVal == 0) {
+            continue;
+        }
+        if (isWindowsPidAlive(static_cast<DWORD>(pidVal))) {
+            continue;
+        }
+        if (QDir(fi.absoluteFilePath()).removeRecursively()) {
+            ++removed;
+        }
+    }
+#else
+    Q_UNUSED(tempRootDir);
+#endif
+    return removed;
+}
+
+void PackageManager::checkForAppUpdates(const QString &currentVersion)
+{
+#if !defined(_WIN32)
+    m_appUpdateCheckBusy = false;
+    m_appUpdateAvailable = false;
+    m_appUpdateError = false;
+    m_appUpdateStatus = tr("当前已是最新版本（v%1）").arg(currentVersion);
+    emit appUpdateChanged();
+#else
+    if (m_appUpdateCheckBusy || m_appUpdateDownloading) {
+        return;
+    }
+    const QString baseUrl = effectiveSourceUrl();
+    if (baseUrl.isEmpty()) {
+        m_appUpdateAvailable = false;
+        m_appUpdateError = true;
+        m_appUpdateStatus = tr("请先在下载源中填写有效的自定义更新源地址");
+        emit appUpdateChanged();
+        return;
+    }
+
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    m_appUpdateCancelFlag = cancelFlag;
+    m_appUpdateCheckBusy = true;
+    m_appUpdateError = false;
+    m_appUpdateStatus = tr("正在检查更新…");
+    emit appUpdateChanged();
+
+    const bool installedBuild = m_installedBuild;
+    const QString curVer = currentVersion.trimmed();
+    const bool hasInstalledAiCore = m_aiCore.installed;
+    const QString localAiVer = m_aiCore.version;
+
+    std::thread([this, baseUrl, installedBuild, curVer, hasInstalledAiCore, localAiVer, cancelFlag] {
+        QByteArray manifestBytes;
+        QString err;
+        const QString manifestUrl = joinUrl(baseUrl, QStringLiteral("manifest.json"));
+        if (!winHttpDownload(manifestUrl, &manifestBytes, QString(), cancelFlag, {}, err)) {
+            postUi([this, err] {
+                m_appUpdateCheckBusy = false;
+                m_appUpdateAvailable = false;
+                m_appUpdateError = true;
+                m_appUpdateStatus = err;
+                m_appUpdateCancelFlag.reset();
+                emit appUpdateChanged();
+            });
+            return;
+        }
+
+        const std::string pkgKey = installedBuild ? "installer" : "portable";
+        const std::string modeLabelUtf8 = installedBuild ? "安装版" : "便携版";
+        const auto checkRes = pf::client::check_manifest_update(
+            std::string_view(manifestBytes.constData(), static_cast<size_t>(manifestBytes.size())),
+            baseUrl.toStdString(), curVer.toStdString(), pkgKey, "", "", modeLabelUtf8);
+
+        if (checkRes.status == pf::client::ManifestUpdateStatus::Error) {
+            const QString errText = QString::fromStdString(checkRes.error_message);
+            postUi([this, errText] {
+                m_appUpdateCheckBusy = false;
+                m_appUpdateAvailable = false;
+                m_appUpdateError = true;
+                m_appUpdateStatus = errText;
+                m_appUpdateCancelFlag.reset();
+                emit appUpdateChanged();
+            });
+            return;
+        }
+
+        if (checkRes.status == pf::client::ManifestUpdateStatus::UpToDate) {
+            postUi([this, curVer] {
+                m_appUpdateCheckBusy = false;
+                m_appUpdateAvailable = false;
+                m_appUpdateVersion.clear();
+                m_appUpdateFileName.clear();
+                m_appUpdateSha256.clear();
+                m_appUpdateDownloadUrl.clear();
+                m_appUpdateBytes = 0;
+                m_appUpdateError = false;
+                m_appUpdateStatus = tr("当前已是最新版本（v%1）").arg(curVer);
+                m_appUpdateCancelFlag.reset();
+                emit appUpdateChanged();
+            });
+            return;
+        }
+
+        const QString remoteVer = QString::fromStdString(checkRes.version);
+        const QString fileName = QString::fromStdString(checkRes.file_name);
+        const QString expectedSha = QString::fromStdString(checkRes.sha256);
+        const qint64 declaredSize = static_cast<qint64>(checkRes.size_bytes);
+        const QString downloadUrl = QString::fromStdString(checkRes.download_url);
+        const QString modeLabel = installedBuild ? tr("安装版") : tr("便携版");
+        QString statusText = (declaredSize > 0)
+            ? tr("发现新版本 v%1（%2，%3 MB）")
+                  .arg(remoteVer, modeLabel, QString::number(static_cast<double>(declaredSize) / (1024.0 * 1024.0), 'f', 1))
+            : tr("发现新版本 v%1（%2）").arg(remoteVer, modeLabel);
+
+        const QString remoteAiVer = QString::fromStdString(checkRes.ai_core_version);
+        if (hasInstalledAiCore && !localAiVer.isEmpty() && localAiVer != QStringLiteral("installed")
+            && localAiVer != QStringLiteral("bundled") && !remoteAiVer.isEmpty()
+            && compareVersions(localAiVer, remoteAiVer) < 0) {
+            statusText += tr("；AI 组件包亦有 v%1 可在「AI 助手」页按需更新").arg(remoteAiVer);
+        }
+
+        postUi([this, remoteVer, fileName, expectedSha, declaredSize, downloadUrl, statusText] {
+            m_appUpdateCheckBusy = false;
+            m_appUpdateAvailable = true;
+            m_appUpdateError = false;
+            m_appUpdateVersion = remoteVer;
+            m_appUpdateFileName = fileName;
+            m_appUpdateSha256 = expectedSha;
+            m_appUpdateBytes = declaredSize;
+            m_appUpdateDownloadUrl = downloadUrl;
+            m_appUpdateStatus = statusText;
+            m_appUpdateCancelFlag.reset();
+            emit appUpdateChanged();
+        });
+    }).detach();
+#endif
+}
+
+void PackageManager::startAppUpdate()
+{
+#if !defined(_WIN32)
+    return;
+#else
+    if (!m_appUpdateAvailable || m_appUpdateCheckBusy || m_appUpdateDownloading) {
+        return;
+    }
+    if (m_appUpdateDownloadUrl.isEmpty() || m_appUpdateFileName.isEmpty()
+        || !pf::client::is_valid_sha256_hex(m_appUpdateSha256.toStdString())) {
+        m_appUpdateError = true;
+        m_appUpdateStatus = tr("更新信息不完整，请重新检查更新");
+        emit appUpdateChanged();
+        return;
+    }
+
+    static std::atomic<uint64_t> s_stageSeq{0};
+    const uint64_t seq = ++s_stageSeq;
+    const QString stagingDir = QDir::cleanPath(
+        QDir(QDir::tempPath())
+            .filePath(QStringLiteral("playfast_update_stage_%1_%2").arg(QCoreApplication::applicationPid()).arg(seq)));
+
+    QDir(stagingDir).removeRecursively();
+    if (!QDir().mkpath(stagingDir)) {
+        m_appUpdateError = true;
+        m_appUpdateStatus = tr("无法创建临时更新目录：%1").arg(stagingDir);
+        emit appUpdateChanged();
+        return;
+    }
+
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    m_appUpdateCancelFlag = cancelFlag;
+    m_appUpdateDownloading = true;
+    m_appUpdateError = false;
+    m_appUpdateProgress = 0.01;
+    m_appUpdateStatus = tr("正在连接下载源获取 v%1…").arg(m_appUpdateVersion);
+    emit appUpdateChanged();
+
+    const bool installedBuild = m_installedBuild;
+    const QString targetVer = m_appUpdateVersion;
+    const QString fileName = QFileInfo(m_appUpdateFileName).fileName();
+    const QString expectedSha = m_appUpdateSha256;
+    const qint64 declaredSize = m_appUpdateBytes;
+    const QString downloadUrl = m_appUpdateDownloadUrl;
+    const QString appExePath = QCoreApplication::applicationFilePath();
+    const QString appDirPath = QCoreApplication::applicationDirPath();
+
+    std::thread([this,
+                 stagingDir,
+                 installedBuild,
+                 targetVer,
+                 fileName,
+                 expectedSha,
+                 declaredSize,
+                 downloadUrl,
+                 appExePath,
+                 appDirPath,
+                 cancelFlag] {
+        auto updateProgress = [&](double p, const QString &msg) {
+            postUi([this, p, msg] {
+                if (m_appUpdateDownloading) {
+                    m_appUpdateProgress = p;
+                    m_appUpdateStatus = msg;
+                    emit appUpdateChanged();
+                }
+            });
+        };
+        auto failAndClean = [&](const QString &msg, bool wasCancelled) {
+            QDir(stagingDir).removeRecursively();
+            postUi([this, msg, wasCancelled] {
+                m_appUpdateDownloading = false;
+                m_appUpdateProgress = 0.0;
+                m_appUpdateError = !wasCancelled;
+                m_appUpdateStatus = msg;
+                m_appUpdateCancelFlag.reset();
+                emit appUpdateChanged();
+            });
+        };
+
+        const QString partPath = QDir(stagingDir).filePath(fileName + QStringLiteral(".part"));
+        const QString finalPayloadPath = QDir(stagingDir).filePath(fileName);
+        QString err;
+        qint64 lastPct = -1;
+
+        const bool dlOk = winHttpDownload(
+            downloadUrl,
+            nullptr,
+            partPath,
+            cancelFlag,
+            [&](qint64 got, qint64 total) {
+                const qint64 effTotal = total > 0 ? total : declaredSize;
+                if (effTotal > 0) {
+                    const double ratio = std::clamp(static_cast<double>(got) / static_cast<double>(effTotal), 0.0, 1.0);
+                    const qint64 pct = static_cast<qint64>(ratio * 100.0);
+                    if (pct != lastPct) {
+                        lastPct = pct;
+                        const double mbGot = static_cast<double>(got) / (1024.0 * 1024.0);
+                        const double mbTot = static_cast<double>(effTotal) / (1024.0 * 1024.0);
+                        updateProgress(0.03 + ratio * 0.77,
+                                       tr("正在下载 v%1：%2 / %3 MB (%4%)")
+                                           .arg(targetVer)
+                                           .arg(mbGot, 0, 'f', 1)
+                                           .arg(mbTot, 0, 'f', 1)
+                                           .arg(pct));
+                    }
+                }
+            },
+            err);
+
+        if (!dlOk) {
+            const bool cancelled = cancelFlag->load(std::memory_order_acquire);
+            failAndClean(cancelled ? tr("已取消下载，临时文件已清理") : err, cancelled);
+            return;
+        }
+
+        if (declaredSize > 0) {
+            const qint64 actualBytes = QFileInfo(partPath).size();
+            if (actualBytes != declaredSize) {
+                failAndClean(tr("更新包大小与清单不一致（期望 %1 字节，实际 %2 字节），已安全丢弃并清理")
+                                 .arg(declaredSize)
+                                 .arg(actualBytes),
+                             false);
+                return;
+            }
+        }
+
+        updateProgress(0.84, tr("正在校验更新包 SHA-256 完整性…"));
+        QString actualSha;
+        if (!computeFileSha256Hex(partPath, actualSha, err)) {
+            failAndClean(err, false);
+            return;
+        }
+        if (actualSha.compare(expectedSha, Qt::CaseInsensitive) != 0) {
+            failAndClean(tr("更新包 SHA-256 校验失败，已自动丢弃并清理临时文件"), false);
+            return;
+        }
+
+        QFile::remove(finalPayloadPath);
+        if (!QFile::rename(partPath, finalPayloadPath)) {
+            failAndClean(tr("重命名已校验更新包失败"), false);
+            return;
+        }
+
+        if (installedBuild) {
+            updateProgress(0.95, tr("校验通过，正在启动静默升级…"));
+            postUi([this, stagingDir, finalPayloadPath] {
+                applyDownloadedAppUpdateOnUi(stagingDir, finalPayloadPath, QString());
+            });
+            return;
+        }
+
+        // 便携版：后台先解压并准备独立临时升级运行器，校验通过后再退出替换
+        updateProgress(0.90, tr("正在解压便携版更新包…"));
+        const QString extractedDir = QDir(stagingDir).filePath(QStringLiteral("extracted"));
+        if (!extractZipArchive(finalPayloadPath, extractedDir, err)) {
+            failAndClean(err, false);
+            return;
+        }
+        // 解压成功后立即删除原始 zip，减少临时磁盘占用
+        QFile::remove(finalPayloadPath);
+
+        if (cancelFlag->load(std::memory_order_acquire)) {
+            failAndClean(tr("已取消更新，临时文件已清理"), true);
+            return;
+        }
+
+        QString effectiveRoot = extractedDir;
+        if (!QFileInfo::exists(QDir(effectiveRoot).filePath(QStringLiteral("playfast.exe")))) {
+            const QFileInfoList subDirs =
+                QDir(extractedDir).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+            if (subDirs.size() == 1
+                && QFileInfo::exists(QDir(subDirs.first().absoluteFilePath()).filePath(QStringLiteral("playfast.exe")))) {
+                effectiveRoot = subDirs.first().absoluteFilePath();
+            } else {
+                failAndClean(tr("便携版更新包结构无效（未包含 playfast.exe），已清理临时文件"), false);
+                return;
+            }
+        }
+
+        const QString runnerDir = QDir(stagingDir).filePath(QStringLiteral("runner"));
+        if (!QDir().mkpath(runnerDir)) {
+            failAndClean(tr("无法准备便携版临时升级器目录"), false);
+            return;
+        }
+        const QString updaterExe = QDir(runnerDir).filePath(QStringLiteral("playfast_updater.exe"));
+        if (!QFile::copy(appExePath, updaterExe)) {
+            failAndClean(tr("无法复制便携版临时升级器"), false);
+            return;
+        }
+        // 附带复制 app-local MSVC 运行库 DLL，确保裸机临时目录中可独立运行
+        const QFileInfoList crtDlls = QDir(appDirPath).entryInfoList(
+            {QStringLiteral("vcruntime*.dll"), QStringLiteral("msvcp*.dll"), QStringLiteral("concrt*.dll")},
+            QDir::Files);
+        for (const QFileInfo &dll : crtDlls) {
+            QFile::copy(dll.absoluteFilePath(), QDir(runnerDir).filePath(dll.fileName()));
+        }
+
+        updateProgress(0.97, tr("准备就绪，正在替换并重启…"));
+        postUi([this, stagingDir, updaterExe, effectiveRoot] {
+            applyDownloadedAppUpdateOnUi(stagingDir, updaterExe, effectiveRoot);
+        });
+    }).detach();
+#endif
+}
+
+void PackageManager::cancelAppUpdate()
+{
+    if ((m_appUpdateDownloading || m_appUpdateCheckBusy) && m_appUpdateCancelFlag) {
+        m_appUpdateCancelFlag->store(true, std::memory_order_release);
+        m_appUpdateStatus = tr("正在取消并清理临时文件…");
+        emit appUpdateChanged();
+    }
+}
+
+void PackageManager::applyDownloadedAppUpdateOnUi(const QString &stagingDir,
+                                                  const QString &payloadPath,
+                                                  const QString &extractedRootDir)
+{
+#if !defined(_WIN32)
+    Q_UNUSED(stagingDir);
+    Q_UNUSED(payloadPath);
+    Q_UNUSED(extractedRootDir);
+#else
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const DWORD selfPid = static_cast<DWORD>(QCoreApplication::applicationPid());
+
+    bool needElevation = false;
+    if (!isCurrentProcessElevatedWin()) {
+        if (!dirIsWritable(appDir)) {
+            needElevation = true;
+        } else if (m_installedBuild) {
+            needElevation = isPlayfastServicePresentWin(false, appDir);
+        } else {
+            needElevation = isPlayfastServicePresentWin(true, appDir);
+        }
+    }
+
+    std::wstring params;
+    if (m_installedBuild) {
+        params = L"--silent --update --relaunch --wait-pid " + std::to_wstring(selfPid)
+            + L" --dir " + quoteWinCliArg(appDir)
+            + L" --cleanup-dir " + quoteWinCliArg(stagingDir);
+    } else {
+        params = L"--apply-portable-update --relaunch --wait-pid " + std::to_wstring(selfPid)
+            + L" --source " + quoteWinCliArg(extractedRootDir)
+            + L" --target " + quoteWinCliArg(appDir)
+            + L" --staging " + quoteWinCliArg(stagingDir);
+    }
+
+    const std::wstring exeW = QDir::toNativeSeparators(payloadPath).toStdWString();
+    const std::wstring tempWorkW = QDir::toNativeSeparators(QDir::tempPath()).toStdWString();
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = needElevation ? L"runas" : nullptr;
+    sei.lpFile = exeW.c_str();
+    sei.lpParameters = params.c_str();
+    sei.lpDirectory = tempWorkW.c_str();
+    sei.nShow = SW_HIDE;
+
+    if (!ShellExecuteExW(&sei)) {
+        const DWORD err = GetLastError();
+        QDir(stagingDir).removeRecursively();
+        m_appUpdateDownloading = false;
+        m_appUpdateProgress = 0.0;
+        m_appUpdateError = true;
+        m_appUpdateCancelFlag.reset();
+        if (err == ERROR_CANCELLED) {
+            m_appUpdateStatus = tr("已取消管理员授权，临时更新包已清理");
+        } else {
+            m_appUpdateStatus = tr("启动升级程序失败（错误码 %1），临时更新包已清理").arg(static_cast<qulonglong>(err));
+        }
+        emit appUpdateChanged();
+        return;
+    }
+
+    if (sei.hProcess != nullptr) {
+        CloseHandle(sei.hProcess);
+    }
+
+    m_appUpdateDownloading = false;
+    m_appUpdateAvailable = false;
+    m_appUpdateProgress = 1.0;
+    m_appUpdateError = false;
+    m_appUpdateStatus = tr("正在应用更新并重启…");
+    m_appUpdateCancelFlag.reset();
+    emit appUpdateChanged();
+    emit appUpdateQuitRequested();
+#endif
 }

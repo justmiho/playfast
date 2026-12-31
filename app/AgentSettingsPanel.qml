@@ -910,6 +910,74 @@ ColumnLayout {
 
             RowLayout {
                 Layout.fillWidth: true
+                ColumnLayout {
+                    spacing: 2
+                    Label { text: qsTr("单次任务步数上限"); color: panel.cInk; font.pixelSize: 13 }
+                    Label { text: qsTr("单次指令最大执行步数；目标模式下到达上限会自动续跑下一轮"); color: panel.cMuted; font.pixelSize: 11 }
+                }
+                Item { Layout.fillWidth: true }
+                Rectangle {
+                    radius: 16
+                    color: panel.cInputBg
+                    border.width: 1
+                    border.color: panel.cBorder
+                    implicitHeight: 32
+                    implicitWidth: stepBudgetRow.implicitWidth + 6
+                    RowLayout {
+                        id: stepBudgetRow
+                        anchors.centerIn: parent
+                        spacing: 2
+                        Repeater {
+                            model: [36, 160, 300]
+                            SegmentedButton {
+                                labelText: String(modelData)
+                                selected: Boolean((panel.agent ? panel.agent.maxStepsPerTask : 160) === modelData)
+                                onTriggered: {
+                                    if (panel.agent && typeof panel.agent.setMaxStepsPerTask === "function") {
+                                        panel.agent.setMaxStepsPerTask(modelData)
+                                    }
+                                    customStepsField.text = String(modelData)
+                                }
+                            }
+                        }
+                    }
+                }
+                InputBox {
+                    id: customStepsField
+                    objectName: "agentMaxStepsInput"
+                    Layout.fillWidth: false
+                    Layout.preferredWidth: 72
+                    text: String((panel.agent && panel.agent.maxStepsPerTask !== undefined) ? panel.agent.maxStepsPerTask : 160)
+                    placeholderText: "160"
+                    onEditingFinished: {
+                        const n = parseInt(text.trim(), 10)
+                        if (!isNaN(n) && panel.agent && typeof panel.agent.setMaxStepsPerTask === "function") {
+                            panel.agent.setMaxStepsPerTask(n)
+                            text = String(panel.agent.maxStepsPerTask)
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                ColumnLayout {
+                    spacing: 2
+                    Label { text: qsTr("被控端物理 Esc 急停"); color: panel.cInk; font.pixelSize: 13 }
+                    Label { text: qsTr("默认关闭，避免远控游戏按 Esc 开关菜单时误停 AI（控制端 Esc 仍可随时停止）"); color: panel.cMuted; font.pixelSize: 11 }
+                }
+                Item { Layout.fillWidth: true }
+                ActionSwitch {
+                    objectName: "agentRemoteEscSwitch"
+                    checked: (panel.agent && panel.agent.remoteEscStop !== undefined) ? panel.agent.remoteEscStop : false
+                    onToggled: if (panel.agent && typeof panel.agent.setRemoteEscStop === "function") panel.agent.setRemoteEscStop(checked)
+                }
+            }
+
+            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: panel.cBorder }
+
+            RowLayout {
+                Layout.fillWidth: true
                 Label { text: qsTr("显示虚拟 AI 光标"); color: panel.cInk; font.pixelSize: 13 }
                 Item { Layout.fillWidth: true }
                 ActionSwitch {

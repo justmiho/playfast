@@ -78,6 +78,11 @@ class SessionLauncher : public QObject
     Q_PROPERTY(QString qtVersion READ qtVersion CONSTANT)
     Q_PROPERTY(bool updateCheckBusy READ updateCheckBusy NOTIFY updateCheckChanged)
     Q_PROPERTY(QString updateCheckStatus READ updateCheckStatus NOTIFY updateCheckChanged)
+    Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY updateCheckChanged)
+    Q_PROPERTY(bool updateDownloading READ updateDownloading NOTIFY updateCheckChanged)
+    Q_PROPERTY(bool updateError READ updateError NOTIFY updateCheckChanged)
+    Q_PROPERTY(double updateProgress READ updateProgress NOTIFY updateCheckChanged)
+    Q_PROPERTY(QString updateAvailableVersion READ updateAvailableVersion NOTIFY updateCheckChanged)
     Q_PROPERTY(QString localDeviceName READ localDeviceName CONSTANT)
     Q_PROPERTY(QVariantList recentDevices READ recentDevices NOTIFY recentDevicesChanged)
     Q_PROPERTY(QString localDeviceId READ localDeviceId NOTIFY identityChanged)
@@ -171,8 +176,13 @@ public:
     int remoteConnectionSwitchTarget() const { return m_remoteConnectionSwitchTarget; }
     QString coreVersion() const;
     QString qtVersion() const;
-    bool updateCheckBusy() const { return m_updateCheckBusy; }
-    QString updateCheckStatus() const { return m_updateCheckStatus; }
+    bool updateCheckBusy() const;
+    QString updateCheckStatus() const;
+    bool updateAvailable() const;
+    bool updateDownloading() const;
+    bool updateError() const;
+    double updateProgress() const;
+    QString updateAvailableVersion() const;
     QString localDeviceName() const;
     QVariantList recentDevices() const { return m_history.model(); }
     QString localDeviceId() const { return m_localDeviceId; }
@@ -258,6 +268,8 @@ public:
     Q_INVOKABLE void disconnectCurrentPeer();
     Q_INVOKABLE void copyText(const QString &text) const;
     Q_INVOKABLE void checkForUpdates();
+    Q_INVOKABLE void startUpdate();
+    Q_INVOKABLE void cancelUpdate();
     Q_INVOKABLE void openExternalUrl(const QString &url) const;
 
     // Windows SYSTEM 服务管理（普通权限自动触发 UAC 提权）。
@@ -291,6 +303,7 @@ signals:
     void serverConfigChanged();
     void themeModeChanged();
     void updateCheckChanged();
+    void quitRequested();
     void hostStatusChanged();
     void serviceStateChanged();
     void identityError(const QString &message);
@@ -354,8 +367,6 @@ private:
     QString m_serverAddress;
     QString m_serverKey;
     QString m_themeMode = QStringLiteral("system");
-    bool m_updateCheckBusy = false;
-    QString m_updateCheckStatus;
     bool m_signalingOnline = false;
     QString m_hostState = QStringLiteral("stopped");
     int m_hostPort = 36880;

@@ -1,8 +1,12 @@
 #include "AgentSettings.h"
 
+#include "playfast/client_common.h"
+
+#include <QJsonDocument>
 #include <QSettings>
 
 #include <algorithm>
+#include <cstring>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -38,26 +42,7 @@ void wipeByteArray(QByteArray &buf)
 
 QString AgentSettings::cleanAsciiField(const QString &raw)
 {
-    QString s = raw;
-    for (QChar &ch : s) {
-        const ushort u = ch.unicode();
-        if ((u >= 0x2010 && u <= 0x2015) || u == 0x2212 || u == 0xFE58 || u == 0xFE63 || u == 0xFF0D) {
-            ch = QLatin1Char('-');
-        } else if (u == 0xFF1A) {
-            ch = QLatin1Char(':');
-        } else if (u == 0xFF0F) {
-            ch = QLatin1Char('/');
-        }
-    }
-    QString out;
-    out.reserve(s.size());
-    for (QChar ch : s.trimmed()) {
-        const ushort u = ch.unicode();
-        if (u >= 0x21 && u <= 0x7E) {
-            out.append(ch);
-        }
-    }
-    return out;
+    return QString::fromStdString(pf::client::clean_ascii_field(raw.toStdString()));
 }
 
 QByteArray AgentSettings::protectSecret(const QByteArray &plain, const char *purpose)
@@ -104,38 +89,41 @@ QByteArray AgentSettings::unprotectSecret(const QByteArray &blob, const char *pu
 void AgentSettings::load(QSettings &settings)
 {
     settings.beginGroup(QLatin1String(kGroup));
-    dialect = settings.value(QStringLiteral("dialect"), QStringLiteral("deepseek")).toString().trimmed();
-    if (dialect != QStringLiteral("deepseek") && dialect != QStringLiteral("openai_realtime")
-        && dialect != QStringLiteral("gemini_live")) {
-        dialect = QStringLiteral("deepseek");
-    }
+    dialect = QString::fromStdString(
+        pf::client::normalize_dialect(settings.value(QStringLiteral("dialect"), QStringLiteral("deepseek")).toString().toStdString()));
     url = cleanAsciiField(settings.value(QStringLiteral("url")).toString());
     model = cleanAsciiField(settings.value(QStringLiteral("model")).toString());
     m_protectedApiKey = settings.value(QStringLiteral("apiKeyBlob")).toByteArray();
 
-    asrMode = settings.value(QStringLiteral("asrMode"), QStringLiteral("local")).toString().trimmed();
-    if (asrMode != QStringLiteral("local") && asrMode != QStringLiteral("http")) {
-        asrMode = QStringLiteral("local");
-    }
-    asrProfile = settings.value(QStringLiteral("asrProfile"), QStringLiteral("sensevoice-small")).toString().trimmed();
-    if (asrProfile.isEmpty()) asrProfile = QStringLiteral("sensevoice-small");
+    asrMode = QString::fromStdString(
+        pf::client::normalize_asr_mode(settings.value(QStringLiteral("asrMode"), QStringLiteral("local")).toString().toStdString()));
+    asrProfile = QString::fromStdString(pf::client::normalize_asr_profile(
+        settings.value(QStringLiteral("asrProfile"), QStringLiteral("sensevoice-small")).toString().toStdString()));
     asrEndpoint = cleanAsciiField(settings.value(QStringLiteral("asrEndpoint")).toString());
     asrModel = cleanAsciiField(settings.value(QStringLiteral("asrModel")).toString());
     m_protectedAsrApiKey = settings.value(QStringLiteral("asrApiKeyBlob")).toByteArray();
 
-    captureMaxEdge = std::clamp(settings.value(QStringLiteral("captureMaxEdge"), 1280).toInt(), 640, 3840);
-    captureJpegQuality = std::clamp(settings.value(QStringLiteral("captureJpegQuality"), 58).toInt(), 30, 95);
+    captureMaxEdge = std::clamp(settings.value(QStringLiteral("captureMaxEdge"), 1280).toInt(),
+                                pf::client::kMinCaptureEdge, pf::client::kMaxCaptureEdge);
+    captureJpegQuality = std::clamp(settings.value(QStringLiteral("captureJpegQuality"), 58).toInt(),
+                                    pf::client::kMinJpegQuality, pf::client::kMaxJpegQuality);
 
-    deviceTarget = settings.value(QStringLiteral("deviceTarget"), QStringLiteral("windows")).toString().trimmed();
-    if (deviceTarget != QStringLiteral("windows") && deviceTarget != QStringLiteral("android")) {
-        deviceTarget = QStringLiteral("windows");
-    }
-    displayTarget = settings.value(QStringLiteral("displayTarget"), QStringLiteral("auto")).toString().trimmed();
-    if (displayTarget.isEmpty()) displayTarget = QStringLiteral("auto");
+    deviceTarget = QString::fromStdString(pf::client::normalize_device_target(
+        settings.value(QStringLiteral("deviceTarget"), QStringLiteral("windows")).toString().toStdString()));
+    displayTarget = QString::fromStdString(pf::client::normalize_display_target(
+        settings.value(QStringLiteral("displayTarget"), QStringLiteral("auto")).toString().toStdString()));
 
     virtualCursor = settings.value(QStringLiteral("virtualCursor"), true).toBool();
     routeRepliesToCaptions = settings.value(QStringLiteral("routeRepliesToCaptions"), true).toBool();
     ttsEnabled = settings.value(QStringLiteral("ttsEnabled"), false).toBool();
+
+    maxStepsPerTask = std::clamp(settings.value(QStringLiteral("maxStepsPerTask"), 160).toInt(),
+                                 pf::client::kMinMaxStepsPerTask, pf::client::kMaxMaxStepsPerTask);
+    clickHoverMs = std::clamp(settings.value(QStringLiteral("clickHoverMs"), 30).toInt(),
+                              pf::client::kMinClickMs, pf::client::kMaxClickMs);
+    clickHoldMs = std::clamp(settings.value(QStringLiteral("clickHoldMs"), 45).toInt(),
+                             pf::client::kMinClickMs, pf::client::kMaxClickMs);
+    remoteEscStop = settings.value(QStringLiteral("remoteEscStop"), false).toBool();
     settings.endGroup();
 }
 
@@ -155,13 +143,22 @@ void AgentSettings::save(QSettings &settings) const
     if (m_protectedAsrApiKey.isEmpty()) settings.remove(QStringLiteral("asrApiKeyBlob"));
     else settings.setValue(QStringLiteral("asrApiKeyBlob"), m_protectedAsrApiKey);
 
-    settings.setValue(QStringLiteral("captureMaxEdge"), std::clamp(captureMaxEdge, 640, 3840));
-    settings.setValue(QStringLiteral("captureJpegQuality"), std::clamp(captureJpegQuality, 30, 95));
+    settings.setValue(QStringLiteral("captureMaxEdge"),
+                      std::clamp(captureMaxEdge, pf::client::kMinCaptureEdge, pf::client::kMaxCaptureEdge));
+    settings.setValue(QStringLiteral("captureJpegQuality"),
+                      std::clamp(captureJpegQuality, pf::client::kMinJpegQuality, pf::client::kMaxJpegQuality));
     settings.setValue(QStringLiteral("deviceTarget"), deviceTarget);
     settings.setValue(QStringLiteral("displayTarget"), displayTarget);
     settings.setValue(QStringLiteral("virtualCursor"), virtualCursor);
     settings.setValue(QStringLiteral("routeRepliesToCaptions"), routeRepliesToCaptions);
     settings.setValue(QStringLiteral("ttsEnabled"), ttsEnabled);
+    settings.setValue(QStringLiteral("maxStepsPerTask"),
+                      std::clamp(maxStepsPerTask, pf::client::kMinMaxStepsPerTask, pf::client::kMaxMaxStepsPerTask));
+    settings.setValue(QStringLiteral("clickHoverMs"),
+                      std::clamp(clickHoverMs, pf::client::kMinClickMs, pf::client::kMaxClickMs));
+    settings.setValue(QStringLiteral("clickHoldMs"),
+                      std::clamp(clickHoldMs, pf::client::kMinClickMs, pf::client::kMaxClickMs));
+    settings.setValue(QStringLiteral("remoteEscStop"), remoteEscStop);
     settings.endGroup();
     settings.sync();
 }
@@ -200,50 +197,48 @@ void AgentSettings::clearAsrApiKey()
 
 QJsonObject AgentSettings::buildRemoteConfigPayload(bool includeSecrets) const
 {
-    QJsonObject obj;
-    obj.insert(QStringLiteral("dialect"), dialect);
-    if (!url.isEmpty()) obj.insert(QStringLiteral("url"), url);
-    if (!model.isEmpty()) obj.insert(QStringLiteral("model"), model);
+    pf::client::AgentSettingsData data;
+    data.dialect = dialect.toStdString();
+    data.url = url.toStdString();
+    data.model = model.toStdString();
+    data.asr_mode = asrMode.toStdString();
+    data.asr_profile = asrProfile.toStdString();
+    data.asr_endpoint = asrEndpoint.toStdString();
+    data.asr_model = asrModel.toStdString();
+    data.capture_max_edge = captureMaxEdge;
+    data.capture_jpeg_quality = captureJpegQuality;
+    data.device_target = deviceTarget.toStdString();
+    data.display_target = displayTarget.toStdString();
+    data.virtual_cursor = virtualCursor;
+    data.route_replies_to_captions = routeRepliesToCaptions;
+    data.tts_enabled = ttsEnabled;
+    data.max_steps_per_task = maxStepsPerTask;
+    data.click_hover_ms = clickHoverMs;
+    data.click_hold_ms = clickHoldMs;
+    data.remote_esc_stop = remoteEscStop;
+
+    std::string plain_key;
+    std::string plain_asr_key;
     if (includeSecrets) {
         if (!m_protectedApiKey.isEmpty()) {
             QByteArray plain = unprotectSecret(m_protectedApiKey, kApiKeyPurpose);
-            if (!plain.isEmpty()) {
-                obj.insert(QStringLiteral("token"), QString::fromUtf8(plain));
-            }
+            plain_key.assign(plain.constData(), static_cast<size_t>(plain.size()));
             wipeByteArray(plain);
-        } else {
-            obj.insert(QStringLiteral("token"), QString());
         }
-    }
-
-    QJsonObject asr;
-    asr.insert(QStringLiteral("mode"), asrMode);
-    asr.insert(QStringLiteral("local_profile"), asrProfile);
-    if (!asrEndpoint.isEmpty()) asr.insert(QStringLiteral("endpoint"), asrEndpoint);
-    if (!asrModel.isEmpty()) asr.insert(QStringLiteral("model"), asrModel);
-    if (includeSecrets) {
         if (!m_protectedAsrApiKey.isEmpty()) {
             QByteArray plain = unprotectSecret(m_protectedAsrApiKey, kAsrKeyPurpose);
-            if (!plain.isEmpty()) {
-                asr.insert(QStringLiteral("api_key"), QString::fromUtf8(plain));
-            }
+            plain_asr_key.assign(plain.constData(), static_cast<size_t>(plain.size()));
             wipeByteArray(plain);
-        } else {
-            asr.insert(QStringLiteral("api_key"), QString());
         }
     }
-    obj.insert(QStringLiteral("asr"), asr);
 
-    QJsonObject tts;
-    tts.insert(QStringLiteral("enabled"), ttsEnabled);
-    obj.insert(QStringLiteral("tts"), tts);
+    std::string json_str =
+        pf::client::build_remote_config_payload_json(data, plain_key, plain_asr_key, includeSecrets);
+    pf::client::secure_wipe(plain_key);
+    pf::client::secure_wipe(plain_asr_key);
 
-    QJsonObject capture;
-    capture.insert(QStringLiteral("max_edge"), std::clamp(captureMaxEdge, 640, 3840));
-    capture.insert(QStringLiteral("jpeg_quality"), std::clamp(captureJpegQuality, 30, 95));
-    obj.insert(QStringLiteral("capture"), capture);
-
-    obj.insert(QStringLiteral("virtual_cursor"), virtualCursor);
-    obj.insert(QStringLiteral("display_target"), displayTarget);
-    return obj;
+    const QJsonDocument doc =
+        QJsonDocument::fromJson(QByteArray::fromRawData(json_str.data(), static_cast<qsizetype>(json_str.size())));
+    pf::client::secure_wipe(json_str);
+    return doc.object();
 }

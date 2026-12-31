@@ -17,27 +17,32 @@
 //      普通帧（参考帧失效），不用发关键帧。重传照样等着，哪个先到用哪个；
 //   4. 求救几次都没用，或者手里根本没有好画面（刚连上、解码出了错），才要关键帧。
 
-#include "../session.h"
+#include "session.h"
 
-#include "../log.h"
-#include "../net/abr_controller.h"
+#include "log.h"
+#include "net/abr_controller.h"
 #if defined(PF_HAS_AGENT_SESSION)
 #include "agent_tunnel.h"
 #endif
-#include "../net/audio_channel.h"
-#include "../net/clock_sync.h"
-#include "../net/control_protocol.h"
-#include "../net/cursor_shape.h"
-#include "../net/identity.h"
-#include "../net/input_channel.h"
-#include "../net/media_crypto.h"
-#include "../net/media_packet.h"
-#include "../net/nat_traversal.h"
-#include "../net/quic_control.h"
-#include "../net/udp_socket.h"
-#include "clipboard_monitor.h"
-#include "d3d11_util.h"
-#include "hw_decoder.h"
+#include "net/audio_channel.h"
+#include "net/clock_sync.h"
+#include "net/control_protocol.h"
+#include "net/cursor_shape.h"
+#include "net/identity.h"
+#include "net/input_channel.h"
+#include "net/media_crypto.h"
+#include "net/media_packet.h"
+#include "net/nat_traversal.h"
+#include "net/quic_control.h"
+#include "net/udp_socket.h"
+#if defined(_WIN32)
+#  include "win/clipboard_monitor.h"
+#  include "win/d3d11_util.h"
+#  include "win/hw_decoder.h"
+#elif defined(__ANDROID__)
+#  include "android/mediacodec_decoder.h"
+#  include <android/native_window.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -55,7 +60,9 @@ namespace pf {
 
 namespace {
 
+#if defined(_WIN32)
 using namespace pf::win;
+#endif
 
 // 解码端来不及时最多积压几帧。再多就全部丢掉、让编码器重发关键帧：迟到的画面不如不要。
 // 要装得下一次"等重传"攒下的帧：前面的帧卡了 100 ms（kMaxReorderWaitUs），补齐时后面 6–7 帧会一起交付，
@@ -97,7 +104,7 @@ static_assert(net::kAeadOverhead == net::kMediaCipherOverhead, "kAeadOverhead mu
 
 uint64_t now_ns()
 {
-    return static_cast<uint64_t>(std::max<int64_t>(now_us(), 1)) * 1000ull;
+    return static_cast<uint64_t>(std::max<int64_t>(clock_now_us(), 1)) * 1000ull;
 }
 
 void copy_cstr(char *dst, size_t dst_cap, const std::string &src)
@@ -184,14 +191,27 @@ public:
 #endif
     ~RemoteSession() override
     {
+#if defined(_WIN32)
         clipboard_monitor_.stop();
+#endif
         stop_.store(true);
         if (receive_thread_.joinable()) {
             receive_thread_.join();
         }
+#if defined(__ANDROID__)
+        {
+            const std::lock_guard<std::mutex> lock(render_mutex_);
+            decoder_.reset();
+            retired_decoder_.reset();
+            if (native_window_ != nullptr) {
+                ANativeWindow_release(native_window_);
+                native_window_ = nullptr;
+            }
+        }
+#endif
     }
 
-    pf_result init(void *d3d11_device, RemoteConnectParams &&params, std::string &error)
+    pf_result init(void *platform_handle, RemoteConnectParams &&params, std::string &error)
     {
         params_ = std::move(params);
         peer_ = params_.peer;
@@ -213,8 +233,13 @@ public:
         }
         current_view_width_ = params_.initial_view_width;
         current_view_height_ = params_.initial_view_height;
+        current_bitrate_kbps_ = params_.preferred_bitrate_kbps;
+        current_disable_abr_ = params_.disable_abr;
+        abr_disabled_.store(params_.disable_abr, std::memory_order_relaxed);
 
-        device_ = static_cast<ID3D11Device *>(d3d11_device);
+        strict_444_requested_ = (params_.preferred_chroma == PF_CHROMA_444_STRICT);
+#if defined(_WIN32)
+        device_ = static_cast<ID3D11Device *>(platform_handle);
         ComPtr<ID3D11DeviceContext> context;
         device_->GetImmediateContext(&context);
         ComPtr<ID3D11Multithread> multithread;
@@ -224,9 +249,20 @@ public:
 
         // 先探测本机 GPU 的硬件解码能力，绝不退回软解；
         // 纯 4:2:0 偏好时跳过 NVDEC CUDA / oneVPL 4:4:4 探测，避免拉入 nvcuda64.dll / libmfx-gen.dll。
-        strict_444_requested_ = (params_.preferred_chroma == PF_CHROMA_444_STRICT);
         const bool probe_444 = (params_.preferred_chroma != PF_CHROMA_420);
         client_codec_mask_ = probe_hw_decoder_codecs(device_, probe_444);
+#elif defined(__ANDROID__)
+        if (platform_handle != nullptr) {
+            native_window_ = static_cast<ANativeWindow *>(platform_handle);
+            ANativeWindow_acquire(native_window_);
+        }
+        // Android SoC 仅按真实硬件 MediaCodec 能力上报 4:2:0 位掩码，严禁软解。
+        client_codec_mask_ = android::probe_mediacodec_hw_codecs();
+#else
+        (void)platform_handle;
+        error = "this platform is not implemented yet";
+        return PF_ERR_UNSUPPORTED;
+#endif
         if (client_codec_mask_ == 0) {
             error = "no hardware video decoder available on this GPU (refusing software decode)";
             return PF_ERR_UNSUPPORTED;
@@ -277,6 +313,7 @@ public:
                 return PF_ERR_INVALID_ARGUMENT;
             }
         }
+#if defined(_WIN32)
         if (params_.enable_clipboard && params_.attach_system_clipboard) {
             std::string clip_err;
             if (!clipboard_monitor_.start([this](const std::string &utf8) { queue_clipboard_send(utf8); }, false,
@@ -285,6 +322,7 @@ public:
                     clip_err.c_str());
             }
         }
+#endif
         log(PF_LOG_INFO, "session: connecting to %s over %s", peer_text_.c_str(),
             params_.use_wan ? "signaling + P2P/4B-relay + QUIC/UDP" : "QUIC control + UDP media");
         receive_thread_ = std::thread([this] { receive_main(); });
@@ -307,6 +345,15 @@ public:
             packet = std::move(queue_.front());
             queue_.pop_front();
         }
+
+#if defined(__ANDROID__)
+        const std::lock_guard<std::mutex> render_lock(render_mutex_);
+        // Surface 销毁（切后台看验证码/旋转屏幕）期间暂停解码与送显，但保持 QUIC 会话存活不断连。
+        if (native_window_ == nullptr) {
+            waiting_for_keyframe_ = true;
+            return PF_NO_FRAME;
+        }
+#endif
 
         // 解码出过错之后，在下一个关键帧之前的帧都没法解，直接跳过。
         if (waiting_for_keyframe_) {
@@ -333,8 +380,14 @@ public:
             }
             bool unsupported = false;
             std::string error;
+#if defined(_WIN32)
             decoder_ = create_hw_decoder(device_, packet.codec, packet.chroma_444, packet.reference_window,
                                          unsupported, error);
+#elif defined(__ANDROID__)
+            retired_decoder_.reset();
+            decoder_ = android::create_mediacodec_decoder(native_window_, packet.codec, packet.chroma_444,
+                                                          packet.reference_window, unsupported, error);
+#endif
             if (!decoder_) {
                 last_error_ = error;
                 return unsupported ? PF_ERR_UNSUPPORTED : PF_ERR_DEVICE;
@@ -371,7 +424,7 @@ public:
         }
         decode_failures_ = 0;
         retired_decoder_.reset(); // 调用方这就拿到新的一帧了，上一个解码器的纹理不会再用
-        const int64_t decoded_us = now_us();
+        const int64_t decoded_us = clock_now_us();
 
         // 找回这一帧进解码器时留下的记录。
         PacketInfo info{};
@@ -421,7 +474,7 @@ public:
             if (!input_sender_.active()) {
                 return PF_OK;
             }
-            packet_size = input_sender_.enqueue(event, now_us(), packet);
+            packet_size = input_sender_.enqueue(event, clock_now_us(), packet);
         }
         if (packet_size == 0) {
             return PF_ERR_INVALID_ARGUMENT;
@@ -522,6 +575,49 @@ public:
         return PF_OK;
     }
 
+    pf_result set_bitrate(uint32_t bitrate_kbps, bool disable_abr) override
+    {
+        if (bitrate_kbps != 0 && (bitrate_kbps < PF_MIN_BITRATE_KBPS || bitrate_kbps > PF_MAX_BITRATE_KBPS)) {
+            return PF_ERR_INVALID_ARGUMENT;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+            current_bitrate_kbps_ = bitrate_kbps;
+            current_disable_abr_ = disable_abr;
+            pending_set_bitrate_ = net::SetBitrateMsg{bitrate_kbps, disable_abr};
+        }
+        abr_disabled_.store(disable_abr, std::memory_order_relaxed);
+        return PF_OK;
+    }
+
+    pf_result get_display_modes(pf_display_mode *out_modes, uint32_t max_modes, uint32_t &out_count,
+                                uint32_t &out_modified, uint32_t &out_orig_width,
+                                uint32_t &out_orig_height) const override
+    {
+        const std::lock_guard<std::mutex> lock(display_mutex_);
+        out_count = static_cast<uint32_t>(display_modes_.size());
+        out_modified = display_mode_modified_ ? 1u : 0u;
+        out_orig_width = display_orig_width_;
+        out_orig_height = display_orig_height_;
+        if (out_modes != nullptr && max_modes > 0 && out_count > 0) {
+            const uint32_t copy_n = std::min(max_modes, out_count);
+            std::memcpy(out_modes, display_modes_.data(), static_cast<size_t>(copy_n) * sizeof(pf_display_mode));
+        }
+        return PF_OK;
+    }
+
+    pf_result set_display_mode(uint32_t width, uint32_t height, uint32_t refresh_hz) override
+    {
+        if ((width == 0) != (height == 0)) {
+            return PF_ERR_INVALID_ARGUMENT;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+            pending_set_display_mode_ = net::SetDisplayModeMsg{width, height, refresh_hz};
+        }
+        return PF_OK;
+    }
+
     pf_result send_clipboard_text(const char *utf8_text, size_t byte_len) override
     {
         if (!params_.enable_clipboard) {
@@ -538,6 +634,89 @@ public:
             text.assign(utf8_text, byte_len);
         }
         queue_clipboard_send(std::move(text));
+        return PF_OK;
+    }
+
+    pf_result set_native_window(void *native_window) override
+    {
+#if defined(__ANDROID__)
+        auto *next_win = static_cast<ANativeWindow *>(native_window);
+        bool need_keyframe = false;
+        {
+            const std::lock_guard<std::mutex> render_lock(render_mutex_);
+            if (next_win == native_window_) {
+                return PF_OK;
+            }
+            if (next_win == nullptr) {
+                // Surface 即将销毁：同步销毁解码器并释放窗口引用，杜绝悬空 BufferQueue，保持 QUIC 不断连。
+                decoder_.reset();
+                retired_decoder_.reset();
+                pending_.clear();
+                waiting_for_keyframe_ = true;
+                decoder_recreate_needed_.store(true);
+                if (native_window_ != nullptr) {
+                    ANativeWindow_release(native_window_);
+                    native_window_ = nullptr;
+                }
+                {
+                    const std::lock_guard<std::mutex> q_lock(mutex_);
+                    queue_.clear();
+                }
+                return PF_OK;
+            }
+
+            ANativeWindow_acquire(next_win);
+            ANativeWindow *old_win = native_window_;
+            native_window_ = next_win;
+            if (decoder_) {
+                std::string rebind_err;
+                if (!decoder_->set_native_window(next_win, rebind_err)) {
+                    log(PF_LOG_WARNING, "session: setOutputSurface failed (%s); recreating decoder on keyframe",
+                        rebind_err.c_str());
+                    decoder_.reset();
+                    retired_decoder_.reset();
+                    pending_.clear();
+                    waiting_for_keyframe_ = true;
+                    decoder_recreate_needed_.store(true);
+                    need_keyframe = true;
+                }
+            } else {
+                waiting_for_keyframe_ = true;
+                decoder_recreate_needed_.store(true);
+                need_keyframe = true;
+            }
+            if (old_win != nullptr) {
+                ANativeWindow_release(old_win);
+            }
+        }
+        if (need_keyframe) {
+            ask_for_keyframe();
+        }
+        return PF_OK;
+#else
+        (void)native_window;
+        return PF_ERR_UNSUPPORTED;
+#endif
+    }
+
+    pf_result poll_clipboard_text(uint64_t last_serial, uint64_t &out_serial, char *out_utf8, size_t capacity,
+                                  size_t &out_byte_len) override
+    {
+        const std::lock_guard<std::mutex> lock(clipboard_rx_mutex_);
+        if (clipboard_rx_serial_ == 0 || clipboard_rx_serial_ <= last_serial) {
+            out_serial = clipboard_rx_serial_;
+            out_byte_len = 0;
+            return PF_NO_FRAME;
+        }
+        out_serial = clipboard_rx_serial_;
+        out_byte_len = clipboard_rx_text_.size();
+        if (out_utf8 == nullptr || capacity <= out_byte_len) {
+            return PF_ERR_OUT_OF_MEMORY;
+        }
+        if (out_byte_len > 0) {
+            std::memcpy(out_utf8, clipboard_rx_text_.data(), out_byte_len);
+        }
+        out_utf8[out_byte_len] = '\0';
         return PF_OK;
     }
 
@@ -570,13 +749,16 @@ public:
         out.target_bitrate_kbps = target_bitrate_kbps_.load(std::memory_order_relaxed);
         out.nack_disabled = nack_disabled_.load(std::memory_order_relaxed) ? 1u : 0u;
         out.common_format_mask = compute_common_format_mask();
+        out.rx_bitrate_kbps = rx_bitrate_kbps_.load(std::memory_order_relaxed);
+        out.abr_disabled = abr_disabled_.load(std::memory_order_relaxed) ? 1u : 0u;
+        out.display_modes_serial = display_modes_serial_.load(std::memory_order_acquire);
 
         {
             const std::lock_guard<std::mutex> lock(input_state_mutex_);
             out.remote_input_blocked = remote_input_blocked_ ? 1u : 0u;
             out.remote_input_block_reason = remote_input_block_reason_;
             if (remote_input_blocked_ && remote_input_block_until_us_ > 0) {
-                const int64_t rem_us = remote_input_block_until_us_ - now_us();
+                const int64_t rem_us = remote_input_block_until_us_ - clock_now_us();
                 out.remote_input_block_remaining_ms =
                     rem_us > 0 ? static_cast<uint32_t>((rem_us + 999) / 1000) : 0u;
             } else {
@@ -699,7 +881,7 @@ private:
 
     void on_input_state(const net::InputStateMsg &msg)
     {
-        const int64_t now = now_us();
+        const int64_t now = clock_now_us();
         const std::lock_guard<std::mutex> lock(input_state_mutex_);
         remote_input_blocked_ = msg.remote_blocked;
         switch (msg.reason) {
@@ -740,8 +922,15 @@ private:
             || msg.text.size() > PF_MAX_CLIPBOARD_BYTES) {
             return;
         }
+#if defined(_WIN32)
         if (clipboard_monitor_.running()) {
             clipboard_monitor_.set_remote_text(msg.text);
+        }
+#endif
+        {
+            const std::lock_guard<std::mutex> lock(clipboard_rx_mutex_);
+            clipboard_rx_text_ = msg.text;
+            ++clipboard_rx_serial_;
         }
         clipboard_received_.fetch_add(1);
     }
@@ -797,10 +986,33 @@ private:
         }
     }
 
+    void on_display_modes(const net::DisplayModesMsg &msg)
+    {
+        std::vector<pf_display_mode> next;
+        next.reserve(msg.modes.size());
+        for (const net::DisplayModeItem &item : msg.modes) {
+            next.push_back(pf_display_mode{item.width, item.height, item.refresh_hz});
+        }
+        {
+            const std::lock_guard<std::mutex> lock(display_mutex_);
+            display_modes_ = std::move(next);
+            display_mode_modified_ = msg.modified;
+            display_orig_width_ = msg.original_width;
+            display_orig_height_ = msg.original_height;
+        }
+        display_modes_serial_.fetch_add(1, std::memory_order_release);
+    }
+
     bool has_pending_control_tx() const
     {
+#if defined(PF_HAS_AGENT_SESSION)
+        if (!agent_tx_.empty()) {
+            return true;
+        }
+#endif
         const std::lock_guard<std::mutex> lock(control_tx_mutex_);
         return pending_select_display_.has_value() || pending_select_format_.has_value()
+            || pending_set_bitrate_.has_value() || pending_set_display_mode_.has_value()
             || pending_clipboard_tx_.has_value();
     }
 
@@ -813,7 +1025,9 @@ private:
     // 接收线程：驱动 QUIC 控制面，认证通过后保活/对时、收包、拼回帧、放进队列等调用方来解。
     void receive_main()
     {
+#if defined(_WIN32)
         const HighResolutionTimer timer_guard;
+#endif
         net::FrameAssembler assembler;
         assembler.set_max_wait_us(kMaxReorderWaitUs);
         net::ClockSync clock;
@@ -870,6 +1084,7 @@ private:
             qcfg.on_clipboard = [this](const net::ClipboardMsg &msg) { on_clipboard(msg); };
             qcfg.on_display_list = [this](const net::DisplayListMsg &msg) { on_display_list(msg); };
             qcfg.on_stream_capabilities = [this](const net::StreamCapabilitiesMsg &msg) { on_stream_capabilities(msg); };
+            qcfg.on_display_modes = [this](const net::DisplayModesMsg &msg) { on_display_modes(msg); };
             cursor_rx_cache_.reset();
             reset_remote_input_state();
 
@@ -892,7 +1107,7 @@ private:
         bool first_frame_delivered = false;
 
         uint8_t datagram[2048];
-        const int64_t started_us = now_us();
+        const int64_t started_us = clock_now_us();
         int64_t next_report_us = started_us;
         int64_t last_media_host_us = 0;
         int64_t last_view_size_tx_us = 0;
@@ -948,7 +1163,7 @@ private:
         }
 
         while (!stop_.load()) {
-            int64_t now = now_us();
+            int64_t now = clock_now_us();
             uint64_t ts_ns = now_ns();
 
             if (params_.use_wan) {
@@ -988,10 +1203,12 @@ private:
 
             if (authed && now >= next_report_us) {
                 const net::ReceiverAbrMetrics abr_m = abr_tracker.snapshot(now);
+                const bool abr_off = abr_disabled_.load(std::memory_order_relaxed);
+                rx_bitrate_kbps_.store(abr_m.rx_rate_kbps, std::memory_order_relaxed);
                 report.client_time_us = now;
                 report.loss_permille =
                     static_cast<uint16_t>(std::max<uint32_t>(loss.permille(), abr_m.fast_loss_permille));
-                report.has_abr_telemetry = !params_.disable_abr;
+                report.has_abr_telemetry = !abr_off;
                 report.relay_active = path_is_relay;
                 report.nack_disabled = disable_nack;
                 report.standing_queue_us = abr_m.standing_queue_us;
@@ -1007,6 +1224,8 @@ private:
                 std::optional<uint32_t> select_disp;
                 std::optional<net::SelectFormatMsg> select_fmt;
                 std::optional<net::SetViewSizeMsg> view_sz;
+                std::optional<net::SetBitrateMsg> set_br;
+                std::optional<net::SetDisplayModeMsg> set_dm;
                 std::optional<std::string> clip_text;
                 {
                     const std::lock_guard<std::mutex> lock(control_tx_mutex_);
@@ -1022,6 +1241,14 @@ private:
                         && (last_view_size_tx_us == 0 || now - last_view_size_tx_us >= kMinViewSizeTxIntervalUs)) {
                         view_sz = pending_view_size_;
                         pending_view_size_.reset();
+                    }
+                    if (pending_set_bitrate_.has_value()) {
+                        set_br = pending_set_bitrate_;
+                        pending_set_bitrate_.reset();
+                    }
+                    if (pending_set_display_mode_.has_value()) {
+                        set_dm = pending_set_display_mode_;
+                        pending_set_display_mode_.reset();
                     }
                     if (pending_clipboard_tx_.has_value() && !quic_client->has_pending_tx()) {
                         clip_text = std::move(pending_clipboard_tx_);
@@ -1043,6 +1270,17 @@ private:
                     if (quic_client->send_set_view_size(*view_sz, ts_ns, send_quic)) {
                         last_view_size_tx_us = now;
                     }
+                }
+                if (set_br.has_value()) {
+                    if (quic_client->send_set_bitrate(*set_br, ts_ns, send_quic)) {
+                        params_.preferred_bitrate_kbps = set_br->bitrate_kbps;
+                        params_.disable_abr = set_br->disable_abr;
+                        const uint32_t eff = set_br->bitrate_kbps != 0 ? set_br->bitrate_kbps : PF_DEFAULT_BITRATE_KBPS;
+                        target_bitrate_kbps_.store(eff, std::memory_order_relaxed);
+                    }
+                }
+                if (set_dm.has_value()) {
+                    quic_client->send_set_display_mode(*set_dm, ts_ns, send_quic);
                 }
                 if (clip_text.has_value()) {
                     net::ClipboardMsg msg{};
@@ -1109,7 +1347,7 @@ private:
                 fail(PF_ERR_CONNECTION, "UDP receive failed");
                 break;
             }
-            now = now_us();
+            now = clock_now_us();
             ts_ns = now_ns();
 
             net::PacketType type{};
@@ -1291,6 +1529,15 @@ private:
                     have_stream = true;
                     stream_id = info.stream_id;
                     target_bitrate_kbps_.store(info.negotiated_bitrate_kbps, std::memory_order_relaxed);
+                    {
+                        const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+                        if (current_disable_abr_ || params_.disable_abr) {
+                            const uint32_t req_kbps = current_bitrate_kbps_ != 0
+                                ? current_bitrate_kbps_
+                                : params_.preferred_bitrate_kbps;
+                            pending_set_bitrate_ = net::SetBitrateMsg{req_kbps, true};
+                        }
+                    }
                     next_report_us = now; // 认证通过后立刻发首包 client_report 启动对时
                 } else if (state == net::QuicControlClient::State::failed
                            || state == net::QuicControlClient::State::closed) {
@@ -1625,17 +1872,31 @@ private:
     mutable std::mutex display_mutex_;
     std::vector<pf_display_info> displays_;
     uint32_t active_display_index_ = 0;
+    std::vector<pf_display_mode> display_modes_;
+    bool display_mode_modified_ = false;
+    uint32_t display_orig_width_ = 0;
+    uint32_t display_orig_height_ = 0;
 
-    // 待经 QUIC 控制流发出的切屏、切格式、显示视口尺寸请求与文本剪贴板：由 control_tx_mutex_ 保护。
+    // 待经 QUIC 控制流发出的切屏、切格式、显示视口尺寸、码率/ABR、物理分辨率请求与文本剪贴板：由 control_tx_mutex_ 保护。
     mutable std::mutex control_tx_mutex_;
     uint32_t current_view_width_ = 0;
     uint32_t current_view_height_ = 0;
+    uint32_t current_bitrate_kbps_ = 0;
+    bool current_disable_abr_ = false;
     std::optional<uint32_t> pending_select_display_;
     std::optional<net::SelectFormatMsg> pending_select_format_;
     std::optional<net::SetViewSizeMsg> pending_view_size_;
+    std::optional<net::SetBitrateMsg> pending_set_bitrate_;
+    std::optional<net::SetDisplayModeMsg> pending_set_display_mode_;
     std::optional<std::string> pending_clipboard_tx_;
 
+    mutable std::mutex clipboard_rx_mutex_;
+    uint64_t clipboard_rx_serial_ = 0;
+    std::string clipboard_rx_text_;
+
+#if defined(_WIN32)
     ClipboardMonitor clipboard_monitor_;
+#endif
 
     std::thread receive_thread_;
     std::atomic<bool> stop_{false};
@@ -1666,6 +1927,9 @@ private:
     std::atomic<uint32_t> display_count_atomic_{0};
     std::atomic<pf_connection_mode> connection_mode_{PF_CONN_NONE};
     std::atomic<uint32_t> target_bitrate_kbps_{0};
+    std::atomic<uint32_t> rx_bitrate_kbps_{0};
+    std::atomic<bool> abr_disabled_{false};
+    std::atomic<uint32_t> display_modes_serial_{0};
     std::atomic<bool> nack_disabled_{false};
 
     // 由 mutex_ 保护
@@ -1682,8 +1946,13 @@ private:
     std::string peer_host_name_;
     std::string peer_platform_;
 
-    // 调用方线程独占
+    // 调用方线程独占（Android 下 render_mutex_ 同步保护 acquire_frame 与 set_native_window）
+#if defined(_WIN32)
     ComPtr<ID3D11Device> device_;
+#elif defined(__ANDROID__)
+    std::mutex render_mutex_;
+    ANativeWindow *native_window_ = nullptr;
+#endif
     std::unique_ptr<VideoDecoder> retired_decoder_; // 换解码器时，旧的留到下一帧交出去为止
     std::unique_ptr<VideoDecoder> decoder_;
     pf_codec decoder_codec_ = PF_CODEC_HEVC;
@@ -1694,6 +1963,7 @@ private:
     std::string last_error_;
 };
 
+#if defined(_WIN32)
 // 本机回环：被控端和控制端在同一个进程里，完整走一遍 QUIC 控制面和 UDP 媒体面。
 class LoopbackSession final : public Session {
 public:
@@ -1791,9 +2061,33 @@ public:
         return client_->set_view_size(width, height);
     }
 
+    pf_result set_bitrate(uint32_t bitrate_kbps, bool disable_abr) override
+    {
+        return client_->set_bitrate(bitrate_kbps, disable_abr);
+    }
+
+    pf_result get_display_modes(pf_display_mode *out_modes, uint32_t max_modes, uint32_t &out_count,
+                                uint32_t &out_modified, uint32_t &out_orig_width,
+                                uint32_t &out_orig_height) const override
+    {
+        return client_->get_display_modes(out_modes, max_modes, out_count, out_modified, out_orig_width,
+                                          out_orig_height);
+    }
+
+    pf_result set_display_mode(uint32_t width, uint32_t height, uint32_t refresh_hz) override
+    {
+        return client_->set_display_mode(width, height, refresh_hz);
+    }
+
     pf_result send_clipboard_text(const char *utf8_text, size_t byte_len) override
     {
         return client_->send_clipboard_text(utf8_text, byte_len);
+    }
+
+    pf_result poll_clipboard_text(uint64_t last_serial, uint64_t &out_serial, char *out_utf8, size_t capacity,
+                                  size_t &out_byte_len) override
+    {
+        return client_->poll_clipboard_text(last_serial, out_serial, out_utf8, capacity, out_byte_len);
     }
 
     pf_result agent_send(uint32_t kind, const uint8_t *data, size_t size) override
@@ -1817,11 +2111,13 @@ private:
     bool host_failed_ = false;
     std::string host_error_;
 };
+#endif
 
 } // namespace
 
 pf_result create_session(const pf_session_config &config, std::unique_ptr<Session> &session, std::string &error)
 {
+#if defined(_WIN32)
     if (config.loopback != 0) {
         auto loopback = std::make_unique<LoopbackSession>();
         const pf_result result = loopback->init(config, error);
@@ -1831,6 +2127,12 @@ pf_result create_session(const pf_session_config &config, std::unique_ptr<Sessio
         session = std::move(loopback);
         return PF_OK;
     }
+#else
+    if (config.loopback != 0) {
+        error = "loopback mode is only supported on Windows";
+        return PF_ERR_UNSUPPORTED;
+    }
+#endif
 
     RemoteConnectParams params;
     const bool has_server = (config.server_address != nullptr && config.server_address[0] != '\0');
@@ -1870,7 +2172,14 @@ pf_result create_session(const pf_session_config &config, std::unique_ptr<Sessio
     params.disable_audio = (config.disable_audio != 0);
 
     auto remote = std::make_unique<RemoteSession>();
-    const pf_result result = remote->init(config.d3d11_device, std::move(params), error);
+#if defined(_WIN32)
+    void *platform_handle = config.d3d11_device;
+#elif defined(__ANDROID__)
+    void *platform_handle = config.native_window;
+#else
+    void *platform_handle = nullptr;
+#endif
+    const pf_result result = remote->init(platform_handle, std::move(params), error);
     if (result != PF_OK) {
         return result;
     }
@@ -1878,6 +2187,7 @@ pf_result create_session(const pf_session_config &config, std::unique_ptr<Sessio
     return PF_OK;
 }
 
+#if defined(_WIN32)
 pf_result can_decode_d3d11(void *d3d11_device, pf_codec codec, pf_chroma chroma)
 {
     if (d3d11_device == nullptr) {
@@ -1896,5 +2206,6 @@ pf_result can_decode_d3d11(void *d3d11_device, pf_codec codec, pf_chroma chroma)
     }
     return (mask & required_bits) != 0 ? PF_OK : PF_ERR_UNSUPPORTED;
 }
+#endif
 
 } // namespace pf

@@ -320,9 +320,10 @@ bool decode_and_read(Decoder &decoder, ID3D11Device *device, ID3D11DeviceContext
     if (frame.tag != tag) {
         error = "output is frame " + std::to_string(frame.tag) + ", not the one just fed";
     }
+    auto *texture = static_cast<ID3D11Texture2D *>(frame.texture);
     if (!decoder.staging) {
         D3D11_TEXTURE2D_DESC desc{};
-        frame.texture->GetDesc(&desc);
+        texture->GetDesc(&desc);
         desc.ArraySize = 1;
         desc.BindFlags = 0;
         desc.MiscFlags = 0;
@@ -333,7 +334,7 @@ bool decode_and_read(Decoder &decoder, ID3D11Device *device, ID3D11DeviceContext
             return false;
         }
     }
-    context->CopySubresourceRegion(decoder.staging.Get(), 0, 0, 0, 0, frame.texture, frame.array_index, nullptr);
+    context->CopySubresourceRegion(decoder.staging.Get(), 0, 0, 0, 0, texture, frame.array_index, nullptr);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context->Map(decoder.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
         error = "cannot map the staging texture";
@@ -498,8 +499,9 @@ bool decode_and_read_all_planes(HwDecoderBox &dec, ID3D11Device *device, ID3D11D
         error = "output is frame " + std::to_string(frame.tag) + ", not the one just fed";
     }
 
+    auto *texture = static_cast<ID3D11Texture2D *>(frame.texture);
     D3D11_TEXTURE2D_DESC src_desc{};
-    frame.texture->GetDesc(&src_desc);
+    texture->GetDesc(&src_desc);
     const uint32_t slices = (frame.format == PF_FRAME_FORMAT_D3D11_YUV444) ? 3u : 1u;
 
     if (dec.staging) {
@@ -524,7 +526,7 @@ bool decode_and_read_all_planes(HwDecoderBox &dec, ID3D11Device *device, ID3D11D
     }
 
     for (uint32_t s = 0; s < slices; ++s) {
-        context->CopySubresourceRegion(dec.staging.Get(), D3D11CalcSubresource(0, s, 1), 0, 0, 0, frame.texture,
+        context->CopySubresourceRegion(dec.staging.Get(), D3D11CalcSubresource(0, s, 1), 0, 0, 0, texture,
                                        D3D11CalcSubresource(0, frame.array_index + s, src_desc.MipLevels), nullptr);
     }
 

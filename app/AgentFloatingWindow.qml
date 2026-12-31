@@ -15,35 +15,57 @@ Window {
     signal openHistoryRequested()
     signal dismissRequested()
 
-    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+    // Owned by main window via transientParent: floats above embedded SDL WS_CHILD viewport without forcing global topmost over other apps.
+    flags: Qt.Tool | Qt.FramelessWindowHint
     color: "transparent"
 
     readonly property color barBg: darkMode ? "#E6161B24" : "#F5FCFEFF"
+    readonly property color goalBarBg: darkMode ? "#EE1E222B" : "#F7F4F8FD"
     readonly property color cardBg: darkMode ? "#EE1C222E" : "#FAFFFFFF"
     readonly property color borderColor: darkMode ? "#495064" : "#D9E3F1"
     readonly property color fgColor: darkMode ? "#FFFFFF" : "#293F59"
+    readonly property color aiColor: darkMode ? "#67E8F9" : "#0369A1"
     readonly property color secondaryColor: darkMode ? "#C8D3E4" : "#47607D"
     readonly property color mutedColor: darkMode ? "#8FA0B8" : "#64748B"
     readonly property color fieldBg: darkMode ? "#1D232E" : "#F4F8FE"
     readonly property color blueColor: darkMode ? "#0A84FF" : "#007AFF"
     readonly property color roseColor: "#FF375F"
     readonly property color emeraldColor: darkMode ? "#34D399" : "#059669"
-    readonly property color amberColor: "#F59E0B"
+    readonly property color amberColor: darkMode ? "#FBBF24" : "#B45309"
 
     // Active drawer: "" | "ink" | "api" | "activity"
     property string activeDrawer: ""
+    property bool editingGoal: false
     property bool userMoved: false
     property real wavePhase: 0
 
     readonly property int barWidth: Math.min(580, Math.max(380, (transientParent ? transientParent.width : 800) - 36))
     readonly property int barHeight: 54
+    readonly property int goalBarHeight: 38
+    readonly property string currentGoalText: (agent && agent.goalText !== undefined) ? String(agent.goalText) : ""
+    readonly property string currentGoalState: (agent && agent.goalState !== undefined) ? String(agent.goalState) : ""
+    readonly property bool showGoalBar: editingGoal || currentGoalText.length > 0
     readonly property bool showReplyCard: Boolean(agent && agent.replyText.length > 0 && activeDrawer === "")
     readonly property int topCardHeight: activeDrawer !== "" ? drawerCard.implicitHeight
                                         : (showReplyCard ? replyCard.implicitHeight : 0)
-    readonly property int gapHeight: topCardHeight > 0 ? 12 : 0
+    readonly property int topGapHeight: topCardHeight > 0 ? 10 : 0
+    readonly property int goalSectionHeight: showGoalBar ? (goalBarHeight + 8) : 0
+    property int lastWinHeight: barHeight
 
     width: barWidth
-    height: barHeight + topCardHeight + gapHeight
+    height: barHeight + goalSectionHeight + topCardHeight + topGapHeight
+
+    onShowGoalBarChanged: {
+        if (agent && agent.goalBarShown !== undefined) {
+            agent.goalBarShown = showGoalBar
+        }
+    }
+    Component.onCompleted: {
+        lastWinHeight = height
+        if (agent && agent.goalBarShown !== undefined) {
+            agent.goalBarShown = showGoalBar
+        }
+    }
 
     function repositionBottomCenter() {
         if (!transientParent || userMoved) return
@@ -84,6 +106,50 @@ Window {
         agent.sendText(t)
     }
 
+    function openGoalEditor(initialText) {
+        activeDrawer = ""
+        goalInput.text = initialText !== undefined ? initialText : currentGoalText
+        editingGoal = true
+        raise()
+        requestActivate()
+        Qt.callLater(function() {
+            goalInput.forceActiveFocus()
+            if (goalInput.text.length > 0) {
+                goalInput.selectAll()
+            }
+        })
+    }
+
+    function clearAndHideGoal() {
+        editingGoal = false
+        goalInput.text = ""
+        if (agent && typeof agent.clearGoal === "function") {
+            agent.clearGoal()
+        }
+    }
+
+    function commitGoalEdit(startImmediately) {
+        const cleaned = goalInput.text.trim()
+        editingGoal = false
+        if (!cleaned.length) {
+            clearAndHideGoal()
+            return
+        }
+        if (agent && typeof agent.setGoal === "function") {
+            agent.setGoal(cleaned, Boolean(startImmediately))
+        }
+    }
+
+    function handleGoalButtonClicked() {
+        if (!editingGoal && currentGoalText.length === 0) {
+            openGoalEditor("")
+        } else if (editingGoal && goalInput.text.trim().length === 0 && currentGoalText.length === 0) {
+            editingGoal = false
+        } else {
+            openGoalEditor(currentGoalText)
+        }
+    }
+
     property string quickDialect: "deepseek"
     property string quickAsrMode: "local"
 
@@ -121,8 +187,12 @@ Window {
     }
 
     onHeightChanged: {
+        const delta = height - lastWinHeight
+        lastWinHeight = height
         if (!userMoved && transientParent) {
             y = transientParent.y + Math.max(48, transientParent.height - height - 24)
+        } else if (userMoved && delta !== 0) {
+            y = Math.max(0, y - delta)
         }
     }
     onVisibleChanged: if (visible) repositionBottomCenter()
@@ -143,7 +213,13 @@ Window {
     Shortcut {
         sequence: "Escape"
         onActivated: {
-            if (win.activeDrawer !== "") {
+            if (win.editingGoal) {
+                if (goalInput.text.trim().length === 0) {
+                    win.clearAndHideGoal()
+                } else {
+                    win.editingGoal = false
+                }
+            } else if (win.activeDrawer !== "") {
                 win.activeDrawer = ""
             } else if (win.agent) {
                 win.agent.handleEscapeKey()
@@ -159,9 +235,61 @@ Window {
         onActivated: win.openSettingsRequested()
     }
 
+    Timer {
+        id: goalBlurTimer
+        interval: 120
+        repeat: false
+        onTriggered: {
+            if (!win.editingGoal || goalInput.activeFocus) return
+            const cleaned = goalInput.text.trim()
+            if (!cleaned.length) {
+                win.clearAndHideGoal()
+            } else if (cleaned !== win.currentGoalText) {
+                win.commitGoalEdit(win.currentGoalState === "running")
+            } else {
+                win.editingGoal = false
+            }
+        }
+    }
+
+    component TargetBullseyeIcon: Canvas {
+        id: targetCanvas
+        property color strokeColor: win.secondaryColor
+        implicitWidth: 16
+        implicitHeight: 16
+        onStrokeColorChanged: requestPaint()
+        onPaint: {
+            const ctx = getContext("2d")
+            ctx.reset()
+            ctx.strokeStyle = strokeColor
+            ctx.fillStyle = strokeColor
+            ctx.lineWidth = 1.35
+            ctx.lineCap = "round"
+            ctx.lineJoin = "round"
+            const cx = width * 0.5
+            const cy = height * 0.5
+            ctx.beginPath()
+            ctx.arc(cx, cy, 5.8, 0, Math.PI * 2)
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(cx, cy, 3.0, 0, Math.PI * 2)
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(cx, cy, 1.0, 0, Math.PI * 2)
+            ctx.fill()
+            ctx.beginPath()
+            ctx.moveTo(cx + 2.4, cy - 2.4)
+            ctx.lineTo(cx + 6.0, cy - 6.0)
+            ctx.moveTo(cx + 3.6, cy - 6.0)
+            ctx.lineTo(cx + 6.0, cy - 6.0)
+            ctx.lineTo(cx + 6.0, cy - 3.6)
+            ctx.stroke()
+        }
+    }
+
     Column {
         anchors.fill: parent
-        spacing: win.gapHeight
+        spacing: 0
 
         // 1. Drawer card (Ink / API Quick / Activity)
         Rectangle {
@@ -435,57 +563,341 @@ Window {
             }
         }
 
+        Item {
+            visible: win.activeDrawer !== ""
+            width: 1
+            height: 10
+        }
+
         // 2. Reply Card (when no drawer open and replyText non-empty)
         Rectangle {
             id: replyCard
             visible: win.showReplyCard
             width: win.barWidth
-            implicitHeight: Math.min(260, replyCol.implicitHeight + 26)
-            radius: 20
+            implicitHeight: Math.min(260, replyRow.implicitHeight + 22)
+            radius: 18
             color: win.cardBg
             border.width: 1
-            border.color: (win.agent && win.agent.replyWarning) ? win.amberColor : win.borderColor
+            readonly property string effectiveRole: (win.agent && win.agent.replyRole !== undefined && String(win.agent.replyRole).length > 0)
+                                                    ? String(win.agent.replyRole)
+                                                    : ((win.agent && win.agent.replyWarning) ? "warning"
+                                                       : ((win.agent && win.agent.replyVoice) ? "user" : "ai"))
+            readonly property color roleInk: effectiveRole === "warning" ? win.amberColor
+                                           : (effectiveRole === "user" ? win.fgColor : win.aiColor)
+            readonly property string rolePrefix: effectiveRole === "warning" ? "⚠ "
+                                               : (effectiveRole === "user" ? qsTr("你说：") : "✦ AI：")
+            border.color: effectiveRole === "warning" ? win.amberColor : win.borderColor
 
-            ColumnLayout {
-                id: replyCol
+            property int seenSeq: -1
+            readonly property int currentSeq: (win.agent && win.agent.replySeq !== undefined) ? win.agent.replySeq : 0
+            onCurrentSeqChanged: {
+                if (visible && currentSeq !== seenSeq) {
+                    seenSeq = currentSeq
+                    replyFadeAnim.restart()
+                }
+            }
+            onVisibleChanged: if (visible) replyFadeAnim.restart()
+            NumberAnimation {
+                id: replyFadeAnim
+                target: replyCard
+                property: "opacity"
+                from: 0.35
+                to: 1.0
+                duration: 160
+                easing.type: Easing.OutCubic
+            }
+
+            RowLayout {
+                id: replyRow
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
-                anchors.margins: 14
-                spacing: 6
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label {
-                        text: (win.agent && win.agent.replyWarning) ? qsTr("提示")
-                            : (win.agent && win.agent.replyVoice) ? qsTr("实时语音")
-                            : "MiniSkydive"
-                        color: (win.agent && win.agent.replyWarning) ? win.amberColor : win.blueColor
-                        font.pixelSize: 12
-                        font.weight: Font.DemiBold
-                    }
-                    Item { Layout.fillWidth: true }
-                    ToolButton {
-                        text: "✕"
-                        font.pixelSize: 11
-                        onClicked: if (win.agent) win.agent.clearReply()
-                    }
-                }
+                anchors.leftMargin: 15
+                anchors.rightMargin: 10
+                anchors.topMargin: 11
+                spacing: 8
+
                 ScrollView {
                     Layout.fillWidth: true
-                    Layout.maximumHeight: 190
+                    Layout.maximumHeight: 200
                     clip: true
                     TextArea {
+                        objectName: "agentReplyTextArea"
                         readOnly: true
                         wrapMode: TextArea.Wrap
-                        text: win.agent ? win.agent.replyText : ""
-                        color: win.fgColor
+                        text: win.agent && win.agent.replyText.length > 0 ? (replyCard.rolePrefix + win.agent.replyText) : ""
+                        color: replyCard.roleInk
                         font.pixelSize: 14
                         selectByMouse: true
                         background: null
                         padding: 0
                     }
                 }
+                ToolButton {
+                    Layout.alignment: Qt.AlignTop
+                    implicitWidth: 24
+                    implicitHeight: 24
+                    text: "✕"
+                    font.pixelSize: 11
+                    onClicked: if (win.agent) win.agent.clearReply()
+                }
             }
+        }
+
+        Item {
+            visible: win.showReplyCard
+            width: 1
+            height: 10
+        }
+
+        // 2.5 Slim Goal Bar (hidden completely when no goal is set and not editing)
+        Rectangle {
+            id: goalBar
+            objectName: "agentGoalBar"
+            visible: win.showGoalBar
+            width: win.barWidth
+            height: win.goalBarHeight
+            radius: 11
+            color: win.goalBarBg
+            border.width: 1
+            border.color: win.editingGoal ? win.blueColor : win.borderColor
+
+            onVisibleChanged: if (visible) goalBarFade.restart()
+            NumberAnimation {
+                id: goalBarFade
+                target: goalBar
+                property: "opacity"
+                from: 0.3
+                to: 1.0
+                duration: 140
+                easing.type: Easing.OutCubic
+            }
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 8
+                spacing: 8
+
+                TargetBullseyeIcon {
+                    Layout.alignment: Qt.AlignVCenter
+                    strokeColor: (!win.editingGoal && win.currentGoalState === "running") ? win.aiColor
+                               : ((!win.editingGoal && win.currentGoalState === "done") ? win.emeraldColor : win.mutedColor)
+                }
+
+                Label {
+                    id: goalStatusLbl
+                    objectName: "agentGoalStatusLabel"
+                    visible: !win.editingGoal
+                    Layout.alignment: Qt.AlignVCenter
+                    text: win.currentGoalState === "running" ? qsTr("进行的目标")
+                        : (win.currentGoalState === "done" ? qsTr("完成的目标") : qsTr("暂停的目标"))
+                    color: win.currentGoalState === "running" ? win.aiColor
+                         : (win.currentGoalState === "done" ? win.emeraldColor : win.secondaryColor)
+                    font.pixelSize: 12
+                    font.weight: Font.Medium
+                }
+
+                Item {
+                    visible: !win.editingGoal
+                    Layout.fillWidth: true
+                    implicitHeight: 28
+                    Label {
+                        id: goalTextLbl
+                        objectName: "agentGoalTextLabel"
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: win.currentGoalText
+                        color: win.fgColor
+                        font.pixelSize: 13
+                        elide: Text.ElideRight
+                    }
+                    MouseArea {
+                        id: goalTextMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.IBeamCursor
+                        onClicked: win.openGoalEditor(win.currentGoalText)
+                    }
+                    ToolTip.visible: goalTextMa.containsMouse && goalTextLbl.truncated
+                    ToolTip.delay: 400
+                    ToolTip.text: win.currentGoalText
+                }
+
+                TextField {
+                    id: goalInput
+                    objectName: "agentGoalInput"
+                    visible: win.editingGoal
+                    Layout.fillWidth: true
+                    implicitHeight: 30
+                    font.pixelSize: 13
+                    color: win.fgColor
+                    placeholderTextColor: win.mutedColor
+                    placeholderText: qsTr("输入目标，回车开始…")
+                    background: null
+                    padding: 0
+                    selectByMouse: true
+                    onAccepted: win.commitGoalEdit(true)
+                    onActiveFocusChanged: {
+                        if (win.editingGoal && !activeFocus) {
+                            goalBlurTimer.restart()
+                        }
+                    }
+                    Keys.onPressed: event => {
+                        if ((event.key === Qt.Key_Backspace || event.key === Qt.Key_Delete) && goalInput.text.length === 0) {
+                            event.accepted = true
+                            win.clearAndHideGoal()
+                        }
+                    }
+                }
+
+                // Edit button (monochrome pen-in-box)
+                Rectangle {
+                    objectName: "agentGoalEditBtn"
+                    visible: !win.editingGoal
+                    implicitWidth: 26
+                    implicitHeight: 26
+                    radius: 6
+                    color: editMa.containsMouse ? Qt.alpha(win.fgColor, 0.10) : "transparent"
+                    Canvas {
+                        anchors.centerIn: parent
+                        width: 14; height: 14
+                        property color pen: editMa.containsMouse ? win.fgColor : win.mutedColor
+                        onPenChanged: requestPaint()
+                        onPaint: {
+                            const ctx = getContext("2d")
+                            ctx.reset()
+                            ctx.strokeStyle = pen
+                            ctx.lineWidth = 1.3
+                            ctx.lineCap = "round"
+                            ctx.lineJoin = "round"
+                            ctx.beginPath()
+                            ctx.moveTo(6.5, 2.5); ctx.lineTo(2.8, 2.5); ctx.lineTo(2.8, 11.5); ctx.lineTo(11.5, 11.5); ctx.lineTo(11.5, 7.8)
+                            ctx.stroke()
+                            ctx.beginPath()
+                            ctx.moveTo(10.8, 2.0); ctx.lineTo(12.2, 3.4); ctx.lineTo(7.4, 8.2); ctx.lineTo(5.5, 8.6); ctx.lineTo(5.9, 6.7); ctx.closePath()
+                            ctx.stroke()
+                        }
+                    }
+                    MouseArea {
+                        id: editMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: win.openGoalEditor(win.currentGoalText)
+                    }
+                    ToolTip.visible: editMa.containsMouse
+                    ToolTip.delay: 450
+                    ToolTip.text: qsTr("编辑目标")
+                }
+
+                // Delete button (monochrome trash bin)
+                Rectangle {
+                    objectName: "agentGoalDeleteBtn"
+                    implicitWidth: 26
+                    implicitHeight: 26
+                    radius: 6
+                    color: delMa.containsMouse ? Qt.alpha(win.roseColor, 0.14) : "transparent"
+                    Canvas {
+                        anchors.centerIn: parent
+                        width: 14; height: 14
+                        property color pen: delMa.containsMouse ? win.roseColor : win.mutedColor
+                        onPenChanged: requestPaint()
+                        onPaint: {
+                            const ctx = getContext("2d")
+                            ctx.reset()
+                            ctx.strokeStyle = pen
+                            ctx.lineWidth = 1.3
+                            ctx.lineCap = "round"
+                            ctx.lineJoin = "round"
+                            ctx.beginPath()
+                            ctx.moveTo(2.4, 3.8); ctx.lineTo(11.6, 3.8)
+                            ctx.moveTo(5.2, 3.8); ctx.lineTo(5.2, 2.4); ctx.lineTo(8.8, 2.4); ctx.lineTo(8.8, 3.8)
+                            ctx.moveTo(3.8, 3.8); ctx.lineTo(4.4, 11.6); ctx.lineTo(9.6, 11.6); ctx.lineTo(10.2, 3.8)
+                            ctx.moveTo(6.0, 6.2); ctx.lineTo(6.0, 9.5)
+                            ctx.moveTo(8.0, 6.2); ctx.lineTo(8.0, 9.5)
+                            ctx.stroke()
+                        }
+                    }
+                    MouseArea {
+                        id: delMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            goalBlurTimer.stop()
+                            win.clearAndHideGoal()
+                        }
+                    }
+                    ToolTip.visible: delMa.containsMouse
+                    ToolTip.delay: 450
+                    ToolTip.text: qsTr("删除目标")
+                }
+
+                // Play / Pause circle button
+                Rectangle {
+                    objectName: "agentGoalToggleBtn"
+                    implicitWidth: 26
+                    implicitHeight: 26
+                    radius: 6
+                    readonly property bool isRunningNow: !win.editingGoal && win.currentGoalState === "running"
+                    color: togMa.containsMouse ? Qt.alpha(win.fgColor, 0.10) : "transparent"
+                    Canvas {
+                        id: togCanvas
+                        anchors.centerIn: parent
+                        width: 15; height: 15
+                        property bool showPause: parent.isRunningNow
+                        property color pen: togMa.containsMouse ? win.fgColor : (parent.isRunningNow ? win.aiColor : win.mutedColor)
+                        onShowPauseChanged: requestPaint()
+                        onPenChanged: requestPaint()
+                        onPaint: {
+                            const ctx = getContext("2d")
+                            ctx.reset()
+                            ctx.strokeStyle = pen
+                            ctx.fillStyle = pen
+                            ctx.lineWidth = 1.3
+                            ctx.lineCap = "round"
+                            ctx.beginPath()
+                            ctx.arc(7.5, 7.5, 5.8, 0, Math.PI * 2)
+                            ctx.stroke()
+                            if (showPause) {
+                                ctx.beginPath()
+                                ctx.moveTo(6.1, 5.2); ctx.lineTo(6.1, 9.8)
+                                ctx.moveTo(8.9, 5.2); ctx.lineTo(8.9, 9.8)
+                                ctx.stroke()
+                            } else {
+                                ctx.beginPath()
+                                ctx.moveTo(6.2, 5.0); ctx.lineTo(10.3, 7.5); ctx.lineTo(6.2, 10.0); ctx.closePath()
+                                ctx.fill()
+                            }
+                        }
+                    }
+                    MouseArea {
+                        id: togMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            goalBlurTimer.stop()
+                            if (win.editingGoal) {
+                                win.commitGoalEdit(true)
+                            } else if (win.agent && typeof win.agent.toggleGoalRunning === "function") {
+                                win.agent.toggleGoalRunning()
+                            }
+                        }
+                    }
+                    ToolTip.visible: togMa.containsMouse
+                    ToolTip.delay: 450
+                    ToolTip.text: parent.isRunningNow ? qsTr("暂停目标") : qsTr("开始 / 继续目标")
+                }
+            }
+        }
+
+        Item {
+            visible: win.showGoalBar
+            width: 1
+            height: 8
         }
 
         // 3. Main Floating Companion Pill Bar (exact upstream layout!)
@@ -643,6 +1055,27 @@ Window {
                     ToolTip.visible: ma.containsMouse && win.activeDrawer === ""
                     ToolTip.delay: 450
                     ToolTip.text: tip
+                }
+
+                Rectangle {
+                    objectName: "agentToolGoal"
+                    implicitWidth: 30; implicitHeight: 30; radius: 15
+                    readonly property bool active: win.showGoalBar
+                    color: active ? Qt.alpha(win.blueColor, 0.22) : (goalBtnMa.containsMouse ? Qt.alpha(win.fgColor, 0.10) : "transparent")
+                    TargetBullseyeIcon {
+                        anchors.centerIn: parent
+                        strokeColor: parent.active ? win.blueColor : win.secondaryColor
+                    }
+                    MouseArea {
+                        id: goalBtnMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: win.handleGoalButtonClicked()
+                    }
+                    ToolTip.visible: goalBtnMa.containsMouse && win.activeDrawer === ""
+                    ToolTip.delay: 450
+                    ToolTip.text: qsTr("持续目标")
                 }
 
                 ToolBtn {

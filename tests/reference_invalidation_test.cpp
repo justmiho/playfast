@@ -363,8 +363,9 @@ struct DecoderProbe {
             return false;
         }
 
+        auto *texture = static_cast<ID3D11Texture2D *>(frame.texture);
         D3D11_TEXTURE2D_DESC desc{};
-        frame.texture->GetDesc(&desc);
+        texture->GetDesc(&desc);
         if (desc.Format != DXGI_FORMAT_NV12) {
             error = "decoded texture is not NV12";
             return false;
@@ -386,7 +387,7 @@ struct DecoderProbe {
             staging_height = desc.Height;
         }
 
-        context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, frame.texture, frame.array_index, nullptr);
+        context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture, frame.array_index, nullptr);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         const HRESULT hr = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
         if (FAILED(hr)) {

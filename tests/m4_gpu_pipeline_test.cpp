@@ -132,8 +132,9 @@ public:
             error = "decoded texture is null";
             return false;
         }
+        auto *texture = static_cast<ID3D11Texture2D *>(frame.texture);
         D3D11_TEXTURE2D_DESC td{};
-        frame.texture->GetDesc(&td);
+        texture->GetDesc(&td);
 
         D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
         vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
@@ -148,21 +149,21 @@ public:
         if (frame.format == PF_FRAME_FORMAT_D3D11_NV12) {
             vd.Texture2DArray.ArraySize = 1;
             vd.Format = DXGI_FORMAT_R8_UNORM;
-            hr = device_->CreateShaderResourceView(frame.texture, &vd, &srv0);
+            hr = device_->CreateShaderResourceView(texture, &vd, &srv0);
             if (SUCCEEDED(hr)) {
                 vd.Format = DXGI_FORMAT_R8G8_UNORM;
-                hr = device_->CreateShaderResourceView(frame.texture, &vd, &srv1);
+                hr = device_->CreateShaderResourceView(texture, &vd, &srv1);
             }
             ps = ps_nv12_.Get();
         } else if (frame.format == PF_FRAME_FORMAT_D3D11_YUV444) {
             vd.Texture2DArray.ArraySize = 3;
             vd.Format = DXGI_FORMAT_R8_UNORM;
-            hr = device_->CreateShaderResourceView(frame.texture, &vd, &srv0);
+            hr = device_->CreateShaderResourceView(texture, &vd, &srv0);
             ps = ps_yuv444_.Get();
         } else if (frame.format == PF_FRAME_FORMAT_D3D11_AYUV) {
             vd.Texture2DArray.ArraySize = 1;
             vd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            hr = device_->CreateShaderResourceView(frame.texture, &vd, &srv0);
+            hr = device_->CreateShaderResourceView(texture, &vd, &srv0);
             ps = ps_ayuv_.Get();
         } else {
             error = "unknown pf_frame_format";
@@ -276,8 +277,9 @@ double compute_rgb_psnr_rect(const std::vector<uint8_t> &a_bgra, const std::vect
 bool read_raw_decoded_planes(ID3D11Device *device, ID3D11DeviceContext *context, const pf::DecodedFrame &frame,
                              std::vector<uint8_t> &out)
 {
+    auto *texture = static_cast<ID3D11Texture2D *>(frame.texture);
     D3D11_TEXTURE2D_DESC td{};
-    frame.texture->GetDesc(&td);
+    texture->GetDesc(&td);
     const uint32_t slices = (frame.format == PF_FRAME_FORMAT_D3D11_YUV444) ? 3u : 1u;
 
     D3D11_TEXTURE2D_DESC sd = td;
@@ -291,7 +293,7 @@ bool read_raw_decoded_planes(ID3D11Device *device, ID3D11DeviceContext *context,
         return false;
     }
     for (uint32_t s = 0; s < slices; ++s) {
-        context->CopySubresourceRegion(staging.Get(), D3D11CalcSubresource(0, s, 1), 0, 0, 0, frame.texture,
+        context->CopySubresourceRegion(staging.Get(), D3D11CalcSubresource(0, s, 1), 0, 0, 0, texture,
                                        D3D11CalcSubresource(0, frame.array_index + s, td.MipLevels), nullptr);
     }
 

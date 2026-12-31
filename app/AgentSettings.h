@@ -29,6 +29,11 @@ public:
     bool routeRepliesToCaptions = true;
     bool ttsEnabled = false;
 
+    int maxStepsPerTask = 160;
+    int clickHoverMs = 30;
+    int clickHoldMs = 45;
+    bool remoteEscStop = false;
+
     void load(QSettings &settings);
     void save(QSettings &settings) const;
 

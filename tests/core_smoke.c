@@ -113,6 +113,15 @@ int main(void)
     CHECK(pf_session_poll_cursor(NULL, 0u, &cursor, NULL, 0u) == PF_ERR_INVALID_ARGUMENT);
     CHECK(pf_session_poll_cursor(NULL, 0u, NULL, NULL, 0u) == PF_ERR_INVALID_ARGUMENT);
     CHECK(cursor.relative_mode == 0u);
+    {
+        uint64_t clip_serial = 0;
+        size_t clip_len = 0;
+        char clip_buf[8] = {0};
+        CHECK(pf_session_set_native_window(NULL, NULL) == PF_ERR_INVALID_ARGUMENT);
+        CHECK(pf_session_poll_clipboard_text(NULL, 0u, &clip_serial, clip_buf, sizeof(clip_buf), &clip_len)
+              == PF_ERR_INVALID_ARGUMENT);
+    }
+    _Static_assert(PF_FRAME_FORMAT_ANDROID_SURFACE == 4, "android surface frame format must be 4");
     _Static_assert(PF_DEFAULT_LOCAL_INPUT_HOLD_MS == 5000u, "default local input hold must be 5000ms");
     _Static_assert(PF_MAX_CURSOR_DIMENSION == 256u, "max cursor dimension must be 256");
     _Static_assert(PF_INPUT_BLOCK_LOCAL_USER != PF_INPUT_BLOCK_NONE, "local user block reason must be distinct");

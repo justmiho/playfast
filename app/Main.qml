@@ -32,6 +32,7 @@ ApplicationWindow {
     property bool quitting: false
     property bool closeRemoteConfirmOpen: false
     readonly property bool isRemotePage: !root.settingsOpen && root.activeTab === "remote" && launcher.hasActiveSession
+    readonly property bool windowMinimized: root.visibility === Window.Minimized || windowChrome.minimized
     readonly property bool agentBarOpen: Boolean(launcher.agent && launcher.agent.barVisible)
     readonly property bool remoteFullscreen: root.isRemotePage
         && (root.visibility === Window.FullScreen || windowChrome.fullscreen)
@@ -208,8 +209,8 @@ ApplicationWindow {
     }
 
     function bringToFront() {
-        if (root.visibility === Window.Minimized)
-            root.showNormal()
+        if (root.windowMinimized)
+            windowChrome.restoreFromMinimized()
         root.show()
         root.raise()
         root.requestActivate()
@@ -261,6 +262,7 @@ ApplicationWindow {
         trackFullscreenTopEdge: root.remoteFullscreen && !launcher.remoteMouseLocked
         fullscreenOverlayWindow: fullscreenToolbarLoader.item
         onMaximizedChanged: Qt.callLater(remoteViewport.syncRect)
+        onMinimizedChanged: Qt.callLater(remoteViewport.syncRect)
         onFullscreenChanged: Qt.callLater(remoteViewport.syncRect)
     }
 
@@ -284,6 +286,14 @@ ApplicationWindow {
         }
         onToggleFullscreenRequested: root.toggleRemoteFullscreen()
         onOpenAgentRequested: root.toggleAgentBar()
+        onQuitRequested: {
+            root.quitting = true
+            root.closeRemoteConfirmOpen = false
+            root.closeRemoteToolbarPopups()
+            root.closeFullscreenToolbarPopups()
+            root.hideFullscreenToolbarWindow()
+            Qt.quit()
+        }
         onRemoteSessionChanged: {
             if (launcher.remoteMouseLocked && root.fullscreenToolbarShown) {
                 root.closeFullscreenToolbarPopups()
@@ -539,7 +549,7 @@ ApplicationWindow {
                 transientParent: root
                 agent: launcher.agent
                 darkMode: root.isDarkMode
-                visible: true
+                visible: root.visible && !root.windowMinimized
                 onClosing: root.agentHistoryOpen = false
             }
         }
@@ -594,7 +604,7 @@ ApplicationWindow {
         target: launcher
         property: "remoteViewportVisible"
         value: root.visible
-            && root.visibility !== Window.Minimized
+            && !root.windowMinimized
             && !root.settingsOpen
             && root.activeTab === "remote"
             && launcher.hasActiveSession

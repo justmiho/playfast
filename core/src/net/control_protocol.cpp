@@ -876,6 +876,123 @@ bool decode_set_view_size(const uint8_t *payload, size_t len, SetViewSizeMsg &ou
     return true;
 }
 
+std::vector<uint8_t> encode_set_bitrate(const SetBitrateMsg &msg)
+{
+    std::vector<uint8_t> p;
+    p.reserve(5);
+    write_u32(p, msg.bitrate_kbps);
+    p.push_back(msg.disable_abr ? 1u : 0u);
+    return wrap_frame(ControlMessageType::set_bitrate, p);
+}
+
+bool decode_set_bitrate(const uint8_t *payload, size_t len, SetBitrateMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t flags = 0;
+    if (!r.read_u32(out.bitrate_kbps) || !r.read_u8(flags) || !r.at_end()) {
+        out = {};
+        return false;
+    }
+    if (flags > 1u) {
+        out = {};
+        return false;
+    }
+    if (out.bitrate_kbps != 0
+        && (out.bitrate_kbps < PF_MIN_BITRATE_KBPS || out.bitrate_kbps > PF_MAX_BITRATE_KBPS)) {
+        out = {};
+        return false;
+    }
+    out.disable_abr = (flags != 0);
+    return true;
+}
+
+std::vector<uint8_t> encode_display_modes(const DisplayModesMsg &msg)
+{
+    const size_t count = std::min(msg.modes.size(), kMaxDisplayModeCount);
+    std::vector<uint8_t> p;
+    p.reserve(27 + count * 12);
+    write_u32(p, msg.display_index);
+    write_u32(p, msg.current_width);
+    write_u32(p, msg.current_height);
+    write_u32(p, msg.current_refresh_hz);
+    write_u32(p, msg.original_width);
+    write_u32(p, msg.original_height);
+    p.push_back(msg.modified ? 1u : 0u);
+    write_u16(p, static_cast<uint16_t>(count));
+    for (size_t i = 0; i < count; ++i) {
+        write_u32(p, msg.modes[i].width);
+        write_u32(p, msg.modes[i].height);
+        write_u32(p, msg.modes[i].refresh_hz);
+    }
+    return wrap_frame(ControlMessageType::display_modes, p);
+}
+
+bool decode_display_modes(const uint8_t *payload, size_t len, DisplayModesMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t modified = 0;
+    uint16_t count = 0;
+    if (!r.read_u32(out.display_index) || !r.read_u32(out.current_width) || !r.read_u32(out.current_height)
+        || !r.read_u32(out.current_refresh_hz) || !r.read_u32(out.original_width) || !r.read_u32(out.original_height)
+        || !r.read_u8(modified) || !r.read_u16(count)) {
+        out = {};
+        return false;
+    }
+    if (modified > 1u || count > kMaxDisplayModeCount) {
+        out = {};
+        return false;
+    }
+    out.modified = (modified != 0);
+    out.modes.reserve(count);
+    for (uint16_t i = 0; i < count; ++i) {
+        DisplayModeItem item{};
+        if (!r.read_u32(item.width) || !r.read_u32(item.height) || !r.read_u32(item.refresh_hz)) {
+            out = {};
+            return false;
+        }
+        if (item.width == 0 || item.height == 0) {
+            out = {};
+            return false;
+        }
+        out.modes.push_back(item);
+    }
+    if (!r.at_end()) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+std::vector<uint8_t> encode_set_display_mode(const SetDisplayModeMsg &msg)
+{
+    if ((msg.width == 0) != (msg.height == 0)) {
+        return {};
+    }
+    std::vector<uint8_t> p;
+    p.reserve(12);
+    write_u32(p, msg.width);
+    write_u32(p, msg.height);
+    write_u32(p, msg.refresh_hz);
+    return wrap_frame(ControlMessageType::set_display_mode, p);
+}
+
+bool decode_set_display_mode(const uint8_t *payload, size_t len, SetDisplayModeMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    if (!r.read_u32(out.width) || !r.read_u32(out.height) || !r.read_u32(out.refresh_hz) || !r.at_end()) {
+        out = {};
+        return false;
+    }
+    if ((out.width == 0) != (out.height == 0)) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
 std::vector<uint8_t> encode_agent_session(const uint8_t *payload, size_t len)
 {
     if (payload == nullptr || len == 0 || len > kMaxControlPayload) {

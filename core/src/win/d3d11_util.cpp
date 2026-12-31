@@ -1,5 +1,7 @@
 #include "d3d11_util.h"
 
+#include "../session.h"
+
 #include <timeapi.h>
 
 #include <cstdio>
@@ -47,9 +49,7 @@ int64_t qpc_to_us(int64_t qpc_ticks)
 
 int64_t now_us()
 {
-    LARGE_INTEGER value{};
-    QueryPerformanceCounter(&value);
-    return qpc_to_us(value.QuadPart);
+    return pf::clock_now_us();
 }
 
 HighResolutionTimer::HighResolutionTimer() : active_(timeBeginPeriod(1) == TIMERR_NOERROR) {}

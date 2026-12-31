@@ -1,79 +1,58 @@
 #include "DeviceHistory.h"
 #include "CredentialBlob.h"
 
-#include <QRegularExpression>
 #include <QSettings>
-#include <QUrl>
 
 namespace {
-constexpr int maxDevices = 32;
 const QString settingsKey = QStringLiteral("history/devicesV1");
-
-bool validFingerprint(const QString &fingerprint)
-{
-    static const QRegularExpression pattern(QStringLiteral("\\A[0-9a-f]{64}\\z"));
-    return pattern.match(fingerprint).hasMatch();
-}
-
-QString sanitizeHostName(const QString &raw)
-{
-    QString cleaned;
-    cleaned.reserve(raw.size());
-    for (const QChar ch : raw) {
-        if (!ch.isNull() && ch.unicode() >= 0x20 && ch.unicode() != 0x7F) {
-            cleaned.append(ch);
-        }
-    }
-    cleaned = cleaned.trimmed();
-    if (cleaned.size() > 128) {
-        cleaned.truncate(128);
-    }
-    return cleaned;
-}
 
 QByteArray pairingContext(const QString &id, const QString &fingerprint)
 {
     return (QStringLiteral("playfast/") + id + '/' + fingerprint).toLatin1();
 }
+
+void syncRecordToStore(pf::client::DeviceHistoryStore &store, const QList<DeviceHistory::Device> &devices)
+{
+    store.clear();
+    for (qsizetype i = devices.size() - 1; i >= 0; --i) {
+        const auto &d = devices[i];
+        pf::client::SavedDeviceRecord rec;
+        rec.device_id = d.id.toStdString();
+        rec.host_name = d.hostName.toStdString();
+        rec.platform = d.platform.toStdString();
+        rec.cert_fingerprint = d.fingerprint.toStdString();
+        rec.last_connected_epoch_ms = d.lastConnected.isValid() ? d.lastConnected.toMSecsSinceEpoch() : 0;
+        rec.preferred_codec = d.preferredCodec.toStdString();
+        rec.preferred_chroma_444 = d.preferredChroma444;
+        rec.last_direct_address = d.lastDirectAddress.toStdString();
+        store.upsert_confirmed(rec, false);
+    }
+}
+}
+
+void DeviceHistory::syncStore()
+{
+    syncRecordToStore(m_store, m_devices);
 }
 
 bool DeviceHistory::validId(const QString &id)
 {
-    static const QRegularExpression pattern(QStringLiteral("\\A(?!0+\\z)[0-9]{9,32}\\z"));
-    return pattern.match(id).hasMatch();
+    return pf::client::is_valid_device_id_strict(id.toStdString());
 }
 
 bool DeviceHistory::validCode(const QString &code)
 {
-    static const QRegularExpression pattern(QStringLiteral("\\A[0-9A-Za-z]{8}\\z"));
-    return pattern.match(code).hasMatch();
+    return pf::client::is_valid_access_code(code.toStdString());
 }
 
 QString DeviceHistory::normalizePlatform(const QString &raw)
 {
-    const QString lower = raw.trimmed().toLower();
-    if (lower == QStringLiteral("windows") || lower == QStringLiteral("win") || lower == QStringLiteral("win32"))
-        return QStringLiteral("windows");
-    if (lower == QStringLiteral("macos") || lower == QStringLiteral("mac") || lower == QStringLiteral("osx")
-        || lower == QStringLiteral("darwin"))
-        return QStringLiteral("macos");
-    if (lower == QStringLiteral("android"))
-        return QStringLiteral("android");
-    if (lower == QStringLiteral("ios") || lower == QStringLiteral("ipados") || lower == QStringLiteral("iphoneos"))
-        return QStringLiteral("ios");
-    return {};
+    return QString::fromStdString(pf::client::normalize_platform(raw.toStdString(), ""));
 }
 
 QString DeviceHistory::normalizeCodec(const QString &raw)
 {
-    const QString lower = raw.trimmed().toLower();
-    if (lower == QStringLiteral("h264") || lower == QStringLiteral("h.264") || lower == QStringLiteral("avc"))
-        return QStringLiteral("h264");
-    if (lower == QStringLiteral("hevc") || lower == QStringLiteral("h265") || lower == QStringLiteral("h.265"))
-        return QStringLiteral("hevc");
-    if (lower == QStringLiteral("av1"))
-        return QStringLiteral("av1");
-    return {};
+    return QString::fromStdString(pf::client::normalize_codec_name(raw.toStdString()));
 }
 
 QString DeviceHistory::Device::pairingCode() const
@@ -86,21 +65,18 @@ QString DeviceHistory::Device::pairingCode() const
 
 bool DeviceHistory::confirm(const QString &expectedId, const QString &code, const QByteArray &event, const QString &expectedFingerprint)
 {
-    const auto parts = event.trimmed().split(' ');
-    if (parts.size() < 3 || parts.size() > 5 || parts[0] != "PF_AUTHENTICATED" || !validId(expectedId)
-        || parts[1] != expectedId.toLatin1() || !validCode(code))
+    const auto peer = pf::client::parse_authenticated_event(std::string_view(event.constData(), static_cast<size_t>(event.size())));
+    if (!peer || !validId(expectedId) || QString::fromStdString(peer->device_id) != expectedId || !validCode(code))
         return false;
-    const QString fingerprint = QString::fromLatin1(parts[2]);
-    if (!validFingerprint(fingerprint) || (!expectedFingerprint.isEmpty() && fingerprint != expectedFingerprint))
+    const QString fingerprint = QString::fromStdString(peer->cert_fingerprint);
+    if (!expectedFingerprint.isEmpty() && fingerprint != expectedFingerprint)
         return false;
-    QString hostName = (parts.size() >= 4 && parts[3] != "-")
-        ? sanitizeHostName(QUrl::fromPercentEncoding(parts[3]))
-        : QString();
-    QString platform = parts.size() == 5
-        ? normalizePlatform(QUrl::fromPercentEncoding(parts[4]))
-        : QString();
+
+    QString hostName = QString::fromStdString(peer->host_name);
+    QString platform = QString::fromStdString(peer->platform);
     QString preferredCodec;
     bool preferredChroma444 = false;
+    QString lastDirectAddress;
     if (const auto *existing = find(expectedId); existing && existing->fingerprint == fingerprint) {
         if (hostName.isEmpty())
             hostName = existing->hostName;
@@ -108,13 +84,16 @@ bool DeviceHistory::confirm(const QString &expectedId, const QString &code, cons
             platform = existing->platform;
         preferredCodec = existing->preferredCodec;
         preferredChroma444 = existing->preferredChroma444;
+        lastDirectAddress = existing->lastDirectAddress;
     }
+
     m_devices.removeIf([&](const Device &device) { return device.id == expectedId; });
     const auto secret = credentialBlob(code.toLatin1(), pairingContext(expectedId, fingerprint), true);
     m_devices.prepend({expectedId, hostName, platform, fingerprint, QDateTime::currentDateTimeUtc(), secret,
-                       secret.isEmpty() ? code : QString(), preferredCodec, preferredChroma444});
-    if (m_devices.size() > maxDevices)
+                       secret.isEmpty() ? code : QString(), preferredCodec, preferredChroma444, lastDirectAddress});
+    if (m_devices.size() > static_cast<qsizetype>(pf::client::kMaxSavedDevices))
         m_devices.removeLast();
+    syncStore();
     return true;
 }
 
@@ -129,6 +108,24 @@ bool DeviceHistory::setPreferredFormat(const QString &id, const QString &codec, 
                 return false;
             device.preferredCodec = normalized;
             device.preferredChroma444 = chroma444;
+            syncStore();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DeviceHistory::setDirectAddress(const QString &id, const QString &directAddress)
+{
+    const QString clean = directAddress.trimmed();
+    if (!pf::client::is_valid_direct_ip_target(clean.toStdString()))
+        return false;
+    for (Device &device : m_devices) {
+        if (device.id == id) {
+            if (device.lastDirectAddress == clean)
+                return false;
+            device.lastDirectAddress = clean;
+            syncStore();
             return true;
         }
     }
@@ -149,7 +146,11 @@ bool DeviceHistory::invalidateCode(const QString &id, const QString &fingerprint
 
 bool DeviceHistory::remove(const QString &id)
 {
-    return m_devices.removeIf([&](const Device &device) { return device.id == id; }) > 0;
+    const bool removed = m_devices.removeIf([&](const Device &device) { return device.id == id; }) > 0;
+    if (removed) {
+        syncStore();
+    }
+    return removed;
 }
 
 const DeviceHistory::Device *DeviceHistory::find(const QString &id) const
@@ -159,6 +160,11 @@ const DeviceHistory::Device *DeviceHistory::find(const QString &id) const
             return &device;
     }
     return nullptr;
+}
+
+pf::client::ReconnectRoute DeviceHistory::resolveReconnectRoute(const QString &id, bool hasConfiguredServer) const
+{
+    return m_store.resolve_reconnect_route(id.toStdString(), hasConfiguredServer);
 }
 
 QVariantList DeviceHistory::model() const
@@ -180,18 +186,20 @@ void DeviceHistory::load(const QSettings &settings)
     for (const QVariant &entry : entries) {
         const QVariantMap row = entry.toMap();
         const QString id = row.value("deviceId").toString();
-        const QString hostName = sanitizeHostName(row.value("hostName").toString());
+        const QString hostName = QString::fromStdString(pf::client::sanitize_host_name(row.value("hostName").toString().toStdString()));
         const QString platform = normalizePlatform(row.value("platform").toString());
         const QString fingerprint = row.value("fingerprint").toString();
-        if (!validId(id) || !validFingerprint(fingerprint) || find(id))
+        if (!validId(id) || !pf::client::is_valid_cert_fingerprint(fingerprint.toStdString(), false) || find(id))
             continue;
         const QString preferredCodec = normalizeCodec(row.value("preferredCodec").toString());
         const bool preferredChroma444 = !preferredCodec.isEmpty() && row.value("preferredChroma444").toBool();
+        const QString directAddr = row.value("directAddress").toString().trimmed();
         m_devices.append({id, hostName, platform, fingerprint, row.value("lastConnected").toDateTime(),
-                          row.value("credential").toByteArray(), {}, preferredCodec, preferredChroma444});
-        if (m_devices.size() == maxDevices)
+                          row.value("credential").toByteArray(), {}, preferredCodec, preferredChroma444, directAddr});
+        if (m_devices.size() == static_cast<qsizetype>(pf::client::kMaxSavedDevices))
             break;
     }
+    syncStore();
 }
 
 void DeviceHistory::save(QSettings &settings) const
@@ -207,6 +215,9 @@ void DeviceHistory::save(QSettings &settings) const
         if (!device.preferredCodec.isEmpty()) {
             row.insert(QStringLiteral("preferredCodec"), device.preferredCodec);
             row.insert(QStringLiteral("preferredChroma444"), device.preferredChroma444);
+        }
+        if (!device.lastDirectAddress.isEmpty()) {
+            row.insert(QStringLiteral("directAddress"), device.lastDirectAddress);
         }
         entries.append(row);
     }

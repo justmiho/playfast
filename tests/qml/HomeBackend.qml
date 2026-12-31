@@ -24,6 +24,13 @@ QtObject {
     property string qtVersion: "6.12.1"
     property bool updateCheckBusy: false
     property string updateCheckStatus: ""
+    property bool updateAvailable: false
+    property bool updateDownloading: false
+    property bool updateError: false
+    property double updateProgress: 0.0
+    property string updateAvailableVersion: ""
+    property int startUpdateCalls: 0
+    property int cancelUpdateCalls: 0
     property bool serviceSupported: false
     property bool installedBuild: false
     property bool serviceManaged: false
@@ -70,7 +77,24 @@ QtObject {
         return changed
     }
     function saveServerConfig(address, key) { saveServerCalls += 1; serverAddress = address.trim(); serverKey = key.trim() }
-    function checkForUpdates() { updateCheckStatus = "当前已是最新版本（v" + coreVersion + "）" }
+    function checkForUpdates() {
+        updateError = false
+        updateAvailable = false
+        updateAvailableVersion = ""
+        updateCheckStatus = "当前已是最新版本（v" + coreVersion + "）"
+    }
+    function startUpdate() {
+        startUpdateCalls += 1
+        updateDownloading = true
+        updateProgress = 0.45
+        updateCheckStatus = "正在下载 v" + updateAvailableVersion + "：10.8 / 24.0 MB (45%)"
+    }
+    function cancelUpdate() {
+        cancelUpdateCalls += 1
+        updateDownloading = false
+        updateProgress = 0.0
+        updateCheckStatus = "已取消下载，临时文件已清理"
+    }
     function openExternalUrl(url) { openedUrl = url }
     function installAndStartService() {
         installServiceCalls += 1

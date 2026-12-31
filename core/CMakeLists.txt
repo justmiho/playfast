@@ -41,13 +41,54 @@ if(WIN32)
     target_link_libraries(playfast_identity PRIVATE advapi32)
 endif()
 
+# 1.5) 纯跨平台控制端业务逻辑库（零 Qt / Win32 / JNI / OpenSSL / FFmpeg / SDL3 依赖）：
+#      统一 AI 会话状态机与设置清洗、设备历史与路由校验、更新清单解析与 FIPS 180-4 SHA-256。
+add_library(playfast_client_common STATIC
+    include/playfast/client_common.h
+    include/playfast/server_key.h
+    src/client/agent_client_core.cpp
+    src/client/device_history_core.cpp
+    src/client/json_lite.cpp
+    src/client/json_lite.h
+    src/client/sha256.cpp
+    src/client/sha256.h
+    src/client/stream_prefs_core.cpp
+    src/client/update_manifest_core.cpp
+    src/client/utf8_util.h
+)
+add_library(playfast::client_common ALIAS playfast_client_common)
+target_include_directories(playfast_client_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set_target_properties(playfast_client_common PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+
 find_package(ngtcp2 CONFIG REQUIRED)
 find_package(Opus CONFIG REQUIRED)
 
-# vcpkg 里的 ngtcp2Targets.cmake 只导出了 ngtcp2::ngtcp2，没有导出 ngtcp2_crypto_ossl，
-# 按 ngtcp2::ngtcp2 所在的 lib 目录分别找 Release / Debug 对应的导入库。
-get_target_property(_pf_ngtcp2_lib_rel ngtcp2::ngtcp2 IMPORTED_IMPLIB_RELEASE)
-get_target_property(_pf_ngtcp2_lib_dbg ngtcp2::ngtcp2 IMPORTED_IMPLIB_DEBUG)
+if(TARGET ngtcp2::ngtcp2)
+    set(_pf_ngtcp2_target ngtcp2::ngtcp2)
+elseif(TARGET ngtcp2::ngtcp2_static)
+    set(_pf_ngtcp2_target ngtcp2::ngtcp2_static)
+else()
+    message(FATAL_ERROR "ngtcp2 CMake target not found")
+endif()
+
+# vcpkg 里的 ngtcp2Targets.cmake 只导出了 ngtcp2::ngtcp2 / ngtcp2::ngtcp2_static，没有导出 ngtcp2_crypto_ossl，
+# 按 ngtcp2 所在的 lib 目录分别找 Release / Debug 对应的库（兼容 Windows DLL implib 与 Android/Linux 静态 .a）。
+get_target_property(_pf_ngtcp2_lib_rel ${_pf_ngtcp2_target} IMPORTED_IMPLIB_RELEASE)
+if(NOT _pf_ngtcp2_lib_rel)
+    get_target_property(_pf_ngtcp2_lib_rel ${_pf_ngtcp2_target} IMPORTED_LOCATION_RELEASE)
+endif()
+if(NOT _pf_ngtcp2_lib_rel)
+    get_target_property(_pf_ngtcp2_lib_rel ${_pf_ngtcp2_target} IMPORTED_LOCATION)
+endif()
+get_target_property(_pf_ngtcp2_lib_dbg ${_pf_ngtcp2_target} IMPORTED_IMPLIB_DEBUG)
+if(NOT _pf_ngtcp2_lib_dbg)
+    get_target_property(_pf_ngtcp2_lib_dbg ${_pf_ngtcp2_target} IMPORTED_LOCATION_DEBUG)
+endif()
 get_filename_component(_pf_ngtcp2_dir_rel "${_pf_ngtcp2_lib_rel}" DIRECTORY)
 get_filename_component(_pf_ngtcp2_dir_dbg "${_pf_ngtcp2_lib_dbg}" DIRECTORY)
 
@@ -74,6 +115,7 @@ add_library(playfast_net_common STATIC
     src/net/abr_controller.h
     src/net/audio_channel.cpp
     src/net/audio_channel.h
+    src/net/bind_error.h
     src/net/clipboard_filter.h
     src/net/clock_sync.h
     src/net/control_protocol.cpp
@@ -90,10 +132,17 @@ add_library(playfast_net_common STATIC
     src/net/media_crypto.h
     src/net/media_packet.cpp
     src/net/media_packet.h
+    src/net/nat_traversal.cpp
+    src/net/nat_traversal.h
+    src/net/net_sim.cpp
+    src/net/net_sim.h
     src/net/quic_control.cpp
     src/net/quic_control.h
     src/net/spake2.cpp
     src/net/spake2.h
+    src/net/stun_client.cpp
+    src/net/stun_client.h
+    src/net/udp_socket.h
 )
 target_include_directories(playfast_net_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(TARGET playfast_agent)
@@ -106,35 +155,36 @@ target_link_libraries(playfast_net_common PUBLIC
     playfast::wan_proto
 )
 target_link_libraries(playfast_net_common PRIVATE
-    ngtcp2::ngtcp2
     $<$<CONFIG:Debug>:${PF_NGTCP2_CRYPTO_OSSL_DEBUG}>$<$<NOT:$<CONFIG:Debug>>:${PF_NGTCP2_CRYPTO_OSSL_RELEASE}>
+    ${_pf_ngtcp2_target}
     OpenSSL::SSL
     OpenSSL::Crypto
     Opus::opus
 )
 
-# 3) 被控端核心库：采集 + 硬件编码 + 传输 + 音频 + 输入，严禁链接 FFmpeg。
-add_library(playfast_host_core STATIC
-    src/core_host.cpp
-    src/encoder.h
-    src/session.h
-)
-add_library(playfast::host_core ALIAS playfast_host_core)
-target_link_libraries(playfast_host_core PUBLIC playfast::identity)
-target_link_libraries(playfast_host_core PRIVATE playfast_net_common)
-
-# 4) 控制端核心库：硬件解码 + 传输 + 音频 + 输入，唯一链接 FFmpeg 的目标。
-#    链接 playfast::host_core 以支持 pf_session_config.loopback 进程内回环模式。
-add_library(playfast_session_core STATIC
-    src/core_session.cpp
-    src/decoder.h
-    src/session.h
-)
-add_library(playfast::session_core ALIAS playfast_session_core)
-target_link_libraries(playfast_session_core PUBLIC playfast::host_core)
-target_link_libraries(playfast_session_core PRIVATE playfast_net_common)
-
 if(WIN32)
+    # 3) 被控端核心库：采集 + 硬件编码 + 传输 + 音频 + 输入，严禁链接 FFmpeg。
+    add_library(playfast_host_core STATIC
+        src/core_host.cpp
+        src/encoder.h
+        src/session.h
+    )
+    add_library(playfast::host_core ALIAS playfast_host_core)
+    target_link_libraries(playfast_host_core PUBLIC playfast::identity)
+    target_link_libraries(playfast_host_core PRIVATE playfast_net_common)
+
+    # 4) 控制端核心库：硬件解码 + 传输 + 音频 + 输入，唯一链接 FFmpeg 的目标。
+    #    链接 playfast::host_core 以支持 pf_session_config.loopback 进程内回环模式。
+    add_library(playfast_session_core STATIC
+        src/core_session.cpp
+        src/decoder.h
+        src/session.h
+        src/stream_client.cpp
+    )
+    add_library(playfast::session_core ALIAS playfast_session_core)
+    target_link_libraries(playfast_session_core PUBLIC playfast::host_core)
+    target_link_libraries(playfast_session_core PRIVATE playfast_net_common)
+
     # 解码：libavcodec（LGPL 配置，动态链接），只走 D3D11VA 硬解。
     find_package(FFMPEG REQUIRED)
     # Intel 编解码：VPL dispatcher（MIT）。它在运行时去找显卡驱动自带的 GPU runtime。
@@ -167,14 +217,7 @@ if(WIN32)
         VERBATIM)
 
     target_sources(playfast_net_common PRIVATE
-        src/net/nat_traversal.cpp
-        src/net/nat_traversal.h
-        src/net/net_sim.cpp
-        src/net/net_sim.h
-        src/net/stun_client.cpp
-        src/net/stun_client.h
-        src/net/udp_socket.cpp
-        src/net/udp_socket.h
+        src/net/udp_socket_win.cpp
         src/win/d3d11_util.cpp
         src/win/d3d11_util.h
     )
@@ -188,6 +231,8 @@ if(WIN32)
         src/win/clipboard_monitor.h
         src/win/desktop_util.cpp
         src/win/desktop_util.h
+        src/win/display_mode.cpp
+        src/win/display_mode.h
         src/win/dxgi_capture.cpp
         src/win/dxgi_capture.h
         src/win/hw_encoder.cpp
@@ -223,7 +268,6 @@ if(WIN32)
         src/win/hw_decoder.h
         src/win/nvdec_decoder.cpp
         src/win/nvdec_decoder.h
-        src/win/stream_client.cpp
         src/win/vpl_decoder.cpp
         src/win/vpl_decoder.h
     )
@@ -232,6 +276,46 @@ if(WIN32)
     target_link_directories(playfast_session_core PRIVATE ${FFMPEG_LIBRARY_DIRS})
     # dxguid：D3D11VA 解码 profile GUID 定义（用于硬件解码能力探测）。
     target_link_libraries(playfast_session_core PRIVATE ${FFMPEG_LIBRARIES} VPL::dispatcher d3d11 dxgi dxguid)
+elseif(ANDROID)
+    # Android 控制端：纯 POSIX socket + NDK AMediaCodec 零拷贝硬解；不构建 host_core，严禁引入 FFmpeg/SDL3/Qt。
+    target_sources(playfast_net_common PRIVATE
+        src/net/udp_socket_posix.cpp
+    )
+
+    add_library(playfast_session_core STATIC
+        src/android/mediacodec_decoder.cpp
+        src/android/mediacodec_decoder.h
+        src/core_host.cpp
+        src/core_session.cpp
+        src/decoder.h
+        src/session.h
+        src/stream_client.cpp
+    )
+    add_library(playfast::session_core ALIAS playfast_session_core)
+    target_link_libraries(playfast_session_core PUBLIC playfast::identity)
+    target_link_libraries(playfast_session_core PRIVATE playfast_net_common mediandk android)
+else()
+    target_sources(playfast_net_common PRIVATE
+        src/net/udp_socket_posix.cpp
+    )
+
+    add_library(playfast_host_core STATIC
+        src/core_host.cpp
+        src/encoder.h
+        src/session.h
+    )
+    add_library(playfast::host_core ALIAS playfast_host_core)
+    target_link_libraries(playfast_host_core PUBLIC playfast::identity)
+    target_link_libraries(playfast_host_core PRIVATE playfast_net_common)
+
+    add_library(playfast_session_core STATIC
+        src/core_session.cpp
+        src/decoder.h
+        src/session.h
+    )
+    add_library(playfast::session_core ALIAS playfast_session_core)
+    target_link_libraries(playfast_session_core PUBLIC playfast::host_core)
+    target_link_libraries(playfast_session_core PRIVATE playfast_net_common)
 endif()
 
 # 5) 聚合兼容目标：供测试与工具使用。

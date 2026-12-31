@@ -63,13 +63,31 @@ public:
     Q_INVOKABLE void cancelDownload(const QString &packageId);
     Q_INVOKABLE void removePackage(const QString &packageId);
 
+    // 主程序手动检查更新与一键升级（1C 模式：仅用户手动触发，不后台自动轮询，升级/取消/失败零残留清理）
+    bool appUpdateCheckBusy() const { return m_appUpdateCheckBusy; }
+    bool appUpdateDownloading() const { return m_appUpdateDownloading; }
+    bool appUpdateAvailable() const { return m_appUpdateAvailable; }
+    bool appUpdateError() const { return m_appUpdateError; }
+    double appUpdateProgress() const { return m_appUpdateProgress; }
+    QString appUpdateVersion() const { return m_appUpdateVersion; }
+    QString appUpdateStatus() const { return m_appUpdateStatus; }
+    qint64 appUpdateBytes() const { return m_appUpdateBytes; }
+
+    void checkForAppUpdates(const QString &currentVersion);
+    void startAppUpdate();
+    void cancelAppUpdate();
+
     // Pure helpers exposed for unit tests.
     static QString resolveBaseUrl(const QString &sourceId, const QString &customUrl);
     static QString joinUrl(const QString &baseUrl, const QString &relativeOrAbsolute);
+    static int compareVersions(const QString &lhs, const QString &rhs);
+    static int sweepStaleUpdateTempDirs(const QString &tempRootDir);
 
 signals:
     void stateChanged();
     void sourceChanged();
+    void appUpdateChanged();
+    void appUpdateQuitRequested();
 
 private:
     struct PkgSlot {
@@ -85,6 +103,9 @@ private:
     PkgSlot *slotFor(const QString &packageId);
     QString chooseWritablePackagesDir() const;
     void postUi(std::function<void()> fn);
+    void applyDownloadedAppUpdateOnUi(const QString &stagingDir,
+                                      const QString &payloadPath,
+                                      const QString &extractedRootDir);
 
     bool m_installedBuild = false;
     QString m_packagesDir;
@@ -93,6 +114,19 @@ private:
 
     PkgSlot m_aiCore;
     PkgSlot m_voicePack;
+
+    bool m_appUpdateCheckBusy = false;
+    bool m_appUpdateDownloading = false;
+    bool m_appUpdateAvailable = false;
+    bool m_appUpdateError = false;
+    double m_appUpdateProgress = 0.0;
+    QString m_appUpdateVersion;
+    QString m_appUpdateFileName;
+    QString m_appUpdateSha256;
+    QString m_appUpdateDownloadUrl;
+    QString m_appUpdateStatus;
+    qint64 m_appUpdateBytes = 0;
+    std::shared_ptr<std::atomic<bool>> m_appUpdateCancelFlag;
 
     std::shared_ptr<std::atomic<bool>> m_alive;
     std::shared_ptr<std::mutex> m_postMutex;

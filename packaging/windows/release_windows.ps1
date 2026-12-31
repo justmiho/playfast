@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Playfast Windows 统一打包与 GitHub Releases 发布脚本。
 .DESCRIPTION
@@ -30,6 +30,7 @@ param(
     [switch]$SkipAiCore,
     [switch]$SkipVoicePack,
     [switch]$NoAutoPrepare,
+    [switch]$CleanManifest,
     [switch]$Publish,
     [string]$Repo = "justmiho/playfast",
     [switch]$Draft,
@@ -142,10 +143,18 @@ Get-ChildItem $binDir -Filter "*.dll" | ForEach-Object {
     }
 }
 
-# 主包内置 32 KB host_bridge.py，确保管道协议与主程序始终版本一致
+# 主包内置轻量 host_bridge.py 与 plugins/ 外部拓展模块，确保管道协议与 AI 增强能力随主程序同步升级
 $bridgeDir = Join-Path $clientStage "bridge"
 New-Item -ItemType Directory -Force -Path $bridgeDir | Out-Null
 Copy-Item (Join-Path $repoRoot "integrations\miniskydive\host_bridge.py") (Join-Path $bridgeDir "host_bridge.py") -Force
+$pluginsSrcDir = Join-Path $repoRoot "integrations\miniskydive\plugins"
+if (Test-Path $pluginsSrcDir) {
+    $pluginsDstDir = Join-Path $bridgeDir "plugins"
+    New-Item -ItemType Directory -Force -Path $pluginsDstDir | Out-Null
+    Get-ChildItem -LiteralPath $pluginsSrcDir -Filter "*.py" -File | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $pluginsDstDir $_.Name) -Force
+    }
+}
 
 Write-Host "[Dist] 运行 windeployqt（--no-system-dxc-compiler / --no-system-d3d-compiler / --no-compiler-runtime）..."
 & (Join-Path $QtBinDir "windeployqt.exe") --release --qmldir (Join-Path $repoRoot "app") --no-translations `
@@ -168,12 +177,23 @@ if (Test-Path $vswhere) {
     }
 }
 
-# 1A. 携带版主包（Portable ZIP：无 installed.marker）
+# 1A. 携带版主包（Portable ZIP：无 installed.marker / .playfast_manifest，内置 .playfast_portable_files 供升级清理旧版废弃文件）
 if (-not $SkipPortable) {
     Remove-Item (Join-Path $clientStage "installed.marker") -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $clientStage ".playfast_manifest") -Force -ErrorAction SilentlyContinue
+    $portableInventoryPath = Join-Path $clientStage ".playfast_portable_files"
+    Remove-Item $portableInventoryPath -Force -ErrorAction SilentlyContinue
+    $stageRootResolved = (Resolve-Path $clientStage).Path.TrimEnd('\', '/')
+    $portableRelFiles = Get-ChildItem -LiteralPath $clientStage -Recurse -File -Force | ForEach-Object {
+        $_.FullName.Substring($stageRootResolved.Length + 1).Replace('\', '/')
+    } | Sort-Object
+    [System.IO.File]::WriteAllLines($portableInventoryPath, $portableRelFiles, (New-Object System.Text.UTF8Encoding($false)))
+
     $portableZip = Join-Path $OutDir "playfast-win64-$Version-portable.zip"
     Remove-Item $portableZip -Force -ErrorAction SilentlyContinue
-    Compress-Archive -Path "$clientStage\*" -DestinationPath $portableZip -CompressionLevel Optimal
+    $stageItems = @(Get-ChildItem -LiteralPath $clientStage -Force | Select-Object -ExpandProperty FullName)
+    Compress-Archive -LiteralPath $stageItems -DestinationPath $portableZip -CompressionLevel Optimal
+    Remove-Item $portableInventoryPath -Force -ErrorAction SilentlyContinue
     Register-Artifact "portable" $portableZip "client-portable"
 }
 
@@ -274,6 +294,7 @@ if (-not $SkipAiCore) {
         & robocopy.exe $AiPythonDir $aiPyDst /E /R:2 /W:1 /NFL /NDL /NJH /NJS `
             /XD "__pycache__" "sherpa_onnx" "sherpa_onnx-*.dist-info" "tests" "testing" "f2py" "include" "doc" "typing" | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "复制 AI Python 运行时失败（robocopy exit=$LASTEXITCODE）" }
+        $global:LASTEXITCODE = 0
         Get-ChildItem (Join-Path $aiPyDst "Lib\site-packages") -Directory -Filter "sherpa_onnx*" -ErrorAction SilentlyContinue |
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
@@ -294,6 +315,7 @@ if (-not $SkipAiCore) {
         # 复制 unmodified upstream/src 和 config.toml
         & robocopy.exe (Join-Path $repoRoot "third_party\miniskydive\src") (Join-Path $aiUpDst "src") /E /R:2 /W:1 /NFL /NDL /NJH /NJS /XD "__pycache__" | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "复制 upstream/src 失败（robocopy exit=$LASTEXITCODE）" }
+        $global:LASTEXITCODE = 0
         $cfgToml = Join-Path $repoRoot "third_party\miniskydive\config.toml"
         if (Test-Path $cfgToml) { Copy-Item $cfgToml (Join-Path $aiUpDst "config.toml") -Force }
 
@@ -379,6 +401,7 @@ if (-not $SkipVoicePack) {
             foreach ($sd in $sherpaDirs) {
                 & robocopy.exe $sd.FullName (Join-Path $vpSite $sd.Name) /E /R:2 /W:1 /NFL /NDL /NJH /NJS /XD "__pycache__" | Out-Null
                 if ($LASTEXITCODE -ge 8) { throw "复制 sherpa_onnx 失败（robocopy exit=$LASTEXITCODE）" }
+                $global:LASTEXITCODE = 0
             }
         }
 
@@ -389,6 +412,7 @@ if (-not $SkipVoicePack) {
             # 只打包完整文件（跳过 *.part 未完成残留）
             & robocopy.exe $VoiceModelsDir $vpModels /E /R:2 /W:1 /NFL /NDL /NJH /NJS /XF "*.part" "*.tmp" | Out-Null
             if ($LASTEXITCODE -ge 8) { throw "复制离线语音模型失败（robocopy exit=$LASTEXITCODE）" }
+            $global:LASTEXITCODE = 0
             if (Test-Path (Join-Path $vpModels "sensevoice\model.int8.onnx")) {
                 $bundledModels += "sensevoice-small"
             }
@@ -414,17 +438,46 @@ if (-not $SkipVoicePack) {
 }
 
 # ---------------------------------------------------------------------------
-# 3. 写入 manifest.json（供客户端按需下载与 SHA-256 校验）
+# 3. 合并写入统一 manifest.json（UTF-8 无 BOM；保留同目录已存在的 Android/Linux 产物条目）
 # ---------------------------------------------------------------------------
+$manifestPath = Join-Path $OutDir "manifest.json"
+$mergedPackages = [ordered]@{}
+if (-not $CleanManifest -and (Test-Path $manifestPath)) {
+    try {
+        $existing = Get-Content -Path $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($existing -and $existing.packages) {
+            foreach ($prop in $existing.packages.PSObject.Properties) {
+                if (-not $artifacts.Contains($prop.Name)) {
+                    $existingFile = [string]$prop.Value.file
+                    if (-not [string]::IsNullOrWhiteSpace($existingFile)) {
+                        $existingFull = Join-Path $OutDir $existingFile
+                        if (Test-Path $existingFull) {
+                            $mergedPackages[$prop.Name] = $prop.Value
+                            if ($Publish -and ($existingFile -notmatch '-debug\.apk$') -and (-not $uploadedFiles.Contains($existingFull))) {
+                                $uploadedFiles.Add($existingFull)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        Write-Warning "[Dist] 读取现有 manifest.json 失败，将重新生成：$($_.Exception.Message)"
+    }
+}
+foreach ($entry in $artifacts.GetEnumerator()) {
+    $mergedPackages[$entry.Key] = $entry.Value
+}
+
 $manifest = [ordered]@{
     schema     = 1
     version    = $Version
     repo       = $Repo
     created_at = (Get-Date).ToUniversalTime().ToString("o")
-    packages   = $artifacts
+    packages   = $mergedPackages
 }
-$manifestPath = Join-Path $OutDir "manifest.json"
-Set-Content -Path $manifestPath -Value ($manifest | ConvertTo-Json -Depth 6) -Encoding UTF8
+$manifestJson = $manifest | ConvertTo-Json -Depth 6
+[System.IO.File]::WriteAllText($manifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
 $uploadedFiles.Add($manifestPath)
 Write-Host "[Dist] 清单已写入：$manifestPath"
 

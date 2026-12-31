@@ -563,7 +563,7 @@ bool create_shell_shortcut(const fs::path &lnk_path,
     return saved;
 }
 
-void create_desktop_shortcut(const fs::path &target_dir)
+void create_desktop_shortcut(const fs::path &target_dir, bool only_if_exists = false)
 {
     const fs::path main_exe = target_dir / L"playfast.exe";
     std::error_code ec;
@@ -574,6 +574,9 @@ void create_desktop_shortcut(const fs::path &target_dir)
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop_dir)) && desktop_dir != nullptr) {
         const fs::path lnk = fs::path(desktop_dir) / L"playfast.lnk";
         CoTaskMemFree(desktop_dir);
+        if (only_if_exists && !fs::is_regular_file(lnk, ec)) {
+            return;
+        }
         create_shell_shortcut(lnk, main_exe, target_dir, L"playfast 远程桌面");
     }
 }
@@ -719,6 +722,85 @@ void register_installation_and_control_panel(const fs::path &target_dir, uint64_
     }
 }
 
+std::wstring normalize_rel_manifest_key(std::string_view utf8_rel)
+{
+    std::wstring w = utf8_to_wide(utf8_rel);
+    for (wchar_t &c : w) {
+        if (c == L'/') {
+            c = L'\\';
+        }
+        c = static_cast<wchar_t>(std::towlower(c));
+    }
+    while (!w.empty() && w.front() == L'\\') {
+        w.erase(w.begin());
+    }
+    return w;
+}
+
+std::vector<std::string> read_existing_manifest_entries(const fs::path &target_dir)
+{
+    std::vector<std::string> entries;
+    std::error_code ec;
+    const fs::path manifest_path = target_dir / kManifestFileName;
+    if (!fs::is_regular_file(manifest_path, ec)) {
+        return entries;
+    }
+    std::ifstream in(manifest_path, std::ios::binary);
+    std::string line;
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+            line.pop_back();
+        }
+        if (is_safe_relative_path(line)) {
+            entries.push_back(std::move(line));
+        }
+    }
+    return entries;
+}
+
+void prune_obsolete_manifest_files(const fs::path &target_dir,
+                                   const std::vector<std::string> &old_entries,
+                                   const ArchiveIndex &new_index)
+{
+    if (old_entries.empty()) {
+        return;
+    }
+    std::set<std::wstring> new_keys;
+    for (const FileEntry &fe : new_index.files) {
+        new_keys.insert(normalize_rel_manifest_key(fe.rel_path));
+    }
+
+    std::set<std::wstring> candidate_dirs;
+    for (const std::string &old_rel : old_entries) {
+        const std::wstring key = normalize_rel_manifest_key(old_rel);
+        if (key.empty() || new_keys.count(key) != 0) {
+            continue;
+        }
+        const fs::path rel_path(utf8_to_wide(old_rel));
+        const fs::path full_path = target_dir / rel_path;
+        const DWORD attrs = GetFileAttributesW(full_path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+                SetFileAttributesW(full_path.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+            }
+            DeleteFileW(full_path.c_str());
+        }
+        fs::path parent = rel_path.parent_path();
+        while (!parent.empty() && parent != parent.root_path()) {
+            candidate_dirs.insert((target_dir / parent).lexically_normal().wstring());
+            parent = parent.parent_path();
+        }
+    }
+
+    std::vector<std::wstring> sorted_dirs(candidate_dirs.begin(), candidate_dirs.end());
+    std::sort(sorted_dirs.begin(), sorted_dirs.end(), [](const std::wstring &a, const std::wstring &b) {
+        return a.size() != b.size() ? a.size() > b.size() : a > b;
+    });
+    for (const std::wstring &dir_w : sorted_dirs) {
+        RemoveDirectoryW(dir_w.c_str());
+    }
+}
+
 void write_install_manifest_file(const fs::path &target_dir, const ArchiveIndex &index)
 {
     const fs::path manifest_path = target_dir / kManifestFileName;
@@ -790,6 +872,8 @@ bool extract_embedded_archive(const std::wstring &exe_path,
 
     on_progress(1);
     stop_all_playfast_instances(target_dir, custom_watch_exe);
+
+    const std::vector<std::string> old_manifest_entries = read_existing_manifest_entries(target_dir);
 
     std::error_code ec;
     fs::create_directories(target_dir, ec);
@@ -903,6 +987,7 @@ bool extract_embedded_archive(const std::wstring &exe_path,
         return false;
     }
 
+    prune_obsolete_manifest_files(target_dir, old_manifest_entries, index);
     write_install_manifest_file(target_dir, index);
     out_total_bytes = index.total_uncompressed_bytes;
     on_progress(99);
@@ -912,12 +997,16 @@ bool extract_embedded_archive(const std::wstring &exe_path,
 struct InstallerCliOptions {
     std::wstring custom_dir;
     std::wstring watch_process_name;
+    std::wstring cleanup_dir;
+    DWORD wait_pid = 0;
     bool silent = false;
     bool no_shortcuts = false;
     bool no_registry = false;
     bool auto_install = false;
     bool close_running = false;
     bool verify_window = false;
+    bool update_mode = false;
+    bool relaunch = false;
 };
 
 enum class UiState {
@@ -2437,20 +2526,201 @@ private:
     ComPtr<IWICImagingFactory> wic_;
 };
 
+void wait_for_pid_exit(DWORD pid, DWORD timeout_ms)
+{
+    if (pid == 0 || pid == GetCurrentProcessId()) {
+        return;
+    }
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (h != nullptr) {
+        WaitForSingleObject(h, timeout_ms);
+        CloseHandle(h);
+    }
+}
+
+void enable_impersonate_privilege_for_current_token()
+{
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        return;
+    }
+    LUID luid{};
+    if (LookupPrivilegeValueW(nullptr, SE_IMPERSONATE_NAME, &luid)) {
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    }
+    CloseHandle(tok);
+}
+
+void launch_app_as_desktop_user(const fs::path &exe_path, const std::wstring &extra_args, const fs::path &work_dir)
+{
+    std::error_code ec;
+    if (!fs::is_regular_file(exe_path, ec)) {
+        return;
+    }
+    std::wstring cmd = quote_cli_arg(exe_path.wstring());
+    if (!extra_args.empty()) {
+        cmd += L" ";
+        cmd += extra_args;
+    }
+    const std::wstring work_w = work_dir.wstring();
+
+    if (is_process_elevated()) {
+        HWND shell_wnd = GetShellWindow();
+        DWORD shell_pid = 0;
+        if (shell_wnd != nullptr) {
+            GetWindowThreadProcessId(shell_wnd, &shell_pid);
+        }
+        if (shell_pid != 0 && shell_pid != GetCurrentProcessId()) {
+            HANDLE shell_proc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, shell_pid);
+            if (shell_proc != nullptr) {
+                HANDLE shell_tok = nullptr;
+                if (OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &shell_tok)) {
+                    HANDLE primary_tok = nullptr;
+                    if (DuplicateTokenEx(shell_tok,
+                                         TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY
+                                             | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                                         nullptr,
+                                         SecurityImpersonation,
+                                         TokenPrimary,
+                                         &primary_tok)) {
+                        enable_impersonate_privilege_for_current_token();
+                        std::wstring cmd_copy = cmd;
+                        STARTUPINFOW si{};
+                        si.cb = sizeof(si);
+                        PROCESS_INFORMATION pi{};
+                        if (CreateProcessWithTokenW(primary_tok,
+                                                    0,
+                                                    exe_path.c_str(),
+                                                    cmd_copy.data(),
+                                                    0,
+                                                    nullptr,
+                                                    work_w.empty() ? nullptr : work_w.c_str(),
+                                                    &si,
+                                                    &pi)) {
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                            CloseHandle(primary_tok);
+                            CloseHandle(shell_tok);
+                            CloseHandle(shell_proc);
+                            return;
+                        }
+                        CloseHandle(primary_tok);
+                    }
+                    CloseHandle(shell_tok);
+                }
+                CloseHandle(shell_proc);
+            }
+        }
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(exe_path.c_str(),
+                       cmd.data(),
+                       nullptr,
+                       nullptr,
+                       FALSE,
+                       0,
+                       nullptr,
+                       work_w.empty() ? nullptr : work_w.c_str(),
+                       &si,
+                       &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+void schedule_directory_cleanup_after_exit(const fs::path &cleanup_dir, const fs::path &protected_target_dir)
+{
+    if (cleanup_dir.empty()) {
+        return;
+    }
+    const fs::path norm_clean = cleanup_dir.lexically_normal();
+    if (!norm_clean.is_absolute() || !norm_clean.has_parent_path() || norm_clean == norm_clean.root_path()) {
+        return;
+    }
+    const std::wstring clean_key = normalize_lower_file_path(norm_clean);
+    const std::wstring target_key = normalize_lower_file_path(protected_target_dir);
+    if (clean_key.empty() || (!target_key.empty() && clean_key == target_key)) {
+        return;
+    }
+
+    wchar_t temp_dir[MAX_PATH + 1]{};
+    if (GetTempPathW(MAX_PATH, temp_dir) > 0) {
+        SetCurrentDirectoryW(temp_dir);
+    }
+    wchar_t comspec[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH) == 0) {
+        wcscpy_s(comspec, L"C:\\Windows\\System32\\cmd.exe");
+    }
+
+    std::wstring cmd = L"\"";
+    cmd += comspec;
+    cmd += L"\" /d /c \"ping -n 2 127.0.0.1 >nul & rmdir /s /q ";
+    cmd += quote_cli_arg(norm_clean.wstring());
+    cmd += L" >nul 2>nul\"";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(comspec,
+                       cmd.data(),
+                       nullptr,
+                       nullptr,
+                       FALSE,
+                       CREATE_NO_WINDOW,
+                       nullptr,
+                       temp_dir[0] != L'\0' ? temp_dir : nullptr,
+                       &si,
+                       &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 int run_silent_install(const InstallerCliOptions &opts)
 {
+    wchar_t temp_dir[MAX_PATH + 1]{};
+    if (!opts.cleanup_dir.empty() && GetTempPathW(MAX_PATH, temp_dir) > 0) {
+        SetCurrentDirectoryW(temp_dir);
+    }
+    if (opts.wait_pid != 0) {
+        wait_for_pid_exit(opts.wait_pid, 10000);
+    }
+
     const fs::path dst =
         fs::path(opts.custom_dir.empty() ? resolve_default_install_dir() : opts.custom_dir).lexically_normal();
     std::wstring err;
     uint64_t total_bytes = 0;
     if (!extract_embedded_archive(current_executable_path(), dst, opts.watch_process_name, [](int) {}, total_bytes, err)) {
+        if (!opts.cleanup_dir.empty()) {
+            schedule_directory_cleanup_after_exit(fs::path(opts.cleanup_dir), dst);
+        }
         return 2;
     }
     if (!opts.no_registry) {
         register_installation_and_control_panel(dst, total_bytes);
     }
     if (!opts.no_shortcuts) {
-        create_desktop_shortcut(dst);
+        create_desktop_shortcut(dst, opts.update_mode);
+    }
+    if (opts.relaunch) {
+        std::wstring relaunch_args;
+        if (!opts.cleanup_dir.empty()) {
+            relaunch_args = L"--cleanup-update-dir " + quote_cli_arg(opts.cleanup_dir)
+                + L" --cleanup-wait-pid " + std::to_wstring(GetCurrentProcessId());
+        }
+        launch_app_as_desktop_user(dst / L"playfast.exe", relaunch_args, dst);
+    }
+    if (!opts.cleanup_dir.empty()) {
+        schedule_directory_cleanup_after_exit(fs::path(opts.cleanup_dir), dst);
     }
     return 0;
 }
@@ -2481,8 +2751,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
                 opts.close_running = true;
             } else if (arg == L"--verify-window") {
                 opts.verify_window = true;
+            } else if (arg == L"--update") {
+                opts.update_mode = true;
+            } else if (arg == L"--relaunch") {
+                opts.relaunch = true;
             } else if (arg == L"--dir" && i + 1 < argc) {
                 opts.custom_dir = trim_path_input(argv[++i]);
+            } else if (arg == L"--cleanup-dir" && i + 1 < argc) {
+                opts.cleanup_dir = trim_path_input(argv[++i]);
+            } else if (arg == L"--wait-pid" && i + 1 < argc) {
+                opts.wait_pid = static_cast<DWORD>(std::wcstoul(argv[++i], nullptr, 10));
             } else if (arg == L"--autoinstall" && i + 1 < argc) {
                 opts.auto_install = true;
                 opts.custom_dir = trim_path_input(argv[++i]);
