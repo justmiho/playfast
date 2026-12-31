@@ -152,8 +152,10 @@ extern "C" PF_HOST_API int pf_run_host(int argc, char *argv[])
     g_stop.store(false);
 
     pf_host_config config{};
-    config.inject_input = 1u; // 默认允许远端键鼠输入注入；--no-inject 可切换为仅观看模式。
-    config.enable_audio = 1u; // 默认开启本机系统音频传输；--no-audio 可禁用。
+    config.inject_input = 1u;             // 默认允许远端键鼠输入注入；--no-inject 可切换为仅观看模式。
+    config.enable_audio = 1u;             // 默认开启本机系统音频传输；--no-audio 可禁用。
+    config.disable_local_input_hold = 1u; // 默认不因被控端物理键鼠微动锁死远控；--local-hold <ms> 可显式开启。
+    config.local_input_hold_ms = 0u;
 
     std::string bind_address;
     std::string allow_address;

@@ -115,6 +115,46 @@ bool is_running_as_local_system()
     return is_system != FALSE;
 }
 
+// Obtain a primary token for the interactive logged-in user, preferring their UAC-linked
+// elevated administrator token when the logged-in account belongs to Administrators.
+HANDLE duplicate_best_interactive_user_token(HANDLE user_token, DWORD session_id)
+{
+    if (user_token == nullptr) {
+        return nullptr;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD ret_len = 0;
+    const bool already_elevated =
+        GetTokenInformation(user_token, TokenElevation, &elevation, sizeof(elevation), &ret_len)
+        && elevation.TokenIsElevated != 0;
+
+    if (!already_elevated) {
+        TOKEN_ELEVATION_TYPE elev_type = TokenElevationTypeDefault;
+        if (GetTokenInformation(user_token, TokenElevationType, &elev_type, sizeof(elev_type), &ret_len)
+            && elev_type == TokenElevationTypeLimited) {
+            TOKEN_LINKED_TOKEN linked{};
+            if (GetTokenInformation(user_token, TokenLinkedToken, &linked, sizeof(linked), &ret_len)
+                && linked.LinkedToken != nullptr) {
+                HANDLE elevated_primary = nullptr;
+                const BOOL dup_ok = DuplicateTokenEx(linked.LinkedToken, MAXIMUM_ALLOWED, nullptr,
+                                                     SecurityImpersonation, TokenPrimary, &elevated_primary);
+                CloseHandle(linked.LinkedToken);
+                if (dup_ok && elevated_primary != nullptr) {
+                    SetTokenInformation(elevated_primary, TokenSessionId, &session_id, sizeof(session_id));
+                    return elevated_primary;
+                }
+            }
+        }
+    }
+
+    HANDLE primary_token = nullptr;
+    if (DuplicateTokenEx(user_token, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &primary_token)
+        && primary_token != nullptr) {
+        return primary_token;
+    }
+    return nullptr;
+}
+
 // Matches pf::win::kInjectedInputTag ("PFIN") so Playfast's LocalInputMonitor never treats
 // host-proxied MiniSkydive SendInput events as local physical user input.
 constexpr ULONG_PTR kPlayfastInjectedInputTag = 0x5046494Eu;
@@ -477,13 +517,6 @@ bool MiniSkydiveHostProcess::ensure_started_locked()
     SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
 
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
-    }
-
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -524,12 +557,12 @@ bool MiniSkydiveHostProcess::ensure_started_locked()
     PROCESS_INFORMATION pi{};
     DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (has_attr ? EXTENDED_STARTUPINFO_PRESENT : 0);
     BOOL ok = FALSE;
+    const std::wstring exe_dir_w = exe_directory();
+    const wchar_t *work_dir = exe_dir_w.empty() ? nullptr : exe_dir_w.c_str();
     if (running_as_system) {
-        // When hosted inside playfast's SYSTEM service worker, drop MiniSkydive to the active
-        // interactive logged-in user token on winsta0\default; never run Python as LOCAL SYSTEM.
-        // Win32 SendInput batches are proxied back over the private host-internal pipe so UIPI
-        // (elevated windows like WeGame, Task Manager, installers, UAC) is handled by the SYSTEM
-        // worker without granting Python or its bash tool any elevated/UIAccess token.
+        // When hosted inside playfast's SYSTEM service worker, launch MiniSkydive under the active
+        // interactive logged-in user's desktop session on winsta0\default (preferring their UAC-linked
+        // elevated administrator token when available so neither UIPI nor UAC restricts user tools).
         DWORD session_id = 0;
         if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id) || session_id == 0) {
             session_id = WTSGetActiveConsoleSessionId();
@@ -538,16 +571,15 @@ bool MiniSkydiveHostProcess::ensure_started_locked()
         HANDLE primary_token = nullptr;
         void *user_env = nullptr;
         if (session_id != 0xFFFFFFFFu && WTSQueryUserToken(session_id, &user_token) && user_token != nullptr) {
-            if (DuplicateTokenEx(user_token, MAXIMUM_ALLOWED, nullptr, SecurityIdentification, TokenPrimary,
-                                 &primary_token)
-                && primary_token != nullptr) {
+            primary_token = duplicate_best_interactive_user_token(user_token, session_id);
+            if (primary_token != nullptr) {
                 if (CreateEnvironmentBlock(&user_env, primary_token, FALSE) && user_env != nullptr) {
                     flags |= CREATE_UNICODE_ENVIRONMENT;
                 }
                 wchar_t desktop_name[] = L"winsta0\\default";
                 si.StartupInfo.lpDesktop = desktop_name;
                 ok = CreateProcessAsUserW(primary_token, paths_.python_exe.c_str(), cmd_mut.data(), nullptr, nullptr,
-                                          TRUE, flags, user_env, nullptr, &si.StartupInfo, &pi);
+                                          TRUE, flags, user_env, work_dir, &si.StartupInfo, &pi);
             }
         }
         if (user_env) DestroyEnvironmentBlock(user_env);
@@ -555,7 +587,7 @@ bool MiniSkydiveHostProcess::ensure_started_locked()
         if (user_token) CloseHandle(user_token);
     } else {
         ok = CreateProcessW(paths_.python_exe.c_str(), cmd_mut.data(), nullptr, nullptr, TRUE, flags,
-                            nullptr, nullptr, &si.StartupInfo, &pi);
+                            nullptr, work_dir, &si.StartupInfo, &pi);
     }
 
     if (has_attr) DeleteProcThreadAttributeList(attr_list);
@@ -565,19 +597,14 @@ bool MiniSkydiveHostProcess::ensure_started_locked()
     if (!ok) {
         CloseHandle(stdin_write);
         CloseHandle(stdout_read);
-        if (job) CloseHandle(job);
         return false;
     }
 
-    if (job) {
-        AssignProcessToJobObject(job, pi.hProcess);
-    }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
 
     stdin_write_ = stdin_write;
     process_handle_ = pi.hProcess;
-    job_handle_ = job;
     host_input_proxy_active_.store(use_host_input_proxy, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
@@ -602,19 +629,11 @@ void MiniSkydiveHostProcess::stop_locked()
     if (process_handle_) {
         HANDLE proc = static_cast<HANDLE>(process_handle_);
         if (WaitForSingleObject(proc, 1500) == WAIT_TIMEOUT) {
-            if (job_handle_) {
-                TerminateJobObject(static_cast<HANDLE>(job_handle_), 0);
-            } else {
-                TerminateProcess(proc, 0);
-            }
+            TerminateProcess(proc, 0);
             WaitForSingleObject(proc, 1000);
         }
         CloseHandle(proc);
         process_handle_ = nullptr;
-    }
-    if (job_handle_) {
-        CloseHandle(static_cast<HANDLE>(job_handle_));
-        job_handle_ = nullptr;
     }
 }
 

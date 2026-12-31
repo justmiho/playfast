@@ -403,6 +403,13 @@ SessionLauncher::SessionLauncher(QObject *parent)
             });
         }
         m_themeMode = normalizeThemeMode(settings.value(QStringLiteral("ui/themeMode")).toString());
+        m_hostEnabled = settings.value(QStringLiteral("host/enabled"), true).toBool();
+        m_allowRemoteInput = settings.value(QStringLiteral("host/allowRemoteInput"), true).toBool();
+        m_shareAudio = settings.value(QStringLiteral("host/shareAudio"), true).toBool();
+        m_shareClipboard = settings.value(QStringLiteral("host/shareClipboard"), true).toBool();
+        m_localInputPreempt = settings.value(QStringLiteral("host/localInputPreempt"), false).toBool();
+        m_grabSystemKeysByDefault = settings.value(QStringLiteral("remote/grabSystemKeys"), true).toBool();
+        m_remoteSystemKeysGrabbed = m_grabSystemKeysByDefault;
         m_serviceOnboardingDismissed = settings.value(QStringLiteral("service/onboardingDismissed"), false).toBool();
         m_serviceOnboardingCompleted = settings.value(QStringLiteral("service/onboardingCompleted"), false).toBool();
     }
@@ -430,6 +437,22 @@ SessionLauncher::SessionLauncher(QObject *parent)
             m_allowRemoteInput = snap.inject_input;
             m_shareAudio = snap.enable_audio;
             m_shareClipboard = snap.enable_clipboard;
+            {
+                QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+                if (!settings.value(QStringLiteral("host/localHoldDefaultZeroV1"), false).toBool()) {
+                    settings.setValue(QStringLiteral("host/localHoldDefaultZeroV1"), true);
+                    if (snap.local_hold_ms == 5000u && !m_localInputPreempt) {
+                        pf::svc::ServiceStatusSnapshot migrated{};
+                        std::string mig_err;
+                        if (pf::svc::ipc_set_config(pf::svc::kServicePipeNameW, snap.enabled, snap.inject_input,
+                                                    snap.enable_audio, snap.enable_clipboard, migrated, 2000, mig_err, 0u)) {
+                            snap = migrated;
+                        }
+                    }
+                }
+            }
+            m_localInputPreempt = (snap.local_hold_ms > 0u);
+            emit hostConfigChanged();
             m_hostPort = snap.port != 0 ? snap.port : PF_DEFAULT_PORT;
             m_hostDesktopName = QString::fromUtf8(snap.desktop_name.c_str());
             m_signalingOnline = snap.signaling_online;
@@ -662,6 +685,48 @@ void SessionLauncher::selectRemoteFormat(int codec, bool chroma444)
     m_pendingFormatSwitchDeadlineMs = QDateTime::currentMSecsSinceEpoch() + 3000;
     persistRemoteDeviceFormat(codec, chroma444);
     sendEmbeddedCommand(QStringLiteral("SELECT_FORMAT %1 %2\n").arg(codec).arg(chroma444 ? 1 : 0).toLatin1());
+}
+
+void SessionLauncher::setRemoteAudioMuted(bool muted)
+{
+    if (!m_hasActiveSession) {
+        return;
+    }
+    if (m_remoteAudioMuted != muted) {
+        m_remoteAudioMuted = muted;
+        emit remoteSessionChanged();
+    }
+    sendEmbeddedCommand(muted ? QByteArrayLiteral("SET_MUTE 1\n") : QByteArrayLiteral("SET_MUTE 0\n"));
+}
+
+void SessionLauncher::toggleRemoteAudioMute()
+{
+    setRemoteAudioMuted(!m_remoteAudioMuted);
+}
+
+void SessionLauncher::setRemoteSystemKeysGrabbed(bool grabbed)
+{
+    if (!m_hasActiveSession) {
+        return;
+    }
+    if (m_remoteSystemKeysGrabbed != grabbed) {
+        m_remoteSystemKeysGrabbed = grabbed;
+        emit remoteSessionChanged();
+    }
+    sendEmbeddedCommand(grabbed ? QByteArrayLiteral("SET_KEY_GRAB 1\n") : QByteArrayLiteral("SET_KEY_GRAB 0\n"));
+}
+
+void SessionLauncher::toggleRemoteSystemKeysGrab()
+{
+    setRemoteSystemKeysGrabbed(!m_remoteSystemKeysGrabbed);
+}
+
+void SessionLauncher::toggleRemoteRelativeMouse()
+{
+    if (!m_hasActiveSession) {
+        return;
+    }
+    sendEmbeddedCommand(QByteArrayLiteral("TOGGLE_REL_MOUSE\n"));
 }
 
 bool SessionLauncher::hasServerConfig() const
@@ -1083,6 +1148,32 @@ void SessionLauncher::parseRemoteToolbarLine(const QByteArray &payload)
             emit remoteDisplaysChanged();
         }
     }
+
+    bool sessionControlsChanged = false;
+    if (kv.contains(QStringLiteral("audio"))) {
+        const bool audioOn = kv.value(QStringLiteral("audio")) == QStringLiteral("1");
+        if (audioOn != m_remoteAudioActive) {
+            m_remoteAudioActive = audioOn;
+            sessionControlsChanged = true;
+        }
+    }
+    if (kv.contains(QStringLiteral("mute"))) {
+        const bool muteOn = kv.value(QStringLiteral("mute")) == QStringLiteral("1");
+        if (muteOn != m_remoteAudioMuted) {
+            m_remoteAudioMuted = muteOn;
+            sessionControlsChanged = true;
+        }
+    }
+    if (kv.contains(QStringLiteral("grab"))) {
+        const bool grabOn = kv.value(QStringLiteral("grab")) == QStringLiteral("1");
+        if (grabOn != m_remoteSystemKeysGrabbed) {
+            m_remoteSystemKeysGrabbed = grabOn;
+            sessionControlsChanged = true;
+        }
+    }
+    if (sessionControlsChanged) {
+        emit remoteSessionChanged();
+    }
 }
 
 void SessionLauncher::stopActiveSessionProcess(bool emitClosed)
@@ -1164,6 +1255,9 @@ void SessionLauncher::clearActiveSessionState(bool emitClosed)
     m_remoteSessionConnected = false;
     m_remoteFrameReady = false;
     m_remoteMouseLocked = false;
+    m_remoteAudioActive = true;
+    m_remoteAudioMuted = false;
+    m_remoteSystemKeysGrabbed = m_grabSystemKeysByDefault;
     m_remoteSessionTarget.clear();
     m_remoteSessionDeviceId.clear();
     m_remoteSessionDirectIp = false;
@@ -1425,6 +1519,10 @@ void SessionLauncher::setHostEnabled(bool enabled)
         return;
     }
     m_hostEnabled = enabled;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("host/enabled"), enabled);
+    }
     emit hostConfigChanged();
 
 #if defined(PF_HAS_WIN_SERVICE)
@@ -1448,6 +1546,10 @@ void SessionLauncher::setAllowRemoteInput(bool allow)
         return;
     }
     m_allowRemoteInput = allow;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("host/allowRemoteInput"), allow);
+    }
     emit hostConfigChanged();
 
 #if defined(PF_HAS_WIN_SERVICE)
@@ -1468,6 +1570,10 @@ void SessionLauncher::setShareAudio(bool share)
         return;
     }
     m_shareAudio = share;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("host/shareAudio"), share);
+    }
     emit hostConfigChanged();
 
 #if defined(PF_HAS_WIN_SERVICE)
@@ -1488,6 +1594,10 @@ void SessionLauncher::setShareClipboard(bool share)
         return;
     }
     m_shareClipboard = share;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("host/shareClipboard"), share);
+    }
     emit hostConfigChanged();
 
 #if defined(PF_HAS_WIN_SERVICE)
@@ -1499,6 +1609,47 @@ void SessionLauncher::setShareClipboard(bool share)
 
     if (m_hostEnabled) {
         restartLocalHost();
+    }
+}
+
+void SessionLauncher::setLocalInputPreempt(bool preempt)
+{
+    if (m_localInputPreempt == preempt) {
+        return;
+    }
+    m_localInputPreempt = preempt;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("host/localInputPreempt"), preempt);
+        settings.setValue(QStringLiteral("host/localHoldDefaultZeroV1"), true);
+    }
+    emit hostConfigChanged();
+
+#if defined(PF_HAS_WIN_SERVICE)
+    if (m_serviceManaged) {
+        pushConfigToService(m_hostEnabled, m_allowRemoteInput, m_shareAudio, m_shareClipboard);
+        return;
+    }
+#endif
+
+    if (m_hostEnabled) {
+        restartLocalHost();
+    }
+}
+
+void SessionLauncher::setGrabSystemKeysByDefault(bool grab)
+{
+    if (m_grabSystemKeysByDefault == grab) {
+        return;
+    }
+    m_grabSystemKeysByDefault = grab;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("remote/grabSystemKeys"), grab);
+    }
+    emit sessionOptionsChanged();
+    if (m_hasActiveSession) {
+        setRemoteSystemKeysGrabbed(grab);
     }
 }
 
@@ -1726,6 +1877,8 @@ void SessionLauncher::startLocalHost()
     if (!m_shareClipboard) {
         args.push_back(QStringLiteral("--no-clipboard"));
     }
+    args.push_back(QStringLiteral("--local-hold"));
+    args.push_back(m_localInputPreempt ? QStringLiteral("5000") : QStringLiteral("0"));
     const bool useCustomServer = !m_serverAddress.isEmpty();
     const bool useBuiltinServer = !useCustomServer && ServerSettings::hasBuiltin();
     if (useCustomServer) {
@@ -2086,6 +2239,9 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
         sessionArgs.push_back(QStringLiteral("--chroma"));
         sessionArgs.push_back(QStringLiteral("444"));
     }
+    if (!m_grabSystemKeysByDefault) {
+        sessionArgs.push_back(QStringLiteral("--no-grab-syskeys"));
+    }
 
     auto *process = new QProcess(this);
     m_sessionProcesses.push_back(process);
@@ -2104,6 +2260,9 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
     m_remoteSessionConnected = false;
     m_remoteFrameReady = false;
     m_remoteMouseLocked = false;
+    m_remoteAudioActive = true;
+    m_remoteAudioMuted = false;
+    m_remoteSystemKeysGrabbed = m_grabSystemKeysByDefault;
     m_remoteSessionTarget = target;
     m_remoteSessionDeviceId = (!directIp && m_history.find(target) != nullptr) ? target : QString();
     m_remoteSessionDirectIp = directIp;
@@ -2465,14 +2624,17 @@ void SessionLauncher::startServicePollWorker()
                             }
                         }
 
+                        const bool nextPreempt = (snap.local_hold_ms > 0u);
                         const bool cfgChanged = (m_hostEnabled != snap.enabled
                                                  || m_allowRemoteInput != snap.inject_input
                                                  || m_shareAudio != snap.enable_audio
-                                                 || m_shareClipboard != snap.enable_clipboard);
+                                                 || m_shareClipboard != snap.enable_clipboard
+                                                 || m_localInputPreempt != nextPreempt);
                         m_hostEnabled = snap.enabled;
                         m_allowRemoteInput = snap.inject_input;
                         m_shareAudio = snap.enable_audio;
                         m_shareClipboard = snap.enable_clipboard;
+                        m_localInputPreempt = nextPreempt;
                         if (cfgChanged) {
                             emit hostConfigChanged();
                         }
@@ -2605,7 +2767,9 @@ void SessionLauncher::pushConfigToService(bool enabled, bool allowInput, bool au
 {
     pf::svc::ServiceStatusSnapshot snap{};
     std::string err;
-    if (!pf::svc::ipc_set_config(pf::svc::kServicePipeNameW, enabled, allowInput, audio, clipboard, snap, 3000, err)) {
+    const uint32_t holdMs = m_localInputPreempt ? 5000u : 0u;
+    if (!pf::svc::ipc_set_config(pf::svc::kServicePipeNameW, enabled, allowInput, audio, clipboard, snap, 3000, err,
+                                 holdMs)) {
         m_serviceActionMessage = tr("配置下发至系统服务失败：%1").arg(QString::fromUtf8(err.c_str()));
         emit serviceStateChanged();
         pollSystemServiceAsync();

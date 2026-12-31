@@ -28,6 +28,9 @@ Item {
         property int restoreDirectCount: 0
         property int oneToOneCount: 0
         property int fullscreenCount: 0
+        property int muteToggleCount: 0
+        property int sysKeysToggleCount: 0
+        property int relMouseToggleCount: 0
 
         function init() {
             selectedDisplays = []
@@ -36,6 +39,9 @@ Item {
             restoreDirectCount = 0
             oneToOneCount = 0
             fullscreenCount = 0
+            muteToggleCount = 0
+            sysKeysToggleCount = 0
+            relMouseToggleCount = 0
             bar = createTemporaryObject(toolbarComponent, stage, {
                 remoteWidth: 1920,
                 remoteHeight: 1080,
@@ -73,6 +79,9 @@ Item {
             bar.restoreDirectRequested.connect(() => { restoreDirectCount += 1 })
             bar.oneToOneRequested.connect(() => { oneToOneCount += 1 })
             bar.fullscreenToggleRequested.connect(() => { fullscreenCount += 1 })
+            bar.audioMuteToggleRequested.connect(() => { muteToggleCount += 1 })
+            bar.systemKeysGrabToggleRequested.connect(() => { sysKeysToggleCount += 1 })
+            bar.relativeMouseToggleRequested.connect(() => { relMouseToggleCount += 1 })
             waitForRendering(bar)
         }
 
@@ -408,6 +417,47 @@ Item {
             tryVerify(() => popup.visible)
             bar.canRestoreDirect = false
             tryVerify(() => !popup.visible)
+        }
+
+        function test_muteSysKeysAndShortcutsPopup() {
+            const muteBtn = control("toolbarMuteButton")
+            const sysKeysBtn = control("toolbarSysKeysButton")
+            const scBtn = control("toolbarShortcutsButton")
+            const scPopup = control("toolbarShortcutsPopup")
+
+            verify(muteBtn.visible)
+            verify(sysKeysBtn.visible)
+            verify(scBtn.visible)
+            compare(control("toolbarMuteIcon").glyph, "volume")
+            compare(control("toolbarSysKeysIcon").glyph, "lock")
+
+            mouseClick(muteBtn)
+            compare(muteToggleCount, 1)
+            bar.audioMuted = true
+            waitForRendering(bar)
+            compare(control("toolbarMuteIcon").glyph, "volume-off")
+
+            mouseClick(sysKeysBtn)
+            compare(sysKeysToggleCount, 1)
+            bar.systemKeysGrabbed = false
+            waitForRendering(bar)
+            compare(control("toolbarSysKeysIcon").glyph, "unlock")
+
+            // 打开快捷键与实时控制浮层并验证菜单内开关
+            mouseClick(scBtn)
+            tryVerify(() => scPopup.visible)
+            const popSys = findChild(scPopup.contentItem, "popupToggleSysKeys")
+            const popMute = findChild(scPopup.contentItem, "popupToggleMute")
+            const popRel = findChild(scPopup.contentItem, "popupToggleRelMouse")
+            verify(popSys && popMute && popRel)
+
+            mouseClick(popSys)
+            compare(sysKeysToggleCount, 2)
+            mouseClick(popMute)
+            compare(muteToggleCount, 2)
+            mouseClick(popRel)
+            compare(relMouseToggleCount, 1)
+            tryVerify(() => !scPopup.visible)
         }
     }
 }

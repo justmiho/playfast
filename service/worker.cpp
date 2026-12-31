@@ -280,6 +280,14 @@ int run_worker(const std::string &raw_data_dir, const std::wstring &pipe_name, c
                     cmd.new_config.enable_audio = flag;
                 } else if (k == "clipboard") {
                     cmd.new_config.enable_clipboard = flag;
+                } else if (k == "local_hold") {
+                    unsigned long hold_val = 0;
+                    char *end_ptr = nullptr;
+                    const std::string hold_str(v);
+                    hold_val = std::strtoul(hold_str.c_str(), &end_ptr, 10);
+                    if (end_ptr != hold_str.c_str() && *end_ptr == '\0' && hold_val <= 60000ul) {
+                        cmd.new_config.local_hold_ms = static_cast<uint32_t>(hold_val);
+                    }
                 } else if (k == "server") {
                     cmd.new_config.server_address = unescape_ipc_value(v);
                 } else if (k == "server_key") {
@@ -425,6 +433,7 @@ int run_worker(const std::string &raw_data_dir, const std::wstring &pipe_name, c
         s.inject_input = cfg.inject_input;
         s.enable_audio = cfg.enable_audio;
         s.enable_clipboard = cfg.enable_clipboard;
+        s.local_hold_ms = cfg.local_hold_ms;
         s.port = cfg.port;
         s.session_id = session_id;
         s.desktop_name = query_active_desktop_name();
@@ -518,6 +527,7 @@ int run_worker(const std::string &raw_data_dir, const std::wstring &pipe_name, c
                 const bool changed = (next_cfg.enabled != cfg.enabled || next_cfg.inject_input != cfg.inject_input
                                       || next_cfg.enable_audio != cfg.enable_audio
                                       || next_cfg.enable_clipboard != cfg.enable_clipboard
+                                      || next_cfg.local_hold_ms != cfg.local_hold_ms
                                       || next_cfg.server_address != cfg.server_address
                                       || next_cfg.server_key != cfg.server_key);
                 if (!save_service_config(data_dir, next_cfg, err)) {

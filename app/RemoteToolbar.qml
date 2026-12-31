@@ -44,13 +44,20 @@ Rectangle {
 
     property bool fullscreen: false
     property bool agentReady: false
-    readonly property bool compactAgent: agentReady && width < 990
+    property bool audioActive: true
+    property bool audioMuted: false
+    property bool systemKeysGrabbed: true
+    property bool mouseLocked: false
+    readonly property bool compactAgent: agentReady && width < 1060
 
     signal agentRequested()
     signal displaySelected(int displayIndex)
     signal formatSelected(int codec, bool chroma444)
     signal forceRelayRequested()
     signal restoreDirectRequested()
+    signal audioMuteToggleRequested()
+    signal systemKeysGrabToggleRequested()
+    signal relativeMouseToggleRequested()
     signal oneToOneRequested()
     signal fullscreenToggleRequested()
 
@@ -69,10 +76,10 @@ Rectangle {
         return "--"
     }
     readonly property bool canOneToOne: (remotePhysicalWidth > 0 && remotePhysicalHeight > 0) || (remoteWidth > 0 && remoteHeight > 0)
-    readonly property bool popupOpen: displayPopup.visible || codecPopup.visible || connectionPopup.visible
+    readonly property bool popupOpen: displayPopup.visible || codecPopup.visible || connectionPopup.visible || shortcutsPopup.visible
     readonly property bool hovered: barHover.hovered || displayButton.hovered || codecButton.hovered
         || chroma444Button.hovered || connectionButton.hovered || oneToOneButton.hovered || fullscreenButton.hovered
-        || agentButton.hovered
+        || agentButton.hovered || muteButton.hovered || sysKeysButton.hovered || shortcutsButton.hovered
 
     readonly property color surfaceBg: {
         if (floatingOverlay)
@@ -102,6 +109,7 @@ Rectangle {
         displayPopup.close()
         codecPopup.close()
         connectionPopup.close()
+        shortcutsPopup.close()
     }
 
     onHasConnectionDropdownChanged: {
@@ -158,7 +166,7 @@ Rectangle {
         Item {
             id: resolutionMetric
             objectName: "toolbarResolution"
-            visible: !bar.agentReady || bar.width >= 960
+            visible: !bar.agentReady || bar.width >= 1060
             Layout.alignment: Qt.AlignVCenter
             implicitWidth: resolutionRow.implicitWidth + 10
             implicitHeight: 24
@@ -1064,6 +1072,402 @@ Rectangle {
             onClicked: {
                 bar.closePopups()
                 bar.agentRequested()
+            }
+        }
+
+        // 远端音频静音开关按钮 (Ctrl+Alt+M)
+        AbstractButton {
+            id: muteButton
+            objectName: "toolbarMuteButton"
+            visible: bar.audioActive && bar.width >= (bar.agentReady ? 920 : 580)
+            Layout.alignment: Qt.AlignVCenter
+            implicitWidth: 26
+            implicitHeight: 24
+            hoverEnabled: true
+            focusPolicy: Qt.NoFocus
+            Accessible.name: bar.audioMuted ? qsTr("恢复远端声音") : qsTr("静音远端声音")
+
+            background: Rectangle {
+                radius: 6
+                color: {
+                    if (bar.audioMuted)
+                        return Qt.alpha("#ff7b72", muteButton.down ? 0.28 : (muteButton.hovered ? 0.20 : 0.12))
+                    return muteButton.down ? bar.pressBg : (muteButton.hovered ? bar.hoverBg : "transparent")
+                }
+                border.width: 1
+                border.color: bar.audioMuted
+                    ? Qt.alpha("#ff7b72", 0.45)
+                    : (muteButton.hovered ? bar.pillBorder : Qt.alpha(bar.pillBorder, 0.7))
+                Behavior on color { ColorAnimation { duration: 90 } }
+            }
+
+            contentItem: Item {
+                HomeIcon {
+                    objectName: "toolbarMuteIcon"
+                    anchors.centerIn: parent
+                    width: 14
+                    height: 14
+                    glyph: bar.audioMuted ? "volume-off" : "volume"
+                    ink: bar.audioMuted ? (bar.darkMode ? "#ff7b72" : "#c6372c") : bar.primaryInk
+                }
+            }
+
+            HoverHandler { cursorShape: Qt.PointingHandCursor }
+
+            AppToolTip {
+                darkMode: bar.darkMode
+                useWindowPopup: bar.useWindowPopup
+                visible: muteButton.hovered
+                delay: 350
+                y: parent.height + 6
+                text: bar.audioMuted
+                    ? qsTr("已静音远端声音，点击恢复 (Ctrl+Alt+M)")
+                    : qsTr("静音远端声音 (Ctrl+Alt+M)")
+            }
+
+            onClicked: {
+                bar.closePopups()
+                bar.audioMuteToggleRequested()
+            }
+        }
+
+        // 系统快捷键独占拦截开关按钮 (Ctrl+Alt+G)：拦截 Win / Alt+Tab / Alt+F4 仅发给远端
+        AbstractButton {
+            id: sysKeysButton
+            objectName: "toolbarSysKeysButton"
+            visible: bar.width >= (bar.agentReady ? 880 : 540)
+            Layout.alignment: Qt.AlignVCenter
+            implicitWidth: 26
+            implicitHeight: 24
+            hoverEnabled: true
+            focusPolicy: Qt.NoFocus
+            Accessible.name: bar.systemKeysGrabbed ? qsTr("已锁定系统快捷键") : qsTr("未锁定系统快捷键")
+
+            background: Rectangle {
+                radius: 6
+                color: {
+                    if (bar.systemKeysGrabbed)
+                        return Qt.alpha(bar.accent, sysKeysButton.down ? 0.28 : (sysKeysButton.hovered ? 0.20 : 0.12))
+                    return sysKeysButton.down ? bar.pressBg : (sysKeysButton.hovered ? bar.hoverBg : "transparent")
+                }
+                border.width: 1
+                border.color: bar.systemKeysGrabbed
+                    ? Qt.alpha(bar.accent, 0.45)
+                    : (sysKeysButton.hovered ? bar.pillBorder : Qt.alpha(bar.pillBorder, 0.7))
+                Behavior on color { ColorAnimation { duration: 90 } }
+            }
+
+            contentItem: Item {
+                HomeIcon {
+                    objectName: "toolbarSysKeysIcon"
+                    anchors.centerIn: parent
+                    width: 14
+                    height: 14
+                    glyph: bar.systemKeysGrabbed ? "lock" : "unlock"
+                    ink: bar.systemKeysGrabbed ? bar.accent : bar.mutedInk
+                }
+            }
+
+            HoverHandler { cursorShape: Qt.PointingHandCursor }
+
+            AppToolTip {
+                darkMode: bar.darkMode
+                useWindowPopup: bar.useWindowPopup
+                visible: sysKeysButton.hovered
+                delay: 350
+                y: parent.height + 6
+                text: bar.systemKeysGrabbed
+                    ? qsTr("已锁定系统键：Win / Alt+Tab / Alt+F4 仅发往远端 (Ctrl+Alt+G)")
+                    : qsTr("未锁定系统键：点击开启拦截，避免同时触发本机开始菜单 (Ctrl+Alt+G)")
+            }
+
+            onClicked: {
+                bar.closePopups()
+                bar.systemKeysGrabToggleRequested()
+            }
+        }
+
+        // 控制开关与快捷键速查面板按钮
+        AbstractButton {
+            id: shortcutsButton
+            objectName: "toolbarShortcutsButton"
+            visible: bar.width >= (bar.agentReady ? 830 : 500)
+            Layout.alignment: Qt.AlignVCenter
+            implicitWidth: 26
+            implicitHeight: 24
+            hoverEnabled: true
+            focusPolicy: Qt.NoFocus
+            Accessible.name: qsTr("控制与快捷键")
+
+            background: Rectangle {
+                radius: 6
+                color: (shortcutsButton.down || shortcutsPopup.visible)
+                    ? bar.pressBg
+                    : (shortcutsButton.hovered ? bar.hoverBg : "transparent")
+                border.width: 1
+                border.color: (shortcutsButton.hovered || shortcutsPopup.visible)
+                    ? bar.pillBorder
+                    : Qt.alpha(bar.pillBorder, 0.7)
+                Behavior on color { ColorAnimation { duration: 90 } }
+            }
+
+            contentItem: Item {
+                HomeIcon {
+                    anchors.centerIn: parent
+                    width: 14
+                    height: 14
+                    glyph: "keyboard"
+                    ink: bar.primaryInk
+                }
+            }
+
+            HoverHandler { cursorShape: Qt.PointingHandCursor }
+
+            AppToolTip {
+                darkMode: bar.darkMode
+                useWindowPopup: bar.useWindowPopup
+                visible: shortcutsButton.hovered && !shortcutsPopup.visible
+                delay: 350
+                y: parent.height + 6
+                text: qsTr("控制开关与快捷键列表")
+            }
+
+            onClicked: {
+                displayPopup.close()
+                codecPopup.close()
+                connectionPopup.close()
+                if (shortcutsPopup.visible)
+                    shortcutsPopup.close()
+                else
+                    shortcutsPopup.open()
+            }
+
+            Popup {
+                id: shortcutsPopup
+                objectName: "toolbarShortcutsPopup"
+                parent: shortcutsButton
+                popupType: bar.useWindowPopup ? Popup.Window : Popup.Item
+                x: Math.round(shortcutsButton.width - width)
+                y: shortcutsButton.height + 4
+                width: 288
+                padding: 6
+                margins: 4
+                modal: false
+                focus: true
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+
+                background: Rectangle {
+                    radius: 8
+                    color: bar.popupBg
+                    border.width: 1
+                    border.color: bar.popupBorder
+                }
+
+                contentItem: ColumnLayout {
+                    id: shortcutsCol
+                    spacing: 2
+
+                    Text {
+                        Layout.leftMargin: 8
+                        Layout.rightMargin: 8
+                        Layout.topMargin: 2
+                        Layout.bottomMargin: 2
+                        text: qsTr("实时控制开关")
+                        color: bar.mutedInk
+                        font.pixelSize: 11
+                    }
+
+                    // 1. 锁定系统键 (Ctrl+Alt+G)
+                    AbstractButton {
+                        id: popupSysKeysItem
+                        objectName: "popupToggleSysKeys"
+                        Layout.fillWidth: true
+                        implicitHeight: 30
+                        leftPadding: 8
+                        rightPadding: 8
+                        hoverEnabled: true
+                        focusPolicy: Qt.NoFocus
+                        background: Rectangle {
+                            radius: 6
+                            color: popupSysKeysItem.down ? bar.pressBg : (popupSysKeysItem.hovered ? bar.hoverBg : "transparent")
+                        }
+                        contentItem: RowLayout {
+                            spacing: 7
+                            Item {
+                                implicitWidth: 13; implicitHeight: 13
+                                HomeIcon {
+                                    visible: bar.systemKeysGrabbed
+                                    anchors.centerIn: parent
+                                    width: 13; height: 13
+                                    glyph: "check"
+                                    ink: bar.accent
+                                }
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: qsTr("锁定系统键 (Win / Alt+Tab)")
+                                color: bar.primaryInk
+                                font.pixelSize: 12
+                                font.weight: bar.systemKeysGrabbed ? Font.DemiBold : Font.Normal
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                text: "Ctrl+Alt+G"
+                                color: bar.mutedInk
+                                font.family: "Cascadia Mono, Consolas, monospace"
+                                font.pixelSize: 11
+                            }
+                        }
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        onClicked: bar.systemKeysGrabToggleRequested()
+                    }
+
+                    // 2. 静音远端声音 (Ctrl+Alt+M)
+                    AbstractButton {
+                        id: popupMuteItem
+                        objectName: "popupToggleMute"
+                        visible: bar.audioActive
+                        Layout.fillWidth: true
+                        implicitHeight: 30
+                        leftPadding: 8
+                        rightPadding: 8
+                        hoverEnabled: true
+                        focusPolicy: Qt.NoFocus
+                        background: Rectangle {
+                            radius: 6
+                            color: popupMuteItem.down ? bar.pressBg : (popupMuteItem.hovered ? bar.hoverBg : "transparent")
+                        }
+                        contentItem: RowLayout {
+                            spacing: 7
+                            Item {
+                                implicitWidth: 13; implicitHeight: 13
+                                HomeIcon {
+                                    visible: bar.audioMuted
+                                    anchors.centerIn: parent
+                                    width: 13; height: 13
+                                    glyph: "check"
+                                    ink: bar.accent
+                                }
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: qsTr("静音远端声音")
+                                color: bar.primaryInk
+                                font.pixelSize: 12
+                                font.weight: bar.audioMuted ? Font.DemiBold : Font.Normal
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                text: "Ctrl+Alt+M"
+                                color: bar.mutedInk
+                                font.family: "Cascadia Mono, Consolas, monospace"
+                                font.pixelSize: 11
+                            }
+                        }
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        onClicked: bar.audioMuteToggleRequested()
+                    }
+
+                    // 3. 切换 3D 游戏相对鼠标捕获 (Ctrl+Alt+R)
+                    AbstractButton {
+                        id: popupRelMouseItem
+                        objectName: "popupToggleRelMouse"
+                        Layout.fillWidth: true
+                        implicitHeight: 30
+                        leftPadding: 8
+                        rightPadding: 8
+                        hoverEnabled: true
+                        focusPolicy: Qt.NoFocus
+                        background: Rectangle {
+                            radius: 6
+                            color: popupRelMouseItem.down ? bar.pressBg : (popupRelMouseItem.hovered ? bar.hoverBg : "transparent")
+                        }
+                        contentItem: RowLayout {
+                            spacing: 7
+                            Item {
+                                implicitWidth: 13; implicitHeight: 13
+                                HomeIcon {
+                                    visible: bar.mouseLocked
+                                    anchors.centerIn: parent
+                                    width: 13; height: 13
+                                    glyph: "check"
+                                    ink: bar.accent
+                                }
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: bar.mouseLocked ? qsTr("释放游戏鼠标锁定") : qsTr("暂停/恢复游戏鼠标锁定")
+                                color: bar.primaryInk
+                                font.pixelSize: 12
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                text: "Ctrl+Alt+R"
+                                color: bar.mutedInk
+                                font.family: "Cascadia Mono, Consolas, monospace"
+                                font.pixelSize: 11
+                            }
+                        }
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        onClicked: {
+                            shortcutsPopup.close()
+                            bar.relativeMouseToggleRequested()
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        Layout.bottomMargin: 4
+                        Layout.leftMargin: 6
+                        Layout.rightMargin: 6
+                        height: 1
+                        color: bar.hairlineColor
+                    }
+
+                    Text {
+                        Layout.leftMargin: 8
+                        Layout.rightMargin: 8
+                        Layout.bottomMargin: 2
+                        text: qsTr("更多快捷键")
+                        color: bar.mutedInk
+                        font.pixelSize: 11
+                    }
+
+                    Repeater {
+                        model: [
+                            { label: qsTr("全屏 / 退出全屏"), key: "Ctrl+Alt+Enter" },
+                            { label: qsTr("切换下一块远端显示器"), key: "Ctrl+Alt+N" },
+                            { label: qsTr("切换第 1~9 块远端显示器"), key: "Ctrl+Alt+1~9" },
+                            { label: qsTr("打开 / 聚焦 AI 悬浮条"), key: "Ctrl+Alt+A" },
+                            { label: qsTr("开启 / 暂停 AI 实时语音"), key: "Ctrl+Space" }
+                        ]
+                        delegate: Item {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            implicitHeight: 24
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 8
+                                anchors.rightMargin: 8
+                                spacing: 8
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: modelData.label
+                                    color: bar.mutedInk
+                                    font.pixelSize: 11
+                                    elide: Text.ElideRight
+                                }
+                                Text {
+                                    text: modelData.key
+                                    color: bar.primaryInk
+                                    font.family: "Cascadia Mono, Consolas, monospace"
+                                    font.pixelSize: 11
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

@@ -17,7 +17,7 @@ struct ServiceConfig {
     std::string bind_address = "0.0.0.0";
     uint32_t bitrate_kbps = 0;    // 0 = 默认码率
     uint32_t capture_output = 0;  // 初始采集显示器序号
-    uint32_t local_hold_ms = 5000;
+    uint32_t local_hold_ms = 0;   // 默认 0（关闭被控端物理键鼠 5 秒抢占锁定）
     pf_chroma chroma = PF_CHROMA_420;
     std::string server_address;
     std::string server_key;

@@ -42,6 +42,7 @@ struct ServiceStatusSnapshot {
     uint16_t port = 0;
     uint32_t active_display_index = 0; // 0-based
     uint32_t display_count = 0;
+    uint32_t local_hold_ms = 0;
     uint32_t local_input_remaining_ms = 0;
     uint32_t session_id = 0;
     double fps = 0.0;
@@ -76,7 +77,8 @@ bool send_pipe_request(const std::wstring &pipe_name, std::string_view request_l
 bool ipc_query_status(const std::wstring &pipe_name, ServiceStatusSnapshot &out, uint32_t timeout_ms,
                       std::string &error);
 bool ipc_set_config(const std::wstring &pipe_name, bool enabled, bool inject_input, bool enable_audio,
-                    bool enable_clipboard, ServiceStatusSnapshot &out, uint32_t timeout_ms, std::string &error);
+                    bool enable_clipboard, ServiceStatusSnapshot &out, uint32_t timeout_ms, std::string &error,
+                    uint32_t local_hold_ms = 0);
 bool ipc_set_server(const std::wstring &pipe_name, std::string_view server_address, std::string_view server_key,
                     ServiceStatusSnapshot &out, uint32_t timeout_ms, std::string &error);
 bool ipc_set_identity(const std::wstring &pipe_name, std::string_view device_id, std::string_view access_code,

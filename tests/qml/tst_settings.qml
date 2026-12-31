@@ -373,5 +373,49 @@ Item {
             compare(primaryBtn.text, "安装并启用服务")
             verify(!uninstallBtn.visible)
         }
+
+        function test_controlAndShortcutsTab() {
+            const ctrlTab = control("settingsTab-control")
+            const ctrlPanel = control("settingsPanel-control")
+            const grabToggle = control("toggleGrabSystemKeys")
+            const hostToggle = control("toggleHostEnabled")
+            const inputToggle = control("toggleAllowRemoteInput")
+            const audioToggle = control("toggleShareAudio")
+            const clipToggle = control("toggleShareClipboard")
+            const preemptToggle = control("toggleLocalInputPreempt")
+            const scCard = control("shortcutsSummaryCard")
+
+            verify(!ctrlTab.selected)
+            verify(!ctrlPanel.visible)
+
+            mouseClick(ctrlTab)
+            waitForRendering(ctrlPanel)
+            verify(ctrlTab.selected)
+            verify(ctrlPanel.visible)
+            verify(scCard.visible)
+
+            // 验证默认状态：系统键拦截默认开，5 秒本地物理抢占默认关
+            compare(backend.grabSystemKeysByDefault, true)
+            compare(backend.localInputPreempt, false)
+            compare(backend.hostEnabled, true)
+            compare(backend.allowRemoteInput, true)
+            compare(backend.shareAudio, true)
+            compare(backend.shareClipboard, true)
+
+            mouseClick(grabToggle)
+            compare(backend.grabSystemKeysByDefault, false)
+            mouseClick(preemptToggle)
+            compare(backend.localInputPreempt, true)
+            mouseClick(audioToggle)
+            compare(backend.shareAudio, false)
+            mouseClick(clipToggle)
+            compare(backend.shareClipboard, false)
+            mouseClick(inputToggle)
+            compare(backend.allowRemoteInput, false)
+            verify(!preemptToggle.enabled)
+            mouseClick(hostToggle)
+            compare(backend.hostEnabled, false)
+            verify(!inputToggle.enabled)
+        }
     }
 }

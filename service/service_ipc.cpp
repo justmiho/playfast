@@ -190,6 +190,7 @@ std::string format_status_response(const ServiceStatusSnapshot &s)
         << " inject=" << (s.inject_input ? 1 : 0)
         << " audio=" << (s.enable_audio ? 1 : 0)
         << " clipboard=" << (s.enable_clipboard ? 1 : 0)
+        << " local_hold=" << s.local_hold_ms
         << " disp=" << (s.active_display_index + 1u) << "/" << s.display_count
         << " inputs=" << s.inputs_received
         << " local_block=" << (s.local_input_blocked ? 1 : 0)
@@ -281,6 +282,8 @@ bool parse_status_response(std::string_view line, ServiceStatusSnapshot &out, st
             out.enable_audio = (u != 0);
         } else if (key == "clipboard" && parse_u64(val, u)) {
             out.enable_clipboard = (u != 0);
+        } else if (key == "local_hold" && parse_u64(val, u) && u <= 60000) {
+            out.local_hold_ms = static_cast<uint32_t>(u);
         } else if (key == "disp") {
             const size_t slash = val.find('/');
             if (slash != std::string_view::npos) {
@@ -508,11 +511,13 @@ bool ipc_query_status(const std::wstring &pipe_name, ServiceStatusSnapshot &out,
 }
 
 bool ipc_set_config(const std::wstring &pipe_name, bool enabled, bool inject_input, bool enable_audio,
-                    bool enable_clipboard, ServiceStatusSnapshot &out, uint32_t timeout_ms, std::string &error)
+                    bool enable_clipboard, ServiceStatusSnapshot &out, uint32_t timeout_ms, std::string &error,
+                    uint32_t local_hold_ms)
 {
-    char req[160];
-    std::snprintf(req, sizeof(req), "SET_CONFIG enabled=%u inject=%u audio=%u clipboard=%u", enabled ? 1u : 0u,
-                  inject_input ? 1u : 0u, enable_audio ? 1u : 0u, enable_clipboard ? 1u : 0u);
+    char req[192];
+    std::snprintf(req, sizeof(req), "SET_CONFIG enabled=%u inject=%u audio=%u clipboard=%u local_hold=%u",
+                  enabled ? 1u : 0u, inject_input ? 1u : 0u, enable_audio ? 1u : 0u, enable_clipboard ? 1u : 0u,
+                  local_hold_ms <= 60000u ? local_hold_ms : 0u);
     std::string resp;
     if (!send_pipe_request(pipe_name, req, resp, timeout_ms, error)) {
         return false;

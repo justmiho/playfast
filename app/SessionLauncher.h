@@ -45,6 +45,9 @@ class SessionLauncher : public QObject
     Q_PROPERTY(QString remoteSessionStats READ remoteSessionStats NOTIFY remoteSessionChanged)
     Q_PROPERTY(bool remoteViewportVisible READ remoteViewportVisible WRITE setRemoteViewportVisible NOTIFY remoteSessionChanged)
     Q_PROPERTY(bool remoteMouseLocked READ remoteMouseLocked NOTIFY remoteSessionChanged)
+    Q_PROPERTY(bool remoteAudioActive READ remoteAudioActive NOTIFY remoteSessionChanged)
+    Q_PROPERTY(bool remoteAudioMuted READ remoteAudioMuted NOTIFY remoteSessionChanged)
+    Q_PROPERTY(bool remoteSystemKeysGrabbed READ remoteSystemKeysGrabbed NOTIFY remoteSessionChanged)
     Q_PROPERTY(int remoteVideoWidth READ remoteVideoWidth NOTIFY remoteTelemetryChanged)
     Q_PROPERTY(int remoteVideoHeight READ remoteVideoHeight NOTIFY remoteTelemetryChanged)
     Q_PROPERTY(int remotePhysicalWidth READ remotePhysicalWidth NOTIFY remoteDisplaysChanged)
@@ -88,6 +91,8 @@ class SessionLauncher : public QObject
     Q_PROPERTY(bool allowRemoteInput READ allowRemoteInput WRITE setAllowRemoteInput NOTIFY hostConfigChanged)
     Q_PROPERTY(bool shareAudio READ shareAudio WRITE setShareAudio NOTIFY hostConfigChanged)
     Q_PROPERTY(bool shareClipboard READ shareClipboard WRITE setShareClipboard NOTIFY hostConfigChanged)
+    Q_PROPERTY(bool localInputPreempt READ localInputPreempt WRITE setLocalInputPreempt NOTIFY hostConfigChanged)
+    Q_PROPERTY(bool grabSystemKeysByDefault READ grabSystemKeysByDefault WRITE setGrabSystemKeysByDefault NOTIFY sessionOptionsChanged)
     Q_PROPERTY(bool preferChroma444 READ preferChroma444 WRITE setPreferChroma444 NOTIFY sessionOptionsChanged)
     Q_PROPERTY(bool forceRelay READ forceRelay WRITE setForceRelay NOTIFY sessionOptionsChanged)
     Q_PROPERTY(QString serverAddress READ serverAddress NOTIFY serverConfigChanged)
@@ -133,6 +138,9 @@ public:
     bool remoteViewportVisible() const { return m_remoteViewportVisible; }
     void setRemoteViewportVisible(bool visible);
     bool remoteMouseLocked() const { return m_remoteMouseLocked; }
+    bool remoteAudioActive() const { return m_remoteAudioActive; }
+    bool remoteAudioMuted() const { return m_remoteAudioMuted; }
+    bool remoteSystemKeysGrabbed() const { return m_remoteSystemKeysGrabbed; }
     int remoteVideoWidth() const { return m_remoteVideoWidth; }
     int remoteVideoHeight() const { return m_remoteVideoHeight; }
     int remotePhysicalWidth() const { return m_remotePhysicalWidth > 0 ? m_remotePhysicalWidth : m_remoteVideoWidth; }
@@ -186,6 +194,12 @@ public:
     bool shareClipboard() const { return m_shareClipboard; }
     void setShareClipboard(bool share);
 
+    bool localInputPreempt() const { return m_localInputPreempt; }
+    void setLocalInputPreempt(bool preempt);
+
+    bool grabSystemKeysByDefault() const { return m_grabSystemKeysByDefault; }
+    void setGrabSystemKeysByDefault(bool grab);
+
     bool preferChroma444() const { return m_preferChroma444; }
     void setPreferChroma444(bool prefer);
 
@@ -229,6 +243,11 @@ public:
     Q_INVOKABLE void forceRemoteRelay();
     // 仅当本次会话是从 P2P 直连切到中继时，允许断开并切回 P2P 直连。
     Q_INVOKABLE void restoreRemoteDirect();
+    Q_INVOKABLE void setRemoteAudioMuted(bool muted);
+    Q_INVOKABLE void toggleRemoteAudioMute();
+    Q_INVOKABLE void setRemoteSystemKeysGrabbed(bool grabbed);
+    Q_INVOKABLE void toggleRemoteSystemKeysGrab();
+    Q_INVOKABLE void toggleRemoteRelativeMouse();
     Q_INVOKABLE void resizeWindowToRemoteOneToOne(qreal topChromeHeight, qreal sideInset, qreal bottomInset);
     Q_INVOKABLE bool updatePairingCode(const QString &code);
     Q_INVOKABLE bool rotatePairingCode();
@@ -328,6 +347,8 @@ private:
     bool m_allowRemoteInput = true;
     bool m_shareAudio = true;
     bool m_shareClipboard = true;
+    bool m_localInputPreempt = false;
+    bool m_grabSystemKeysByDefault = true;
     bool m_preferChroma444 = false;
     bool m_forceRelay = false;
     QString m_serverAddress;
@@ -369,6 +390,9 @@ private:
     bool m_remoteSessionConnected = false;
     bool m_remoteFrameReady = false;
     bool m_remoteMouseLocked = false;
+    bool m_remoteAudioActive = true;
+    bool m_remoteAudioMuted = false;
+    bool m_remoteSystemKeysGrabbed = true;
     bool m_remoteViewportVisible = false;
     bool m_hasRemoteViewportRect = false;
     QRect m_remoteViewportRect;

@@ -19,6 +19,7 @@ FocusScope {
     readonly property bool showAgentTab: Boolean(backend && backend.agentSupported)
     readonly property var tabs: {
         const items = [{ id: "display", label: qsTr("显示"), glyph: "device" },
+                       { id: "control", label: qsTr("控制与快捷键"), glyph: "keyboard" },
                        { id: "network", label: qsTr("网络"), glyph: "network" }]
         if (showAgentTab) items.push({ id: "agent", label: qsTr("AI 助手"), glyph: "assistant" })
         if (showServiceTab) items.push({ id: "service", label: qsTr("系统服务"), glyph: "shield" })
@@ -567,6 +568,305 @@ FocusScope {
                         Layout.fillWidth: true
                         height: 1
                         color: page.line
+                    }
+                }
+
+                // “控制与快捷键” Tab 内容
+                ColumnLayout {
+                    objectName: "settingsPanel-control"
+                    visible: page.currentTab === "control"
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    component SettingsSwitchRow: RowLayout {
+                        id: swRow
+                        required property string toggleName
+                        required property string title
+                        required property string subtitle
+                        required property bool checked
+                        property bool switchEnabled: true
+                        signal toggled(bool nextChecked)
+
+                        Layout.fillWidth: true
+                        Layout.topMargin: 16
+                        Layout.bottomMargin: 16
+                        spacing: 20
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: swRow.title
+                                color: swRow.switchEnabled ? page.ink : page.muted
+                                font.pixelSize: 15
+                                font.weight: Font.DemiBold
+                                wrapMode: Text.Wrap
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: swRow.subtitle
+                                color: page.muted
+                                font.pixelSize: 13
+                                lineHeight: 1.3
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        AbstractButton {
+                            id: pillToggle
+                            objectName: swRow.toggleName
+                            Layout.alignment: Qt.AlignVCenter
+                            implicitWidth: 44
+                            implicitHeight: 24
+                            enabled: swRow.switchEnabled
+                            opacity: enabled ? 1.0 : 0.45
+                            hoverEnabled: true
+                            Accessible.role: Accessible.CheckBox
+                            Accessible.name: swRow.title
+                            Accessible.checked: swRow.checked
+
+                            background: Rectangle {
+                                radius: 12
+                                color: swRow.checked
+                                    ? (pillToggle.down ? Qt.darker(page.accent, 1.12) : page.accent)
+                                    : (page.darkMode ? "#2e3038" : "#cfd5df")
+                                border.width: 1
+                                border.color: swRow.checked ? page.accent : page.line
+                                Behavior on color { ColorAnimation { duration: 120 } }
+
+                                Rectangle {
+                                    width: 18
+                                    height: 18
+                                    radius: 9
+                                    y: 2
+                                    x: swRow.checked ? 23 : 3
+                                    color: swRow.checked ? page.contrastingInk(page.accent) : "#ffffff"
+                                    Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                                }
+                            }
+
+                            HoverHandler {
+                                cursorShape: pillToggle.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            }
+
+                            onClicked: swRow.toggled(!swRow.checked)
+                        }
+                    }
+
+                    Text {
+                        text: qsTr("控制与快捷键")
+                        color: page.ink
+                        font.pixelSize: 22
+                        font.weight: Font.DemiBold
+                    }
+
+                    Text {
+                        Layout.topMargin: 8
+                        Layout.fillWidth: true
+                        text: qsTr("管理远控时的系统按键拦截、此电脑作为被控端的共享权限，以及所有远控与 AI 快捷键。")
+                        color: page.muted
+                        font.pixelSize: 13
+                        wrapMode: Text.Wrap
+                    }
+
+                    Rectangle {
+                        Layout.topMargin: 18
+                        Layout.fillWidth: true
+                        height: 1
+                        color: page.line
+                    }
+
+                    // 1. 主控端体验
+                    Text {
+                        Layout.topMargin: 20
+                        text: qsTr("主控端（控制远端电脑时）")
+                        color: page.muted
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+
+                    SettingsSwitchRow {
+                        toggleName: "toggleGrabSystemKeys"
+                        title: qsTr("默认锁定系统快捷键（Win / Alt+Tab / Alt+F4）")
+                        subtitle: qsTr("当焦点在远控画面上时，将 Win、Win+组合键、Alt+Tab、Alt+F4 仅发给远端电脑，避免同时触发本机开始菜单或切走本机窗口。远控中可随时在顶部工具栏或按 Ctrl+Alt+G 切换。")
+                        checked: page.backend && page.backend.grabSystemKeysByDefault !== undefined
+                            ? Boolean(page.backend.grabSystemKeysByDefault)
+                            : true
+                        onToggled: (next) => {
+                            if (page.backend && page.backend.grabSystemKeysByDefault !== undefined)
+                                page.backend.grabSystemKeysByDefault = next
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: page.line
+                    }
+
+                    // 2. 被控端权限与防争抢
+                    Text {
+                        Layout.topMargin: 22
+                        text: qsTr("被控端（此电脑被远控时）")
+                        color: page.muted
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+
+                    SettingsSwitchRow {
+                        toggleName: "toggleHostEnabled"
+                        title: qsTr("允许此电脑接受远程连接")
+                        subtitle: qsTr("关闭后停止被控监听，其他设备将无法连接此电脑。")
+                        checked: page.backend && page.backend.hostEnabled !== undefined
+                            ? Boolean(page.backend.hostEnabled)
+                            : true
+                        onToggled: (next) => {
+                            if (page.backend && page.backend.hostEnabled !== undefined)
+                                page.backend.hostEnabled = next
+                        }
+                    }
+
+                    Rectangle { Layout.fillWidth: true; height: 1; color: page.line }
+
+                    SettingsSwitchRow {
+                        toggleName: "toggleAllowRemoteInput"
+                        title: qsTr("允许远端控制键盘与鼠标")
+                        subtitle: qsTr("关闭后连接方仅可观看画面，无法向此电脑注入任何键鼠输入。")
+                        switchEnabled: page.backend && page.backend.hostEnabled !== undefined ? Boolean(page.backend.hostEnabled) : true
+                        checked: page.backend && page.backend.allowRemoteInput !== undefined
+                            ? Boolean(page.backend.allowRemoteInput)
+                            : true
+                        onToggled: (next) => {
+                            if (page.backend && page.backend.allowRemoteInput !== undefined)
+                                page.backend.allowRemoteInput = next
+                        }
+                    }
+
+                    Rectangle { Layout.fillWidth: true; height: 1; color: page.line }
+
+                    SettingsSwitchRow {
+                        toggleName: "toggleShareAudio"
+                        title: qsTr("共享此电脑系统声音")
+                        subtitle: qsTr("允许控制端同步收听此电脑正在播放的系统音频。")
+                        switchEnabled: page.backend && page.backend.hostEnabled !== undefined ? Boolean(page.backend.hostEnabled) : true
+                        checked: page.backend && page.backend.shareAudio !== undefined
+                            ? Boolean(page.backend.shareAudio)
+                            : true
+                        onToggled: (next) => {
+                            if (page.backend && page.backend.shareAudio !== undefined)
+                                page.backend.shareAudio = next
+                        }
+                    }
+
+                    Rectangle { Layout.fillWidth: true; height: 1; color: page.line }
+
+                    SettingsSwitchRow {
+                        toggleName: "toggleShareClipboard"
+                        title: qsTr("双向同步文本剪贴板")
+                        subtitle: qsTr("支持在主控端与此电脑之间直接复制粘贴文本。")
+                        switchEnabled: page.backend && page.backend.hostEnabled !== undefined ? Boolean(page.backend.hostEnabled) : true
+                        checked: page.backend && page.backend.shareClipboard !== undefined
+                            ? Boolean(page.backend.shareClipboard)
+                            : true
+                        onToggled: (next) => {
+                            if (page.backend && page.backend.shareClipboard !== undefined)
+                                page.backend.shareClipboard = next
+                        }
+                    }
+
+                    Rectangle { Layout.fillWidth: true; height: 1; color: page.line }
+
+                    SettingsSwitchRow {
+                        toggleName: "toggleLocalInputPreempt"
+                        title: qsTr("本机物理键鼠活动时暂停远控 5 秒")
+                        subtitle: qsTr("默认关闭（两边键鼠可同时随时操作，不会因物理鼠标微动锁死远控）。仅在被控电脑前有人现场协助且希望本地优先时开启。")
+                        switchEnabled: page.backend && page.backend.hostEnabled !== undefined
+                            ? (Boolean(page.backend.hostEnabled) && (page.backend.allowRemoteInput === undefined || Boolean(page.backend.allowRemoteInput)))
+                            : true
+                        checked: page.backend && page.backend.localInputPreempt !== undefined
+                            ? Boolean(page.backend.localInputPreempt)
+                            : false
+                        onToggled: (next) => {
+                            if (page.backend && page.backend.localInputPreempt !== undefined)
+                                page.backend.localInputPreempt = next
+                        }
+                    }
+
+                    Rectangle { Layout.fillWidth: true; height: 1; color: page.line }
+
+                    // 3. 远控与 AI 快捷键总览
+                    Text {
+                        Layout.topMargin: 24
+                        Layout.bottomMargin: 12
+                        text: qsTr("快捷键总览")
+                        color: page.muted
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+
+                    Rectangle {
+                        objectName: "shortcutsSummaryCard"
+                        Layout.fillWidth: true
+                        implicitHeight: shortcutListCol.implicitHeight + 28
+                        radius: 12
+                        color: page.inset
+                        border.width: 1
+                        border.color: page.line
+
+                        ColumnLayout {
+                            id: shortcutListCol
+                            anchors.fill: parent
+                            anchors.margins: 14
+                            spacing: 10
+
+                            Repeater {
+                                model: [
+                                    { label: qsTr("锁定 / 释放系统按键（Win、Alt+Tab、Alt+F4）"), key: "Ctrl + Alt + G" },
+                                    { label: qsTr("静音 / 恢复远端声音"), key: "Ctrl + Alt + M" },
+                                    { label: qsTr("释放 / 恢复 3D 游戏相对鼠标锁定"), key: "Ctrl + Alt + R" },
+                                    { label: qsTr("全屏 / 退出全屏显示远程画面"), key: "Ctrl + Alt + Enter" },
+                                    { label: qsTr("切换到下一块远端显示器"), key: "Ctrl + Alt + N" },
+                                    { label: qsTr("直接切换到第 1 ~ 9 块远端显示器"), key: "Ctrl + Alt + 1~9" },
+                                    { label: qsTr("打开 / 聚焦 AI 助手悬浮条"), key: "Ctrl + Alt + A" },
+                                    { label: qsTr("开启 / 暂停 AI 实时语音监听"), key: "Ctrl + Space" }
+                                ]
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: 12
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modelData.label
+                                        color: page.ink
+                                        font.pixelSize: 13
+                                        wrapMode: Text.Wrap
+                                    }
+
+                                    Rectangle {
+                                        radius: 6
+                                        color: page.panel
+                                        border.width: 1
+                                        border.color: page.line
+                                        implicitHeight: 26
+                                        implicitWidth: keyBadgeText.implicitWidth + 16
+
+                                        Text {
+                                            id: keyBadgeText
+                                            anchors.centerIn: parent
+                                            text: modelData.key
+                                            color: page.ink
+                                            font.family: "Cascadia Mono, Consolas, monospace"
+                                            font.pixelSize: 12
+                                            font.weight: Font.Medium
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

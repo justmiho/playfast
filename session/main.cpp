@@ -92,6 +92,7 @@ struct Options {
     bool use_builtin_server = false;
     bool help = false;
     bool disable_clipboard = false;
+    bool grab_system_keys = true;
     AudioMode audio_mode = AudioMode::auto_mode;
     uint32_t output = 0;
     pf_codec codec = static_cast<pf_codec>(0); // 0 = 自动按两端硬件能力协商（AV1 > HEVC > H.264）
@@ -240,6 +241,14 @@ bool parse_args(int argc, char *argv[], Options &options)
         }
         if (arg == "--no-clipboard") {
             options.disable_clipboard = true;
+            continue;
+        }
+        if (arg == "--grab-syskeys") {
+            options.grab_system_keys = true;
+            continue;
+        }
+        if (arg == "--no-grab-syskeys") {
+            options.grab_system_keys = false;
             continue;
         }
         if (arg == "--444") {
@@ -414,6 +423,11 @@ struct EmbedControlState {
     bool has_select_format = false;
     pf_codec select_format_codec = static_cast<pf_codec>(0);
     bool select_format_chroma_444 = false;
+    bool has_set_mute = false;
+    bool mute_on = false;
+    bool has_set_key_grab = false;
+    bool key_grab_on = true;
+    bool toggle_rel_mouse = false;
     bool has_ai_mic = false;
     bool ai_mic_on = false;
     std::deque<EmbedAgentOut> ai_outbound;
@@ -544,6 +558,14 @@ void start_embed_stdin_reader(const std::shared_ptr<EmbedControlState> &state)
                         state->select_format_chroma_444 = chroma_val != 0;
                         state->has_select_format = true;
                     }
+                } else if (line == "SET_MUTE 1" || line == "SET_MUTE 0") {
+                    state->mute_on = (line.back() == '1');
+                    state->has_set_mute = true;
+                } else if (line == "SET_KEY_GRAB 1" || line == "SET_KEY_GRAB 0") {
+                    state->key_grab_on = (line.back() == '1');
+                    state->has_set_key_grab = true;
+                } else if (line == "TOGGLE_REL_MOUSE") {
+                    state->toggle_rel_mouse = true;
                 } else if (line == "QUIT") {
                     state->quit_requested = true;
                     stop_reading = true;
@@ -620,6 +642,8 @@ public:
     bool active() const { return stream_ != nullptr; }
 
     bool muted() const { return muted_.load(std::memory_order_relaxed); }
+
+    void set_muted(bool mute) { muted_.store(mute, std::memory_order_relaxed); }
 
     bool toggle_mute()
     {
@@ -1222,8 +1246,309 @@ bool is_hotkey_key(SDL_Keycode key)
         || (key >= SDLK_1 && key <= SDLK_9);
 }
 
+#if defined(_WIN32)
+uint32_t map_win_key_to_hid_scancode(DWORD vk, DWORD scan, bool extended)
+{
+    if (vk == VK_LWIN) return SDL_SCANCODE_LGUI;
+    if (vk == VK_RWIN) return SDL_SCANCODE_RGUI;
+    if (vk == VK_PAUSE) return SDL_SCANCODE_PAUSE;
+
+    const uint8_t sc = static_cast<uint8_t>(scan & 0xFFu);
+    if (extended) {
+        switch (sc) {
+        case 0x1C: return SDL_SCANCODE_KP_ENTER;
+        case 0x1D: return SDL_SCANCODE_RCTRL;
+        case 0x35: return SDL_SCANCODE_KP_DIVIDE;
+        case 0x37: return SDL_SCANCODE_PRINTSCREEN;
+        case 0x38: return SDL_SCANCODE_RALT;
+        case 0x45: return SDL_SCANCODE_NUMLOCKCLEAR;
+        case 0x47: return SDL_SCANCODE_HOME;
+        case 0x48: return SDL_SCANCODE_UP;
+        case 0x49: return SDL_SCANCODE_PAGEUP;
+        case 0x4B: return SDL_SCANCODE_LEFT;
+        case 0x4D: return SDL_SCANCODE_RIGHT;
+        case 0x4F: return SDL_SCANCODE_END;
+        case 0x50: return SDL_SCANCODE_DOWN;
+        case 0x51: return SDL_SCANCODE_PAGEDOWN;
+        case 0x52: return SDL_SCANCODE_INSERT;
+        case 0x53: return SDL_SCANCODE_DELETE;
+        case 0x5B: return SDL_SCANCODE_LGUI;
+        case 0x5C: return SDL_SCANCODE_RGUI;
+        case 0x5D: return SDL_SCANCODE_APPLICATION;
+        default: break;
+        }
+    }
+
+    switch (sc) {
+    case 0x01: return SDL_SCANCODE_ESCAPE;
+    case 0x02: return SDL_SCANCODE_1;
+    case 0x03: return SDL_SCANCODE_2;
+    case 0x04: return SDL_SCANCODE_3;
+    case 0x05: return SDL_SCANCODE_4;
+    case 0x06: return SDL_SCANCODE_5;
+    case 0x07: return SDL_SCANCODE_6;
+    case 0x08: return SDL_SCANCODE_7;
+    case 0x09: return SDL_SCANCODE_8;
+    case 0x0A: return SDL_SCANCODE_9;
+    case 0x0B: return SDL_SCANCODE_0;
+    case 0x0C: return SDL_SCANCODE_MINUS;
+    case 0x0D: return SDL_SCANCODE_EQUALS;
+    case 0x0E: return SDL_SCANCODE_BACKSPACE;
+    case 0x0F: return SDL_SCANCODE_TAB;
+    case 0x10: return SDL_SCANCODE_Q;
+    case 0x11: return SDL_SCANCODE_W;
+    case 0x12: return SDL_SCANCODE_E;
+    case 0x13: return SDL_SCANCODE_R;
+    case 0x14: return SDL_SCANCODE_T;
+    case 0x15: return SDL_SCANCODE_Y;
+    case 0x16: return SDL_SCANCODE_U;
+    case 0x17: return SDL_SCANCODE_I;
+    case 0x18: return SDL_SCANCODE_O;
+    case 0x19: return SDL_SCANCODE_P;
+    case 0x1A: return SDL_SCANCODE_LEFTBRACKET;
+    case 0x1B: return SDL_SCANCODE_RIGHTBRACKET;
+    case 0x1C: return SDL_SCANCODE_RETURN;
+    case 0x1D: return SDL_SCANCODE_LCTRL;
+    case 0x1E: return SDL_SCANCODE_A;
+    case 0x1F: return SDL_SCANCODE_S;
+    case 0x20: return SDL_SCANCODE_D;
+    case 0x21: return SDL_SCANCODE_F;
+    case 0x22: return SDL_SCANCODE_G;
+    case 0x23: return SDL_SCANCODE_H;
+    case 0x24: return SDL_SCANCODE_J;
+    case 0x25: return SDL_SCANCODE_K;
+    case 0x26: return SDL_SCANCODE_L;
+    case 0x27: return SDL_SCANCODE_SEMICOLON;
+    case 0x28: return SDL_SCANCODE_APOSTROPHE;
+    case 0x29: return SDL_SCANCODE_GRAVE;
+    case 0x2A: return SDL_SCANCODE_LSHIFT;
+    case 0x2B: return SDL_SCANCODE_BACKSLASH;
+    case 0x2C: return SDL_SCANCODE_Z;
+    case 0x2D: return SDL_SCANCODE_X;
+    case 0x2E: return SDL_SCANCODE_C;
+    case 0x2F: return SDL_SCANCODE_V;
+    case 0x30: return SDL_SCANCODE_B;
+    case 0x31: return SDL_SCANCODE_N;
+    case 0x32: return SDL_SCANCODE_M;
+    case 0x33: return SDL_SCANCODE_COMMA;
+    case 0x34: return SDL_SCANCODE_PERIOD;
+    case 0x35: return SDL_SCANCODE_SLASH;
+    case 0x36: return SDL_SCANCODE_RSHIFT;
+    case 0x37: return SDL_SCANCODE_KP_MULTIPLY;
+    case 0x38: return SDL_SCANCODE_LALT;
+    case 0x39: return SDL_SCANCODE_SPACE;
+    case 0x3A: return SDL_SCANCODE_CAPSLOCK;
+    case 0x3B: return SDL_SCANCODE_F1;
+    case 0x3C: return SDL_SCANCODE_F2;
+    case 0x3D: return SDL_SCANCODE_F3;
+    case 0x3E: return SDL_SCANCODE_F4;
+    case 0x3F: return SDL_SCANCODE_F5;
+    case 0x40: return SDL_SCANCODE_F6;
+    case 0x41: return SDL_SCANCODE_F7;
+    case 0x42: return SDL_SCANCODE_F8;
+    case 0x43: return SDL_SCANCODE_F9;
+    case 0x44: return SDL_SCANCODE_F10;
+    case 0x46: return SDL_SCANCODE_SCROLLLOCK;
+    case 0x47: return SDL_SCANCODE_KP_7;
+    case 0x48: return SDL_SCANCODE_KP_8;
+    case 0x49: return SDL_SCANCODE_KP_9;
+    case 0x4A: return SDL_SCANCODE_KP_MINUS;
+    case 0x4B: return SDL_SCANCODE_KP_4;
+    case 0x4C: return SDL_SCANCODE_KP_5;
+    case 0x4D: return SDL_SCANCODE_KP_6;
+    case 0x4E: return SDL_SCANCODE_KP_PLUS;
+    case 0x4F: return SDL_SCANCODE_KP_1;
+    case 0x50: return SDL_SCANCODE_KP_2;
+    case 0x51: return SDL_SCANCODE_KP_3;
+    case 0x52: return SDL_SCANCODE_KP_0;
+    case 0x53: return SDL_SCANCODE_KP_PERIOD;
+    case 0x56: return SDL_SCANCODE_NONUSBACKSLASH;
+    case 0x57: return SDL_SCANCODE_F11;
+    case 0x58: return SDL_SCANCODE_F12;
+    case 0x59: return SDL_SCANCODE_KP_EQUALS;
+    case 0x64: return SDL_SCANCODE_F13;
+    case 0x65: return SDL_SCANCODE_F14;
+    case 0x66: return SDL_SCANCODE_F15;
+    default: return 0;
+    }
+}
+
+// 当远控视口拥有焦点时，通过 WH_KEYBOARD_LL 拦截本机 Windows 系统级快捷键
+// （左/右 Win 键、Win+组合键、Alt+Tab、Alt+Esc、Alt+Space、Alt+F4），只转发给远端电脑，
+// 防止本机同时弹出开始菜单/切换窗口；保留 Playfast 自身的 Ctrl+Alt+* 控制热键与离开视口后的正常本机行为。
+class SystemKeyGrabber {
+public:
+    struct Event {
+        uint32_t scancode = 0;
+        bool pressed = false;
+        bool repeat = false;
+    };
+
+    ~SystemKeyGrabber() { stop(); }
+
+    void start(HWND viewport_hwnd, HWND parent_hwnd, bool embedded, bool initial_enabled)
+    {
+        stop();
+        viewport_hwnd_ = viewport_hwnd;
+        parent_hwnd_ = parent_hwnd;
+        embedded_ = embedded;
+        embedded_visible_.store(!embedded, std::memory_order_relaxed);
+        enabled_.store(initial_enabled, std::memory_order_relaxed);
+        reset_pressed_state();
+        g_instance_ = this;
+        hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, &SystemKeyGrabber::hook_proc, GetModuleHandleW(nullptr), 0);
+    }
+
+    void stop()
+    {
+        if (hook_ != nullptr) {
+            UnhookWindowsHookEx(hook_);
+            hook_ = nullptr;
+        }
+        if (g_instance_ == this) {
+            g_instance_ = nullptr;
+        }
+        reset_pressed_state();
+    }
+
+    bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
+
+    void set_enabled(bool on)
+    {
+        enabled_.store(on, std::memory_order_relaxed);
+    }
+
+    void set_embedded_visible(bool visible)
+    {
+        embedded_visible_.store(visible, std::memory_order_relaxed);
+    }
+
+    void reset_pressed_state()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        swallowed_vks_.fill(false);
+        lwin_down_ = false;
+        rwin_down_ = false;
+        pending_.clear();
+    }
+
+    std::vector<Event> drain_events()
+    {
+        std::vector<Event> out;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!pending_.empty()) {
+            out.swap(pending_);
+        }
+        return out;
+    }
+
+private:
+    bool is_viewport_focused() const
+    {
+        if (!enabled_.load(std::memory_order_relaxed) || viewport_hwnd_ == nullptr) {
+            return false;
+        }
+        if (embedded_) {
+            if (!embedded_visible_.load(std::memory_order_relaxed) || parent_hwnd_ == nullptr) {
+                return false;
+            }
+            return GetForegroundWindow() == parent_hwnd_ && GetFocus() == viewport_hwnd_;
+        }
+        return GetForegroundWindow() == viewport_hwnd_;
+    }
+
+    static LRESULT CALLBACK hook_proc(int nCode, WPARAM wparam, LPARAM lparam)
+    {
+        SystemKeyGrabber *self = g_instance_;
+        if (nCode == HC_ACTION && self != nullptr && lparam != 0) {
+            const auto *kbd = reinterpret_cast<const KBDLLHOOKSTRUCT *>(lparam);
+            if ((kbd->flags & LLKHF_INJECTED) == 0 && kbd->vkCode < 256) {
+                const DWORD vk = kbd->vkCode;
+                const bool is_up = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
+                const bool extended = (kbd->flags & LLKHF_EXTENDED) != 0;
+
+                if (is_up) {
+                    bool was_swallowed = false;
+                    uint32_t hid = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(self->mutex_);
+                        if (vk == VK_LWIN) self->lwin_down_ = false;
+                        if (vk == VK_RWIN) self->rwin_down_ = false;
+                        if (self->swallowed_vks_[vk]) {
+                            self->swallowed_vks_[vk] = false;
+                            was_swallowed = true;
+                            hid = map_win_key_to_hid_scancode(vk, kbd->scanCode, extended);
+                            if (hid != 0) {
+                                self->pending_.push_back({hid, false, false});
+                            }
+                        }
+                    }
+                    if (was_swallowed) {
+                        return 1;
+                    }
+                } else if (self->is_viewport_focused()) {
+                    const bool alt_down = (kbd->flags & LLKHF_ALTDOWN) != 0 || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    const bool ctrl_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    bool should_swallow = false;
+                    {
+                        std::lock_guard<std::mutex> lock(self->mutex_);
+                        const bool win_held = self->lwin_down_ || self->rwin_down_;
+                        if (vk == VK_LWIN || vk == VK_RWIN || win_held) {
+                            should_swallow = true;
+                        } else if (alt_down && !ctrl_down
+                                   && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_SPACE || vk == VK_F4)) {
+                            should_swallow = true;
+                        }
+                        if (should_swallow) {
+                            const uint32_t hid = map_win_key_to_hid_scancode(vk, kbd->scanCode, extended);
+                            if (hid != 0) {
+                                const bool repeat = self->swallowed_vks_[vk];
+                                self->swallowed_vks_[vk] = true;
+                                if (vk == VK_LWIN) self->lwin_down_ = true;
+                                if (vk == VK_RWIN) self->rwin_down_ = true;
+                                self->pending_.push_back({hid, true, repeat});
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return CallNextHookEx(nullptr, nCode, wparam, lparam);
+    }
+
+    static inline SystemKeyGrabber *g_instance_ = nullptr;
+    HHOOK hook_ = nullptr;
+    HWND viewport_hwnd_ = nullptr;
+    HWND parent_hwnd_ = nullptr;
+    bool embedded_ = false;
+    std::atomic<bool> embedded_visible_{false};
+    std::atomic<bool> enabled_{true};
+    std::mutex mutex_;
+    std::array<bool, 256> swallowed_vks_{};
+    bool lwin_down_ = false;
+    bool rwin_down_ = false;
+    std::vector<Event> pending_;
+};
+#else
+class SystemKeyGrabber {
+public:
+    struct Event { uint32_t scancode = 0; bool pressed = false; bool repeat = false; };
+    void start(void *, void *, bool, bool initial_enabled) { enabled_ = initial_enabled; }
+    void stop() {}
+    bool enabled() const { return enabled_; }
+    void set_enabled(bool on) { enabled_ = on; }
+    void set_embedded_visible(bool) {}
+    void reset_pressed_state() {}
+    std::vector<Event> drain_events() { return {}; }
+private:
+    bool enabled_ = true;
+};
+#endif
+
 bool handle_hotkey(SDL_Window *window, const SDL_KeyboardEvent &key, AudioOutput &audio,
-                   LocalCursorController &cursor_controller, pf_session *session, bool &mute_changed, bool embedded)
+                   LocalCursorController &cursor_controller, SystemKeyGrabber &sys_key_grabber, pf_session *session,
+                   bool &mute_changed, bool &toolbar_changed, bool embedded)
 {
     const bool ctrl_alt = (key.mod & SDL_KMOD_CTRL) != 0 && (key.mod & SDL_KMOD_ALT) != 0;
     if (!ctrl_alt) {
@@ -1243,13 +1568,20 @@ bool handle_hotkey(SDL_Window *window, const SDL_KeyboardEvent &key, AudioOutput
     }
     if (key.key == SDLK_G) {
         if (!key.repeat) {
-            SDL_SetWindowKeyboardGrab(window, !SDL_GetWindowKeyboardGrab(window));
+            const bool next = !sys_key_grabber.enabled();
+            sys_key_grabber.set_enabled(next);
+            if (!embedded) {
+                SDL_SetWindowKeyboardGrab(window, next);
+            }
+            toolbar_changed = true;
+            SDL_Log("system key grab %s (Ctrl+Alt+G)", next ? "enabled" : "disabled");
         }
         return true;
     }
     if (key.key == SDLK_R) {
         if (!key.repeat) {
             cursor_controller.toggle_user_pause();
+            toolbar_changed = true;
         }
         return true;
     }
@@ -1257,6 +1589,7 @@ bool handle_hotkey(SDL_Window *window, const SDL_KeyboardEvent &key, AudioOutput
         if (!key.repeat && audio.active()) {
             const bool now_muted = audio.toggle_mute();
             mute_changed = true;
+            toolbar_changed = true;
             SDL_Log("audio %s (Ctrl+Alt+M)", now_muted ? "muted" : "unmuted");
         }
         return true;
@@ -1686,6 +2019,12 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         }
     });
 
+    SystemKeyGrabber sys_key_grabber;
+    sys_key_grabber.start(hwnd, parent_hwnd, embedded, options.grab_system_keys && !local_host);
+    if (!embedded && options.grab_system_keys && !local_host) {
+        SDL_SetWindowKeyboardGrab(window.get(), true);
+    }
+
     Stats second;
     Stats overall;
     const int64_t start_us = pf_clock_now_us();
@@ -1713,6 +2052,9 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
     bool sync_pointer_on_next_frame = false;
     int64_t pending_embed_focus_until_us = 0;
     pf_connection_mode last_reported_conn = PF_CONN_NONE;
+    uint32_t last_reported_audio = UINT32_MAX;
+    uint32_t last_reported_mute = UINT32_MAX;
+    uint32_t last_reported_grab = UINT32_MAX;
     bool has_reported_rtt = false;
     bool has_pipeline_ms = false;
     double last_pipeline_ms = 0.0;
@@ -1725,12 +2067,15 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         if (!embedded) {
             return;
         }
+        const uint32_t audio_on = audio_output.active() ? 1u : 0u;
+        const uint32_t mute_on = (audio_output.active() && audio_output.muted()) ? 1u : 0u;
+        const uint32_t grab_on = sys_key_grabber.enabled() ? 1u : 0u;
         std::fprintf(stdout,
                      "PF_TOOLBAR res=%ux%u lat=%.1f rtt=%.1f codec=%u chroma444=%u mask=%u disp=%u disp_count=%u "
-                     "conn=%u\n",
+                     "conn=%u audio=%u mute=%u grab=%u\n",
                      eff_w, eff_h, lat_ms, rtt_ms, static_cast<unsigned int>(net.negotiated_codec),
                      net.negotiated_chroma_444 != 0 ? 1u : 0u, net.common_format_mask, net.active_display_index,
-                     net.display_count, static_cast<unsigned int>(net.connection_mode));
+                     net.display_count, static_cast<unsigned int>(net.connection_mode), audio_on, mute_on, grab_on);
         std::fflush(stdout);
         last_reported_w = eff_w;
         last_reported_h = eff_h;
@@ -1740,6 +2085,9 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         last_reported_disp = net.active_display_index;
         last_reported_disp_count = net.display_count;
         last_reported_conn = net.connection_mode;
+        last_reported_audio = audio_on;
+        last_reported_mute = mute_on;
+        last_reported_grab = grab_on;
         has_reported_rtt = rtt_ms >= 0.0;
         toolbar_state_dirty = false;
     };
@@ -1941,6 +2289,7 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
 
     const auto release_remote_inputs = [&] {
         cursor_controller.on_focus_lost();
+        sys_key_grabber.reset_pressed_state();
         for (const uint32_t scancode : pressed_keys) {
             pf_session_send_key(session.get(), scancode, 0u, 0u);
         }
@@ -1966,6 +2315,11 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             bool apply_select_format = false;
             pf_codec select_fmt_codec = static_cast<pf_codec>(0);
             bool select_fmt_chroma444 = false;
+            bool apply_set_mute = false;
+            bool next_mute = false;
+            bool apply_set_key_grab = false;
+            bool next_key_grab = true;
+            bool apply_toggle_rel_mouse = false;
             bool apply_ai_mic = false;
             bool next_ai_mic = false;
             std::deque<EmbedAgentOut> ai_out;
@@ -1999,6 +2353,20 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                     select_fmt_codec = embed_control->select_format_codec;
                     select_fmt_chroma444 = embed_control->select_format_chroma_444;
                     embed_control->has_select_format = false;
+                }
+                if (embed_control->has_set_mute) {
+                    apply_set_mute = true;
+                    next_mute = embed_control->mute_on;
+                    embed_control->has_set_mute = false;
+                }
+                if (embed_control->has_set_key_grab) {
+                    apply_set_key_grab = true;
+                    next_key_grab = embed_control->key_grab_on;
+                    embed_control->has_set_key_grab = false;
+                }
+                if (embed_control->toggle_rel_mouse) {
+                    apply_toggle_rel_mouse = true;
+                    embed_control->toggle_rel_mouse = false;
                 }
                 if (embed_control->has_ai_mic) {
                     apply_ai_mic = true;
@@ -2067,6 +2435,20 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                             select_fmt_chroma444 ? " 4:4:4" : "", pf_result_string(fr));
                 }
             }
+            if (apply_set_mute) {
+                if (audio_output.active()) {
+                    audio_output.set_muted(next_mute);
+                    toolbar_state_dirty = true;
+                }
+            }
+            if (apply_set_key_grab) {
+                sys_key_grabber.set_enabled(next_key_grab);
+                toolbar_state_dirty = true;
+            }
+            if (apply_toggle_rel_mouse) {
+                cursor_controller.toggle_user_pause();
+                toolbar_state_dirty = true;
+            }
             if (apply_rect) {
                 SetWindowPos(hwnd, nullptr, rx, ry, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                 cursor_controller.on_window_rect_changed();
@@ -2075,6 +2457,7 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             }
             if (apply_visible) {
                 embedded_visible = next_visible;
+                sys_key_grabber.set_embedded_visible(next_visible);
                 if (next_visible) {
                     ShowWindow(hwnd, SW_SHOW);
                     sync_view_size();
@@ -2210,8 +2593,8 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                     }
                 }
                 bool mute_changed = false;
-                if (handle_hotkey(window.get(), event.key, audio_output, cursor_controller, session.get(), mute_changed,
-                                  embedded)) {
+                if (handle_hotkey(window.get(), event.key, audio_output, cursor_controller, sys_key_grabber,
+                                  session.get(), mute_changed, toolbar_state_dirty, embedded)) {
                     if (mute_changed) {
                         update_window_title();
                     }
@@ -2263,6 +2646,18 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             }
         }
         live.in_poll = false;
+        for (const auto &gev : sys_key_grabber.drain_events()) {
+            flush_relative_motion();
+            if (gev.scancode != 0 && gev.scancode <= 0xFFFFu) {
+                if (gev.pressed) {
+                    pf_session_send_key(session.get(), gev.scancode, 1u, gev.repeat ? PF_KEY_FLAG_REPEAT : 0u);
+                    pressed_keys.insert(gev.scancode);
+                } else {
+                    pressed_keys.erase(gev.scancode);
+                    pf_session_send_key(session.get(), gev.scancode, 0u, 0u);
+                }
+            }
+        }
         flush_relative_motion();
 
         step();
@@ -2286,6 +2681,8 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                 if (pf::is_local_host_certificate(net.peer_cert_fingerprint)) {
                     // Display affinity must be set by the owner of the top-level window.
                     if (embedded) {
+                        sys_key_grabber.set_enabled(false);
+                        toolbar_state_dirty = true;
                         std::fprintf(stdout, "PF_LOCAL_PEER\n");
                         std::fflush(stdout);
                     } else if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
@@ -2410,6 +2807,9 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                 second_start_us = now_us;
             } else {
                 if (embedded) {
+                    const uint32_t cur_audio_on = audio_output.active() ? 1u : 0u;
+                    const uint32_t cur_mute_on = (audio_output.active() && audio_output.muted()) ? 1u : 0u;
+                    const uint32_t cur_grab_on = sys_key_grabber.enabled() ? 1u : 0u;
                     const bool fields_changed = toolbar_state_dirty || current_frame_w != last_reported_w
                         || current_frame_h != last_reported_h || net.negotiated_codec != last_reported_codec
                         || net.negotiated_chroma_444 != last_reported_chroma_444
@@ -2417,6 +2817,9 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                         || net.active_display_index != last_reported_disp
                         || net.display_count != last_reported_disp_count
                         || net.connection_mode != last_reported_conn
+                        || cur_audio_on != last_reported_audio
+                        || cur_mute_on != last_reported_mute
+                        || cur_grab_on != last_reported_grab
                         || (rtt_ms >= 0.0 && !has_reported_rtt);
                     if (fields_changed && (net.connected != 0 || net.negotiated_codec != 0 || current_frame_w > 0)) {
                         emit_toolbar_state(net, current_frame_w, current_frame_h, latest_latency_ms, rtt_ms);

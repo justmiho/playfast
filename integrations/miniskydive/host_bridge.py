@@ -751,6 +751,88 @@ def _install_upstream_roi_hooks() -> None:
     memory_mod.SharedKVCacheMemory32K.append_user = _patched_append_user
     memory_mod.SharedKVCacheMemory32K.messages_with_ephemeral_user = _patched_ephemeral_user
 
+    # 6. Delegate `open_app` / `open_url` to the Windows Desktop Shell (`explorer.exe` via Shell.Application COM)
+    #    so user apps/games (e.g. WeGame, League of Legends, browsers) live under Explorer's process tree
+    #    and never die when `host_bridge.py` exits on remote disconnect.
+    if sys.platform == "win32":
+        import subprocess
+        import skydive_agent.actions.windows_executor as win_mod
+
+        orig_open_app = win_mod.WindowsExecutor._open_app
+        orig_open_url = win_mod.WindowsExecutor._open_url
+
+        def _shell_open_detached(target: str) -> bool:
+            ps_script = (
+                "$t = $env:PF_SHELL_OPEN_TARGET; "
+                "if (-not $t) { exit 1 }; "
+                "(New-Object -ComObject Shell.Application).ShellExecute($t)"
+            )
+            env = dict(os.environ)
+            env["PF_SHELL_OPEN_TARGET"] = target
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+                subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000
+            )
+            for create_flags in (flags, getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)):
+                try:
+                    r = subprocess.run(
+                        ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=6.0,
+                        creationflags=create_flags,
+                    )
+                    if r.returncode == 0:
+                        return True
+                    break
+                except OSError:
+                    continue
+                except Exception:
+                    break
+            return False
+
+        async def _patched_open_app(self_ex: Any, raw_name: str) -> None:
+            cleaned = raw_name.strip().strip('"').strip("'")
+            if not cleaned:
+                return
+            if any(ch in cleaned for ch in "&|<>^;`\r\n\x00"):
+                raise ValueError(f"Unsafe Windows application name: {raw_name!r}")
+            mapped = win_mod.WINDOWS_APP_ALIASES.get(cleaned.lower(), win_mod.WINDOWS_APP_ALIASES.get(cleaned, cleaned))
+            if any(ch in mapped for ch in "&|<>^;`\r\n\x00"):
+                raise ValueError(f"Unsafe Windows application target: {mapped!r}")
+            if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", mapped) and not re.match(r"^[a-zA-Z]:[\\/]", mapped):
+                launch_target = mapped
+            else:
+                import shutil
+                target = shutil.which(mapped)
+                if not target and not mapped.lower().endswith(".exe"):
+                    target = shutil.which(mapped + ".exe")
+                if not target:
+                    target = win_mod._find_windows_shortcut(mapped) or win_mod._find_windows_shortcut(cleaned)
+                launch_target = target or mapped
+            opened = await asyncio.to_thread(_shell_open_detached, launch_target)
+            if not opened:
+                await orig_open_app(self_ex, raw_name)
+                return
+            if self_ex.app_open_wait_ms > 0:
+                await asyncio.sleep(self_ex.app_open_wait_ms / 1000.0)
+
+        async def _patched_open_url(self_ex: Any, raw_url: str) -> None:
+            url = raw_url.strip()
+            if not url:
+                return
+            if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
+                url = "https://" + url
+            opened = await asyncio.to_thread(_shell_open_detached, url)
+            if not opened:
+                await orig_open_url(self_ex, raw_url)
+                return
+            if self_ex.app_open_wait_ms > 0:
+                await asyncio.sleep(self_ex.app_open_wait_ms / 1000.0)
+
+        win_mod.WindowsExecutor._open_app = _patched_open_app
+        win_mod.WindowsExecutor._open_url = _patched_open_url
+
     _ROI_HOOKS_INSTALLED = True
 
 

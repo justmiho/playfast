@@ -66,7 +66,6 @@ private:
     mutable std::mutex mutex_;
     void *stdin_write_ = nullptr;
     void *process_handle_ = nullptr;
-    void *job_handle_ = nullptr;
     std::thread reader_thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> input_injection_allowed_{true};

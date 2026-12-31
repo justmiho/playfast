@@ -391,6 +391,10 @@ ApplicationWindow {
                         canRestoreDirect: launcher.remoteCanRestoreDirect
                         connectionSwitching: launcher.remoteConnectionSwitching
                         connectionSwitchTarget: launcher.remoteConnectionSwitchTarget
+                        audioActive: launcher.remoteAudioActive
+                        audioMuted: launcher.remoteAudioMuted
+                        systemKeysGrabbed: launcher.remoteSystemKeysGrabbed
+                        mouseLocked: launcher.remoteMouseLocked
                         agentReady: launcher.agentSupported && launcher.remoteFrameReady && Boolean(launcher.agent && launcher.agent.hostAvailable)
                         fullscreen: true
 
@@ -431,6 +435,21 @@ ApplicationWindow {
                         }
                         onForceRelayRequested: launcher.forceRemoteRelay()
                         onRestoreDirectRequested: launcher.restoreRemoteDirect()
+                        onAudioMuteToggleRequested: {
+                            launcher.toggleRemoteAudioMute()
+                            root.requestActivate()
+                            Qt.callLater(launcher.focusRemoteSession)
+                        }
+                        onSystemKeysGrabToggleRequested: {
+                            launcher.toggleRemoteSystemKeysGrab()
+                            root.requestActivate()
+                            Qt.callLater(launcher.focusRemoteSession)
+                        }
+                        onRelativeMouseToggleRequested: {
+                            launcher.toggleRemoteRelativeMouse()
+                            root.requestActivate()
+                            Qt.callLater(launcher.focusRemoteSession)
+                        }
                         onOneToOneRequested: root.requestRemoteOneToOne()
                         onFullscreenToggleRequested: root.toggleRemoteFullscreen()
                         onAgentRequested: root.toggleAgentBar()
@@ -763,6 +782,10 @@ ApplicationWindow {
                     canRestoreDirect: launcher.remoteCanRestoreDirect
                     connectionSwitching: launcher.remoteConnectionSwitching
                     connectionSwitchTarget: launcher.remoteConnectionSwitchTarget
+                    audioActive: launcher.remoteAudioActive
+                    audioMuted: launcher.remoteAudioMuted
+                    systemKeysGrabbed: launcher.remoteSystemKeysGrabbed
+                    mouseLocked: launcher.remoteMouseLocked
                     agentReady: launcher.agentSupported && launcher.remoteFrameReady && Boolean(launcher.agent && launcher.agent.hostAvailable)
                     fullscreen: root.remoteFullscreen
 
@@ -786,6 +809,21 @@ ApplicationWindow {
                     }
                     onForceRelayRequested: launcher.forceRemoteRelay()
                     onRestoreDirectRequested: launcher.restoreRemoteDirect()
+                    onAudioMuteToggleRequested: {
+                        launcher.toggleRemoteAudioMute()
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onSystemKeysGrabToggleRequested: {
+                        launcher.toggleRemoteSystemKeysGrab()
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onRelativeMouseToggleRequested: {
+                        launcher.toggleRemoteRelativeMouse()
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
                     onOneToOneRequested: root.requestRemoteOneToOne()
                     onFullscreenToggleRequested: root.toggleRemoteFullscreen()
                     onAgentRequested: root.toggleAgentBar()

@@ -14,6 +14,12 @@ QtObject {
     readonly property bool hasServerConfig: hasBuiltinServer || serverAddress.length > 0
     property int saveServerCalls: 0
     property string themeMode: "system"
+    property bool hostEnabled: true
+    property bool allowRemoteInput: true
+    property bool shareAudio: true
+    property bool shareClipboard: true
+    property bool localInputPreempt: false
+    property bool grabSystemKeysByDefault: true
     property string coreVersion: "0.1.0"
     property string qtVersion: "6.12.1"
     property bool updateCheckBusy: false
