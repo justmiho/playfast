@@ -86,6 +86,8 @@ Item {
                         return "M5.5 12.5L10 17L18.5 7.5"
                     case "codec":
                         return "M7 7H17V17H7Z M9.5 4V7 M14.5 4V7 M9.5 17V20 M14.5 17V20 M4 9.5H7 M4 14.5H7 M17 9.5H20 M17 14.5H20"
+                    case "bitrate":
+                        return "M4.5 16.5A8.5 8.5 0 1 1 19.5 16.5 M12 13L16 8.5 M12 14.5A1.5 1.5 0 1 0 12 11.5A1.5 1.5 0 1 0 12 14.5Z"
                     case "fullscreen":
                         return "M4 9V4H9 M4 4L9.5 9.5 M20 9V4H15 M20 4L14.5 9.5 M4 15V20H9 M4 20L9.5 14.5 M20 15V20H15 M20 20L14.5 14.5"
                     case "fullscreen-exit":

@@ -798,4 +798,145 @@ class AgentProtocolTest {
         assertFalse(reducer.state.busy)
         assertEquals("", reducer.state.statusDetail)
     }
+
+    @Test
+    fun multiChannelModelPoolDualBrainAndPlaybookLifecycleMatchSharedCore() {
+        // 1. Legacy single-model settings seamlessly migrate into default channel #1
+        val legacy = AgentSettings(
+            dialect = AgentSettingsLogic.DIALECT_HTTP_VLM,
+            url = "https://api.deepseek.com/v1",
+            model = "deepseek-vl-fast",
+            encryptedApiKey = "ENC_LEGACY_BLOB",
+        )
+        val migrated = AgentSettingsLogic.normalizeAndResolve(legacy)
+        assertEquals(1, migrated.settings.channels.size)
+        assertEquals("ch_default", migrated.settings.fastProviderId)
+        assertEquals("deepseek-vl-fast", migrated.settings.fastModel)
+        assertEquals("ENC_LEGACY_BLOB", migrated.fastEncryptedApiKey)
+
+        // 2. Cross-channel Fast + Slow Brain resolution & Realtime auto-collapse
+        val chFast = com.playfast.android.data.AgentProviderChannelItem(
+            id = "ch_fast",
+            name = "本机 vLLM",
+            dialect = AgentSettingsLogic.DIALECT_HTTP_VLM,
+            baseUrl = "http://127.0.0.1:8000/v1",
+            models = listOf("qwen2.5-vl-7b"),
+            encryptedApiKey = "ENC_FAST",
+        )
+        val chSlow = com.playfast.android.data.AgentProviderChannelItem(
+            id = "ch_slow",
+            name = "OpenRouter",
+            dialect = AgentSettingsLogic.DIALECT_HTTP_VLM,
+            baseUrl = "https://openrouter.ai/api/v1",
+            models = listOf("anthropic/claude-sonnet-4"),
+            encryptedApiKey = "ENC_SLOW",
+        )
+        val chLive = com.playfast.android.data.AgentProviderChannelItem(
+            id = "ch_live",
+            name = "Gemini Live",
+            dialect = AgentSettingsLogic.DIALECT_GEMINI_LIVE,
+            models = listOf("gemini-2.0-flash-live-001"),
+            encryptedApiKey = "ENC_LIVE",
+        )
+
+        val dualCfg = AgentSettings(
+            channels = listOf(chFast, chSlow, chLive),
+            fastProviderId = "ch_fast",
+            fastModel = "qwen2.5-vl-7b",
+            slowMode = "custom",
+            slowProviderId = "ch_slow",
+            slowModel = "anthropic/claude-sonnet-4",
+            slowReasoningEffort = "high",
+            playbookEnabled = true,
+        )
+        val resolvedDual = AgentSettingsLogic.normalizeAndResolve(dualCfg)
+        assertFalse(resolvedDual.fastIsRealtime)
+        assertTrue(resolvedDual.slowEnabled)
+        assertFalse(resolvedDual.slowInheritKey)
+        assertEquals("ENC_SLOW", resolvedDual.slowEncryptedApiKey)
+
+        val dualPayload = AgentSettingsLogic.buildRemoteConfigPayload(
+            settings = resolvedDual.settings,
+            plainApiKey = "sk-fast",
+            plainSlowApiKey = "sk-slow",
+            plainAsrApiKey = "",
+            includeSecrets = true,
+        )
+        assertEquals("http://127.0.0.1:8000/v1", dualPayload.getString("url"))
+        assertEquals("qwen2.5-vl-7b", dualPayload.getString("model"))
+        assertEquals("sk-fast", dualPayload.getString("token"))
+        val slowJson = dualPayload.getJSONObject("playfast").getJSONObject("slow_llm")
+        assertTrue(slowJson.getBoolean("enabled"))
+        assertEquals("https://openrouter.ai/api/v1", slowJson.getString("url"))
+        assertEquals("anthropic/claude-sonnet-4", slowJson.getString("model"))
+        assertEquals("sk-slow", slowJson.getString("token"))
+        assertEquals("high", slowJson.getString("reasoning_effort"))
+
+        // Switching Fast Brain to Gemini Live auto-collapses Slow Brain
+        val liveResolved = AgentSettingsLogic.normalizeAndResolve(
+            dualCfg.copy(fastProviderId = "ch_live", fastModel = "gemini-2.0-flash-live-001"),
+        )
+        assertTrue(liveResolved.fastIsRealtime)
+        assertFalse(liveResolved.slowEnabled)
+
+        // 3. `/models` endpoint URL builder & JSON parser via JNI
+        assertEquals(
+            "https://openrouter.ai/api/v1/models",
+            AgentSettingsLogic.buildOpenAiModelsUrl("https://openrouter.ai/api/v1/"),
+        )
+        assertEquals("", AgentSettingsLogic.buildOpenAiModelsUrl("wss://api.openai.com/v1/realtime"))
+        val parsedModels = AgentSettingsLogic.parseOpenAiModelsResponse(
+            """{"data":[{"id":"qwen-vl-max"},{"id":"claude-sonnet-4"},{"id":"qwen-vl-max"}]}""",
+        )
+        assertEquals(listOf("qwen-vl-max", "claude-sonnet-4"), parsedModels)
+
+        // 4. Playbook undo toast & clear lifecycle via JNI Reducer
+        val reducer = AgentProtocolReducer()
+        reducer.updateSettingsMeta(true, true, true, false, "auto")
+        reducer.onTunnelMessage(5, """{"available":true}""", nowMs = 100L)
+        reducer.onTunnelMessage(
+            1,
+            """{"type":"playbook.learned","data":{"id":"pb_77","label":"wegame.exe","rule":"桌面图标需双击","source":"auto","count":5}}""",
+            nowMs = 200L,
+        )
+        assertTrue(reducer.state.hasPlaybookToast)
+        assertEquals("pb_77", reducer.state.playbookToastId)
+        assertEquals(5, reducer.state.playbookCount)
+        val undoFx = reducer.undoPlaybookEntry()
+        assertFalse(reducer.state.hasPlaybookToast)
+        assertTrue(undoFx.any { it is AgentSideEffect.SendTunnel && it.json.contains("playbook.undo") })
+        val clearFx = reducer.clearPlaybook()
+        assertEquals(0, reducer.state.playbookCount)
+        assertTrue(clearFx.any { it is AgentSideEffect.SendTunnel && it.json.contains("playbook.clear") })
+
+        // 5. Public cleartext HTTP/WS secret leakage guard via JNI
+        assertFalse(AgentSettingsLogic.isInsecurePublicCleartextEndpoint("https://api.openai.com/v1", true))
+        assertFalse(AgentSettingsLogic.isInsecurePublicCleartextEndpoint("http://127.0.0.1:8000/v1", true))
+        assertFalse(AgentSettingsLogic.isInsecurePublicCleartextEndpoint("http://192.168.1.20:8000/v1", true))
+        assertTrue(AgentSettingsLogic.isInsecurePublicCleartextEndpoint("http://api.openai.com/v1", true))
+        assertTrue(AgentSettingsLogic.isInsecurePublicCleartextEndpoint("ws://api.openai.com/v1/realtime", true))
+        val blockedFetch = AgentSettingsLogic.fetchProviderModelsBlocking("http://api.openai.com/v1", "sk-secret")
+        assertTrue(blockedFetch.isFailure)
+    }
+
+    @Test
+    fun providerModelsHostCheckAndBoundedStreamReaderGuardOom() {
+        assertTrue(AgentSettingsLogic.isGoogleApiHost("https://generativelanguage.googleapis.com/v1beta/openai/models"))
+        assertTrue(AgentSettingsLogic.isGoogleApiHost("https://googleapis.com/v1/models"))
+        assertFalse(AgentSettingsLogic.isGoogleApiHost("https://api.openai.com/v1/models"))
+        assertFalse(AgentSettingsLogic.isGoogleApiHost("https://evil-googleapis.com/v1/models"))
+        assertFalse(AgentSettingsLogic.isGoogleApiHost("https://openrouter.ai/api/v1/models"))
+
+        val small = """{"data":[{"id":"模型-1"}]}""".toByteArray(Charsets.UTF_8)
+        assertEquals(
+            """{"data":[{"id":"模型-1"}]}""",
+            AgentSettingsLogic.readStreamBoundedUtf8(small.inputStream(), maxBytes = 1024),
+        )
+
+        val oversized = ByteArray(2048) { 'a'.code.toByte() }
+        val err = runCatching {
+            AgentSettingsLogic.readStreamBoundedUtf8(oversized.inputStream(), maxBytes = 1024)
+        }.exceptionOrNull()
+        assertTrue(err != null && (err.message?.contains("上限") == true))
+    }
 }

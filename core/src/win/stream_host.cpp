@@ -137,7 +137,8 @@ class StreamHost final : public Host {
 public:
     ~StreamHost() override
     {
-        stop_.store(true);
+        stop_.store(true, std::memory_order_release);
+        unlock_generation_.fetch_add(1, std::memory_order_acq_rel);
         wake_.notify_all();
 #if defined(PF_HAS_MINISKYDIVE_HOST)
         agent_tx_.clear();
@@ -153,6 +154,18 @@ public:
         }
         if (control_thread_.joinable()) {
             control_thread_.join();
+        }
+        {
+            std::thread unlock_to_join;
+            {
+                const std::lock_guard<std::mutex> lock(unlock_mutex_);
+                if (unlock_thread_.joinable()) {
+                    unlock_to_join = std::move(unlock_thread_);
+                }
+            }
+            if (unlock_to_join.joinable()) {
+                unlock_to_join.join();
+            }
         }
         local_input_monitor_.stop();
         clipboard_monitor_.stop();
@@ -398,6 +411,7 @@ public:
         callbacks.on_set_view_size = [this](const net::SetViewSizeMsg &msg) { on_remote_set_view_size(msg); };
         callbacks.on_set_bitrate = [this](const net::SetBitrateMsg &msg) { on_remote_set_bitrate(msg); };
         callbacks.on_set_display_mode = [this](const net::SetDisplayModeMsg &msg) { on_remote_set_display_mode(msg); };
+        callbacks.on_unlock_request = [this](net::UnlockRequestMsg &&msg) { on_remote_unlock_request(std::move(msg)); };
 #if defined(PF_HAS_MINISKYDIVE_HOST)
         callbacks.on_agent_message = [this](std::vector<uint8_t> raw) {
             uint8_t kind = 0;
@@ -1887,6 +1901,8 @@ private:
         input_state_force_send_ = true;
         display_list_dirty_.store(true, std::memory_order_release);
         display_modes_dirty_.store(true, std::memory_order_release);
+        lock_state_dirty_.store(true, std::memory_order_release);
+        last_lock_poll_us_ = 0;
         pending_display_select_.store(UINT32_MAX, std::memory_order_release);
         pending_format_select_.store(0, std::memory_order_release);
         stream_caps_dirty_.store(true, std::memory_order_release);
@@ -2021,6 +2037,15 @@ private:
         input_state_force_send_ = false;
         display_list_dirty_.store(false, std::memory_order_release);
         display_modes_dirty_.store(false, std::memory_order_release);
+        lock_state_dirty_.store(false, std::memory_order_release);
+        lock_state_tx_pending_ = false;
+        cached_session_locked_ = false;
+        last_lock_poll_us_ = 0;
+        {
+            const std::lock_guard<std::mutex> lock(unlock_mutex_);
+            unlock_generation_.fetch_add(1, std::memory_order_acq_rel);
+            pending_unlock_result_.reset();
+        }
         pending_display_select_.store(UINT32_MAX, std::memory_order_release);
         pending_format_select_.store(0, std::memory_order_release);
         stream_caps_dirty_.store(false, std::memory_order_release);
@@ -2207,6 +2232,101 @@ private:
         wake_.notify_all();
     }
 
+    // 控制线程回调：收到控制端一次性远程锁屏解锁请求（严格仅在 SYSTEM 服务 + 锁屏态执行，用完立即擦除内存）。
+    void on_remote_unlock_request(net::UnlockRequestMsg &&msg)
+    {
+        auto wipe_secret = [&] {
+            if (!msg.secret_utf8.empty()) {
+                SecureZeroMemory(msg.secret_utf8.data(), msg.secret_utf8.size());
+                msg.secret_utf8.clear();
+            }
+        };
+        const uint32_t req_id = msg.request_id;
+        auto queue_result = [this, req_id](pf_unlock_status status, std::string detail) {
+            const std::lock_guard<std::mutex> lock(unlock_mutex_);
+            pending_unlock_result_ = net::UnlockResultMsg{status, std::move(detail), req_id};
+        };
+
+        if (!follow_input_desktop_ || !inject_input_ || ephemeral_mode_) {
+            wipe_secret();
+            queue_result(PF_UNLOCK_STATUS_UNSUPPORTED, "host service or input injection not enabled");
+            return;
+        }
+        if (!is_current_session_locked()) {
+            wipe_secret();
+            lock_state_dirty_.store(true, std::memory_order_release);
+            queue_result(PF_UNLOCK_STATUS_NOT_LOCKED, "session is not locked");
+            return;
+        }
+        if (unlock_in_progress_.exchange(true, std::memory_order_acq_rel)) {
+            wipe_secret();
+            queue_result(PF_UNLOCK_STATUS_BUSY, "unlock already in progress");
+            return;
+        }
+        struct UnlockProgressGuard {
+            std::atomic<bool> *flag = nullptr;
+            void release() noexcept { flag = nullptr; }
+            ~UnlockProgressGuard()
+            {
+                if (flag != nullptr) {
+                    flag->store(false, std::memory_order_release);
+                }
+            }
+        } progress_guard{&unlock_in_progress_};
+
+        std::thread prev_thread;
+        {
+            const std::lock_guard<std::mutex> lock(unlock_mutex_);
+            if (unlock_thread_.joinable()) {
+                prev_thread = std::move(unlock_thread_);
+            }
+        }
+        if (prev_thread.joinable()) {
+            prev_thread.join();
+        }
+
+        const pf_unlock_kind req_kind = msg.kind;
+        const bool req_sas = msg.send_sas;
+        const uint64_t my_gen = unlock_generation_.load(std::memory_order_acquire);
+        std::string req_secret = std::move(msg.secret_utf8);
+        try {
+            std::thread worker([this, req_kind, req_sas, req_id, my_gen, secret = std::move(req_secret)]() mutable {
+                struct WorkerProgressGuard {
+                    std::atomic<bool> &flag;
+                    ~WorkerProgressGuard() { flag.store(false, std::memory_order_release); }
+                } worker_guard{unlock_in_progress_};
+                auto should_cancel = [this, my_gen]() {
+                    return stop_.load(std::memory_order_acquire)
+                        || unlock_generation_.load(std::memory_order_acquire) != my_gen;
+                };
+                const LockScreenUnlockOutcome outcome =
+                    perform_lock_screen_unlock(req_kind, secret, req_sas, should_cancel);
+                {
+                    const std::lock_guard<std::mutex> lock(unlock_mutex_);
+                    if (unlock_generation_.load(std::memory_order_acquire) == my_gen
+                        && !stop_.load(std::memory_order_acquire)) {
+                        pending_unlock_result_ = net::UnlockResultMsg{outcome.status, outcome.detail, req_id};
+                    }
+                }
+                lock_state_dirty_.store(true, std::memory_order_release);
+                log(PF_LOG_INFO, "host: remote lock-screen unlock finished (status=%u)",
+                    static_cast<unsigned int>(outcome.status));
+            });
+            progress_guard.release();
+            {
+                const std::lock_guard<std::mutex> lock(unlock_mutex_);
+                unlock_thread_ = std::move(worker);
+            }
+        } catch (const std::exception &ex) {
+            if (!req_secret.empty()) {
+                SecureZeroMemory(req_secret.data(), req_secret.size());
+                req_secret.clear();
+            }
+            log(PF_LOG_ERROR, "host: failed to start unlock worker thread: %s", ex.what());
+            queue_result(PF_UNLOCK_STATUS_FAILED, "failed to start unlock worker");
+        }
+    }
+
     net::DisplayModesMsg build_display_modes_msg()
     {
         const uint32_t active_idx = active_display_index_.load(std::memory_order_acquire);
@@ -2304,6 +2424,47 @@ private:
             const net::DisplayModesMsg mmsg = build_display_modes_msg();
             if (!mmsg.modes.empty() && !quic_host_.send_display_modes(mmsg, ts_ns, send_quic)) {
                 display_modes_dirty_.store(true, std::memory_order_release);
+            }
+        }
+
+        // 每 250 ms 轮询当前会话锁屏态（WTS_SESSIONSTATE_LOCK），变化或初连时主动推送给控制端。
+        // 仅在有活跃控制端时查询 WTS，并将“轮询”与“发送重试”分离，避免 send 失败时每轮高频调用 WTS。
+        if (quic_host_.has_active_client()) {
+            const int64_t now_lock = now_us();
+            const bool dirty_now = lock_state_dirty_.exchange(false, std::memory_order_acq_rel);
+            const bool can_unlock_now = follow_input_desktop_ && inject_input_ && !ephemeral_mode_;
+            if (last_lock_poll_us_ == 0 || now_lock - last_lock_poll_us_ >= 250000 || dirty_now) {
+                last_lock_poll_us_ = now_lock;
+                const bool locked_now = !ephemeral_mode_ && is_current_session_locked();
+                cached_session_locked_ = locked_now;
+                if (dirty_now || locked_now != last_sent_locked_ || can_unlock_now != last_sent_can_unlock_) {
+                    lock_state_tx_pending_ = true;
+                }
+            }
+            if (lock_state_tx_pending_) {
+                net::LockStateMsg lmsg{cached_session_locked_, can_unlock_now};
+                if (quic_host_.send_lock_state(lmsg, ts_ns, send_quic)) {
+                    last_sent_locked_ = cached_session_locked_;
+                    last_sent_can_unlock_ = can_unlock_now;
+                    lock_state_tx_pending_ = false;
+                }
+            }
+
+            std::optional<net::UnlockResultMsg> ures;
+            {
+                const std::lock_guard<std::mutex> lock(unlock_mutex_);
+                if (pending_unlock_result_.has_value()) {
+                    ures = std::move(pending_unlock_result_);
+                    pending_unlock_result_.reset();
+                }
+            }
+            if (ures.has_value()) {
+                if (!quic_host_.send_unlock_result(*ures, ts_ns, send_quic)) {
+                    const std::lock_guard<std::mutex> lock(unlock_mutex_);
+                    if (!pending_unlock_result_.has_value()) {
+                        pending_unlock_result_ = std::move(ures);
+                    }
+                }
             }
         }
 
@@ -2967,6 +3128,17 @@ private:
     std::atomic<bool> cursor_reset_pending_{false};
     std::atomic<bool> display_list_dirty_{false};
     std::atomic<bool> display_modes_dirty_{false};
+    std::atomic<bool> lock_state_dirty_{false};
+    int64_t last_lock_poll_us_ = 0;
+    bool cached_session_locked_ = false;
+    bool lock_state_tx_pending_ = false;
+    bool last_sent_locked_ = false;
+    bool last_sent_can_unlock_ = false;
+    std::atomic<bool> unlock_in_progress_{false};
+    std::atomic<uint64_t> unlock_generation_{0};
+    std::mutex unlock_mutex_;
+    std::thread unlock_thread_;
+    std::optional<net::UnlockResultMsg> pending_unlock_result_;
     std::atomic<uint32_t> pending_display_select_{UINT32_MAX};
     std::atomic<uint32_t> pending_format_select_{0};
     uint32_t initial_capture_output_ = 0;

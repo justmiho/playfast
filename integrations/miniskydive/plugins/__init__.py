@@ -5,8 +5,20 @@ fault-isolated plugins without modifying any file inside `third_party/miniskydiv
 """
 from __future__ import annotations
 
+import contextvars
 import sys
 from typing import Any
+
+_ENRICH_MEMORY_CTX: contextvars.ContextVar[tuple[Any, bool]] = contextvars.ContextVar(
+    "_pf_enrich_memory_ctx",
+    default=(None, True),
+)
+_GLOBAL_MEMORY_HOOK_INSTALLED = False
+
+
+def get_enrich_memory_context() -> tuple[Any, bool]:
+    """Return `(memory_instance, is_commit)` during `PluginManager.enrich_memory_turn`."""
+    return _ENRICH_MEMORY_CTX.get()
 
 
 class BridgePlugin:
@@ -116,7 +128,9 @@ class PluginManager:
         return out
 
     def _install_shared_memory_hook(self) -> None:
-        if self._memory_hook_installed:
+        global _GLOBAL_MEMORY_HOOK_INSTALLED
+        if self._memory_hook_installed or _GLOBAL_MEMORY_HOOK_INSTALLED:
+            self._memory_hook_installed = True
             return
         import skydive_agent.context.memory as memory_mod
 
@@ -134,7 +148,13 @@ class PluginManager:
             pinned: bool = False,
             ts: float | None = None,
         ) -> bool:
-            enriched = mgr.enrich_memory_turn(text, frame, extra_frames)
+            enriched = mgr.enrich_memory_turn(
+                text,
+                frame,
+                extra_frames,
+                memory=self_mem,
+                commit=True,
+            )
             return orig_append_user(
                 self_mem,
                 enriched,
@@ -153,7 +173,13 @@ class PluginManager:
             extra_frames: list[Any] | None = None,
             ts: float | None = None,
         ) -> list[dict[str, Any]]:
-            enriched = mgr.enrich_memory_turn(text, frame, extra_frames)
+            enriched = mgr.enrich_memory_turn(
+                text,
+                frame,
+                extra_frames,
+                memory=self_mem,
+                commit=False,
+            )
             return orig_ephemeral_user(
                 self_mem,
                 enriched,
@@ -165,6 +191,7 @@ class PluginManager:
         memory_mod.SharedKVCacheMemory32K.append_user = _patched_append_user
         memory_mod.SharedKVCacheMemory32K.messages_with_ephemeral_user = _patched_ephemeral_user
         self._memory_hook_installed = True
+        _GLOBAL_MEMORY_HOOK_INSTALLED = True
 
     def install_all_upstream_hooks(self) -> None:
         """Install shared memory hook and each plugin's upstream hooks with fault isolation."""
@@ -192,18 +219,25 @@ class PluginManager:
         text: str,
         frame: Any,
         extra_frames: list[Any] | None,
+        *,
+        memory: Any = None,
+        commit: bool = True,
     ) -> str:
         out = text
         bridge = self.active_bridge
-        for plugin in self.active_plugins():
-            try:
-                out = plugin.enrich_memory_turn(out, frame, extra_frames, bridge)
-            except Exception as exc:
-                print(
-                    f"[PlayfastPlugin] WARNING: plugin '{plugin.name}' enrich_memory_turn error: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+        tok = _ENRICH_MEMORY_CTX.set((memory, commit))
+        try:
+            for plugin in self.active_plugins():
+                try:
+                    out = plugin.enrich_memory_turn(out, frame, extra_frames, bridge)
+                except Exception as exc:
+                    print(
+                        f"[PlayfastPlugin] WARNING: plugin '{plugin.name}' enrich_memory_turn error: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        finally:
+            _ENRICH_MEMORY_CTX.reset(tok)
         return out
 
     def init_bridge(self, bridge: Any) -> None:

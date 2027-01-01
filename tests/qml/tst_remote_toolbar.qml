@@ -459,5 +459,140 @@ Item {
             compare(relMouseToggleCount, 1)
             tryVerify(() => !scPopup.visible)
         }
+
+        function test_resolutionAndBitratePopups() {
+            bar.width = 960
+            bar.remotePhysicalWidth = 2560
+            bar.remotePhysicalHeight = 1440
+            bar.localScreenWidth = 1920
+            bar.localScreenHeight = 1080
+            bar.displayModes = [
+                { width: 2560, height: 1440, refreshHz: 144, label: "2560×1440 · 144Hz" },
+                { width: 1920, height: 1080, refreshHz: 60, label: "1920×1080 · 60Hz" }
+            ]
+            bar.displayModeModified = true
+            bar.originalPhysicalWidth = 2560
+            bar.originalPhysicalHeight = 1440
+            waitForRendering(bar)
+
+            let pickedResModes = []
+            let pickedDisplayModes = []
+            let restoreCount = 0
+            let pickedBitrates = []
+            bar.resolutionModeSelected.connect((m) => pickedResModes.push(m))
+            bar.displayModeSelected.connect((w, h, hz) => pickedDisplayModes.push({ w: w, h: h, hz: hz }))
+            bar.restoreDisplayModeRequested.connect(() => { restoreCount += 1 })
+            bar.bitrateChanged.connect((kbps, fixed) => pickedBitrates.push({ kbps: kbps, fixed: fixed }))
+
+            const resBtn = control("toolbarResolution")
+            const resPopup = control("toolbarResolutionPopup")
+            mouseClick(resBtn)
+            tryVerify(() => resPopup.visible)
+            waitForRendering(bar)
+
+            const cap1080 = findChild(resPopup.contentItem, "toolbarResModeOption-cap_1080p")
+            verify(cap1080 !== null)
+            mouseClick(cap1080)
+            compare(pickedResModes.length, 1)
+            compare(pickedResModes[0], "cap_1080p")
+            tryVerify(() => !resPopup.visible)
+
+            mouseClick(resBtn)
+            tryVerify(() => resPopup.visible)
+            waitForRendering(bar)
+            const matchLocal = findChild(resPopup.contentItem, "toolbarMatchLocalModeOption")
+            verify(matchLocal !== null && matchLocal.visible)
+            mouseClick(matchLocal)
+            compare(pickedDisplayModes.length, 1)
+            compare(pickedDisplayModes[0].w, 1920)
+            compare(pickedDisplayModes[0].h, 1080)
+
+            mouseClick(resBtn)
+            tryVerify(() => resPopup.visible)
+            waitForRendering(bar)
+            const restoreOpt = findChild(resPopup.contentItem, "toolbarRestoreDisplayModeOption")
+            verify(restoreOpt !== null && restoreOpt.visible)
+            mouseClick(restoreOpt)
+            compare(restoreCount, 1)
+
+            const brBtn = control("toolbarBitrateButton")
+            const brPopup = control("toolbarBitratePopup")
+            verify(brBtn.visible)
+            mouseClick(brBtn)
+            tryVerify(() => brPopup.visible)
+            waitForRendering(bar)
+
+            const fixedModeBtn = findChild(brPopup.contentItem, "toolbarBitrateMode-fixed")
+            const preset35 = findChild(brPopup.contentItem, "toolbarBitratePreset-35000")
+            verify(fixedModeBtn !== null && preset35 !== null)
+            mouseClick(fixedModeBtn)
+            compare(pickedBitrates.length, 1)
+            compare(pickedBitrates[0].fixed, true)
+            bar.bitrateMode = "fixed"
+            mouseClick(preset35)
+            compare(pickedBitrates.length, 2)
+            compare(pickedBitrates[1].kbps, 35000)
+            compare(pickedBitrates[1].fixed, true)
+        }
+
+        function test_bitrateVisibleAt1112WithAgentAndSliderStaysBoundAfterDrag() {
+            bar.agentReady = true
+            bar.width = 1112
+            bar.bitrateKbps = 20000
+            bar.bitrateMode = "auto"
+            waitForRendering(bar)
+
+            const brBtn = control("toolbarBitrateButton")
+            const fullBtn = control("toolbarFullscreenButton")
+            verify(brBtn.visible, "Bitrate button must be visible at default 1112px width when agentReady is true")
+            verify(fullBtn.mapToItem(bar, 0, 0).x + fullBtn.width <= bar.width,
+                   "Toolbar must not overflow at 1112px width with agentReady and bitrateButton visible")
+
+            let emitted = []
+            bar.bitrateChanged.connect((kbps, fixed) => {
+                emitted.push({ kbps: kbps, fixed: fixed })
+                bar.bitrateKbps = kbps
+                bar.bitrateMode = fixed ? "fixed" : "auto"
+            })
+
+            const brPopup = control("toolbarBitratePopup")
+            mouseClick(brBtn)
+            tryVerify(() => brPopup.visible)
+            waitForRendering(bar)
+
+            const slider = findChild(brPopup.contentItem, "toolbarBitrateSlider")
+            const preset50 = findChild(brPopup.contentItem, "toolbarBitratePreset-50000")
+            const preset4 = findChild(brPopup.contentItem, "toolbarBitratePreset-4000")
+            verify(slider !== null && preset50 !== null && preset4 !== null)
+            compare(Math.round(slider.value), 20)
+
+            // Simulate dragging the slider and releasing
+            slider.pressed = true
+            slider.value = 28
+            slider.moved()
+            slider.pressed = false
+            waitForRendering(bar)
+            compare(emitted.length, 1)
+            compare(emitted[0].kbps, 28000)
+            compare(Math.round(slider.value), 28)
+
+            // Clicking presets after a manual slider drag must still update the slider value
+            mouseClick(preset50)
+            waitForRendering(bar)
+            compare(emitted.length, 2)
+            compare(emitted[1].kbps, 50000)
+            compare(Math.round(slider.value), 50)
+
+            mouseClick(preset4)
+            waitForRendering(bar)
+            compare(emitted.length, 3)
+            compare(emitted[2].kbps, 4000)
+            compare(Math.round(slider.value), 4)
+
+            // External remote bitrate sync must also keep updating the slider
+            bar.bitrateKbps = 20000
+            waitForRendering(bar)
+            compare(Math.round(slider.value), 20)
+        }
     }
 }

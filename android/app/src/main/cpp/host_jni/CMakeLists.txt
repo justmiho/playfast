@@ -19,6 +19,7 @@ add_library(playfast_client_jni SHARED
     "${PF_REPO_ROOT}/core/src/client/agent_client_core.cpp"
     "${PF_REPO_ROOT}/core/src/client/device_history_core.cpp"
     "${PF_REPO_ROOT}/core/src/client/json_lite.cpp"
+    "${PF_REPO_ROOT}/core/src/client/session_error_core.cpp"
     "${PF_REPO_ROOT}/core/src/client/sha256.cpp"
     "${PF_REPO_ROOT}/core/src/client/stream_prefs_core.cpp"
     "${PF_REPO_ROOT}/core/src/client/update_manifest_core.cpp"

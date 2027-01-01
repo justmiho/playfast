@@ -11,6 +11,9 @@ data class ServerPreferences(
     val defaultTouchpadMode: Boolean = true,
     val defaultMuted: Boolean = false,
     val themeMode: String = "system", // system | light | dark
+    val resolutionMode: String = "native", // native | adaptive | cap_2160p | cap_1440p | cap_1080p | cap_720p
+    val bitrateMode: String = "auto", // auto | fixed
+    val bitrateKbps: Int = 20000,
     val updateSourceId: String = "github", // github | ghfast | ghproxy | custom
     val customUpdateUrl: String = "",
 ) {
@@ -55,6 +58,13 @@ class ServerPreferencesRepository(context: Context) {
         defaultTouchpadMode = prefs.getBoolean("default_touchpad_mode", true),
         defaultMuted = prefs.getBoolean("default_muted", false),
         themeMode = prefs.getString("theme_mode", "system") ?: "system",
+        resolutionMode = PlayfastClientNative.normalizeResolutionModeStr(
+            prefs.getString("resolution_mode", "native") ?: "native",
+        ),
+        bitrateMode = PlayfastClientNative.normalizeBitrateModeStr(
+            prefs.getString("bitrate_mode", "auto") ?: "auto",
+        ),
+        bitrateKbps = PlayfastClientNative.clampStreamBitrateKbps(prefs.getInt("bitrate_kbps", 20000)),
         updateSourceId = prefs.getString("update_source_id", "github") ?: "github",
         customUpdateUrl = prefs.getString("custom_update_url", "") ?: "",
     )
@@ -127,6 +137,18 @@ class ServerPreferencesRepository(context: Context) {
             else -> "system"
         }
         prefs.edit().putString("theme_mode", normTheme).apply()
+        return load()
+    }
+
+    fun saveStreamDefaults(resolutionMode: String, bitrateMode: String, bitrateKbps: Int): ServerPreferences {
+        val normRes = PlayfastClientNative.normalizeResolutionModeStr(resolutionMode)
+        val normBr = PlayfastClientNative.normalizeBitrateModeStr(bitrateMode)
+        val clamped = PlayfastClientNative.clampStreamBitrateKbps(bitrateKbps)
+        prefs.edit()
+            .putString("resolution_mode", normRes)
+            .putString("bitrate_mode", normBr)
+            .putInt("bitrate_kbps", clamped)
+            .apply()
         return load()
     }
 

@@ -27,6 +27,10 @@ set_target_properties(playfast_service PROPERTIES
 
 add_library(playfast_service_worker SHARED worker.cpp)
 target_link_libraries(playfast_service_worker PRIVATE playfast::host_core playfast::builtin_server playfast_service_ipc advapi32)
+if(PLAYFAST_BUILD_AGENT AND TARGET playfast::agent)
+    target_link_libraries(playfast_service_worker PRIVATE playfast::agent)
+    target_compile_definitions(playfast_service_worker PRIVATE PF_SERVICE_LOCAL_AGENT=1)
+endif()
 if(MSVC)
     target_link_libraries(playfast_service_worker PRIVATE delayimp)
     target_link_options(playfast_service_worker PRIVATE

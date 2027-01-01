@@ -15,6 +15,11 @@
 #include <cstring>
 #include <filesystem>
 #include <vector>
+#if defined(_WIN32)
+#  include <process.h>
+#else
+#  include <unistd.h>
+#endif
 #if defined(_MSC_VER) && defined(_DEBUG)
 #  include <crtdbg.h>
 #endif
@@ -23,6 +28,16 @@ using namespace pf::net;
 using namespace pf::srv;
 
 namespace {
+
+std::filesystem::path make_unique_test_dir(const char *prefix)
+{
+#if defined(_WIN32)
+    const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+    return std::filesystem::temp_directory_path() / (std::string(prefix) + "_" + std::to_string(pid));
+}
 
 int g_failures = 0;
 
@@ -95,7 +110,7 @@ void test_locator_and_server_key_lifecycle()
     CHECK(masked.find("id=") != std::string::npos);
 
     // 5. server.key 生命周期：首次生成打印 -> 二次静默加载不变 -> --reset-key 重置并再次打印。
-    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "pf_wan_proto_key_test";
+    const std::filesystem::path tmp_dir = make_unique_test_dir("pf_wan_proto_key_test");
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
 
@@ -239,7 +254,7 @@ void test_relay_bind_punch_and_slot_table()
 
 void test_signaling_blackhole_ecdsa_and_collision_reassign()
 {
-    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "pf_wan_sig_test";
+    const std::filesystem::path tmp_dir = make_unique_test_dir("pf_wan_sig_test");
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
 
@@ -585,7 +600,7 @@ void test_stun_rfc5389_and_ipv4_classification()
 
 void test_signaling_stun_priority_over_snat_src()
 {
-    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "pf_wan_stun_prio_test";
+    const std::filesystem::path tmp_dir = make_unique_test_dir("pf_wan_stun_prio_test");
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
 
@@ -912,6 +927,376 @@ void test_stun_gatherer_and_connector_flow()
     set_test_env("PF_STUN_SERVERS", "");
 }
 
+void test_signaling_busy_recovery_on_dropped_followup()
+{
+    const std::filesystem::path tmp_dir = make_unique_test_dir("pf_wan_busy_recovery_test");
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    ServerAuthKeys keys{};
+    CHECK(derive_server_auth_keys("pfk_BusyRecoveryTestKey0000000000001", keys));
+
+    uint32_t released_slot = 0;
+    auto alloc_fn = [](RelayAllocation &out) -> bool {
+        out.worker_index = 0;
+        out.relay_port = 36881;
+        out.slot_token24 = make_slot_token24(1, 19);
+        random_bytes_csprng(out.client_bind_key.data(), 16);
+        random_bytes_csprng(out.host_bind_key.data(), 16);
+        return true;
+    };
+    auto release_fn = [&](uint32_t, uint32_t slot) { released_slot = slot; };
+
+    SignalingService sig;
+    std::string err;
+    CHECK(sig.init(keys, tmp_dir.string(), 0x7F000001u, alloc_fn, release_fn, err));
+
+    struct SentPkt {
+        WireEndpoint to;
+        std::vector<uint8_t> data;
+    };
+    std::vector<SentPkt> sent;
+    auto send_fn = [&](const WireEndpoint &to, const uint8_t *d, size_t n) {
+        sent.push_back({to, std::vector<uint8_t>(d, d + n)});
+    };
+
+    // 1. 注册被控端
+    HostIdentity hid{};
+    CHECK(generate_ephemeral_identity(hid, err));
+    hid.device_id = "612345678";
+    std::array<uint8_t, kP256UncompressedPubKeySize> pub{};
+    std::array<uint8_t, 32> fp{};
+    CHECK(extract_p256_pubkey_and_fingerprint(hid.cert_pem, pub, fp, err));
+    const WireEndpoint host_src{0x7F000001u, 36880u};
+    const WireEndpoint client_src{0x7F000001u, 45678u};
+
+    SignalHostHello hello{hid.device_id, fp, pub, {host_src}};
+    const auto w_hello = seal_signal_frame({kSignalProtocolVersion, SignalOp::host_hello, SignalStatus::ok, 1, 1000},
+                                           encode_host_hello(hello).data(), encode_host_hello(hello).size(),
+                                           keys.client_to_server);
+    sig.on_datagram(host_src, w_hello.data(), w_hello.size(), 1000, send_fn);
+    CHECK(sent.size() == 1);
+    SignalHeader rh{};
+    std::vector<uint8_t> rbody;
+    CHECK(open_signal_frame(sent[0].data.data(), sent[0].data.size(), keys.server_to_client, rh, rbody));
+    SignalServerChallenge ch{};
+    CHECK(decode_server_challenge(rbody.data(), rbody.size(), ch));
+    sent.clear();
+
+    SignalHostRegister reg{};
+    reg.device_id = hid.device_id;
+    reg.cert_fingerprint = fp;
+    reg.pubkey_p256 = pub;
+    reg.lan_candidates = {host_src};
+    reg.cookie = ch.cookie;
+    CHECK(sign_host_registration(hid.key_pem, reg.device_id, fp, ch.cookie, 1100, reg.ecdsa_signature, err));
+    const auto w_reg = seal_signal_frame({kSignalProtocolVersion, SignalOp::host_register, SignalStatus::ok, 2, 1100},
+                                         encode_host_register(reg).data(), encode_host_register(reg).size(),
+                                         keys.client_to_server);
+    sig.on_datagram(host_src, w_reg.data(), w_reg.size(), 1100, send_fn);
+    CHECK(sent.size() == 1);
+    CHECK(open_signal_frame(sent[0].data.data(), sent[0].data.size(), keys.server_to_client, rh, rbody));
+    SignalHostRegisterAck reg_ack{};
+    CHECK(decode_host_register_ack(rbody.data(), rbody.size(), reg_ack));
+    sent.clear();
+
+    // 2. 控制端通过 ClientWanConnector 发起连接（force_relay=true 跳过 STUN）
+    UdpSocket client_sock;
+    UdpSocket srv_sink;
+    CHECK(client_sock.open("127.0.0.1", 0, err));
+    CHECK(srv_sink.open("127.0.0.1", 0, err));
+    const std::string srv_addr = to_string(srv_sink.local_endpoint());
+    ClientWanConnector conn;
+    CHECK(conn.init(srv_addr, "pfk_BusyRecoveryTestKey0000000000001", hid.device_id, client_sock.local_endpoint().port,
+                    true, err));
+    conn.start_attempt(2'000'000, client_sock);
+    CHECK(conn.state() == ClientWanConnector::State::requesting_grant);
+
+    uint8_t buf[2048]{};
+    Endpoint from{};
+    const int req_len = srv_sink.receive(buf, sizeof(buf), 500, &from);
+    CHECK(req_len > 0);
+    sig.on_datagram(client_src, buf, static_cast<size_t>(req_len), 2000, send_fn);
+    CHECK(sent.size() == 2); // [0]=session_offer -> host, [1]=connect_grant(ok) -> client
+
+    // 3. 控制端先收到 connect_grant(ok) 进入 probing
+    const uint8_t *inner = nullptr;
+    size_t inner_sz = 0;
+    CHECK(conn.on_datagram(srv_sink.local_endpoint(), sent[1].data.data(), sent[1].data.size(), 2'050'000, client_sock,
+                           inner, inner_sz)
+          == ClientWanConnector::InboundAction::consumed);
+    CHECK(conn.state() == ClientWanConnector::State::probing);
+
+    // 4. 被控端因占线回绝 session_offer -> 服务端释放中继槽位并发出首次 connect_grant(busy)，但故意模拟丢包不交给控制端！
+    SignalHeader offer_hdr{};
+    std::vector<uint8_t> offer_body;
+    CHECK(open_signal_frame(sent[0].data.data(), sent[0].data.size(), keys.server_to_client, offer_hdr, offer_body));
+    SignalSessionOffer offer{};
+    CHECK(decode_and_verify_session_offer(offer_body.data(), offer_body.size(), reg_ack.host_token, offer));
+    sent.clear();
+
+    SignalSessionOfferAck reject_ack{};
+    reject_ack.offer_id = offer.offer_id;
+    reject_ack.accepted = false;
+    reject_ack.device_id = hid.device_id;
+    const auto w_ack =
+        seal_signal_frame({kSignalProtocolVersion, SignalOp::session_offer_ack, SignalStatus::ok, 3, 2060},
+                          encode_session_offer_ack(reject_ack, reg_ack.host_token).data(),
+                          encode_session_offer_ack(reject_ack, reg_ack.host_token).size(), keys.client_to_server);
+    sig.on_datagram(host_src, w_ack.data(), w_ack.size(), 2060, send_fn);
+    CHECK(released_slot == make_slot_token24(1, 19));
+    CHECK(sent.size() == 1); // 首次 busy follow-up（模拟在公网丢包，不投递给 conn）
+    sent.clear();
+
+    // 5. 控制端 950 ms 后处于 ready/probing 且未认证，tick() 自动补发同 request_id 的 client_connect_req；
+    //    服务端从 dedup 缓存带 offer_id 补发 connect_grant(busy)，控制端立刻识别为 PF_ERR_BUSY！
+    conn.tick(3'000'000, client_sock);
+    int retry_len = 0;
+    while (true) {
+        const int n = srv_sink.receive(buf, sizeof(buf), 100, &from);
+        if (n <= 0) break;
+        if (buf[0] == kWireSignalFrame) {
+            retry_len = n;
+            break;
+        }
+    }
+    CHECK(retry_len > 0);
+    sig.on_datagram(client_src, buf, static_cast<size_t>(retry_len), 3000, send_fn);
+    CHECK(sent.size() == 1);
+    CHECK(conn.on_datagram(srv_sink.local_endpoint(), sent[0].data.data(), sent[0].data.size(), 3'010'000, client_sock,
+                           inner, inner_sz)
+          == ClientWanConnector::InboundAction::consumed);
+    CHECK(conn.failed());
+    CHECK(conn.permanent_rejection());
+    CHECK(conn.error_result() == PF_ERR_BUSY);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void test_client_post_grant_connect_req_bounded()
+{
+    ServerAuthKeys keys{};
+    const std::string server_key = "pfk_BoundedRetryTestKey0000000000001";
+    CHECK(derive_server_auth_keys(server_key, keys));
+
+    auto drain_signal_frames = [](UdpSocket &sink) -> int {
+        int count = 0;
+        uint8_t buf[2048]{};
+        Endpoint from{};
+        while (true) {
+            const int n = sink.receive(buf, sizeof(buf), 20, &from);
+            if (n <= 0) break;
+            if (buf[0] == kWireSignalFrame) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    auto setup_probing_connector = [&](ClientWanConnector &conn, UdpSocket &client_sock, UdpSocket &srv_sink,
+                                       int64_t grant_ts_us) {
+        std::string err;
+        CHECK(client_sock.open("127.0.0.1", 0, err));
+        CHECK(srv_sink.open("127.0.0.1", 0, err));
+        CHECK(conn.init(to_string(srv_sink.local_endpoint()), server_key, "612345678",
+                        client_sock.local_endpoint().port, true, err));
+        conn.start_attempt(grant_ts_us - 50'000, client_sock);
+        CHECK(conn.state() == ClientWanConnector::State::requesting_grant);
+
+        uint8_t buf[2048]{};
+        Endpoint from{};
+        const int req_len = srv_sink.receive(buf, sizeof(buf), 500, &from);
+        CHECK(req_len > 0);
+        SignalHeader req_hdr{};
+        std::vector<uint8_t> req_body;
+        CHECK(open_signal_frame(buf, static_cast<size_t>(req_len), keys.client_to_server, req_hdr, req_body));
+
+        SignalConnectGrant grant{};
+        grant.offer_id = 42;
+        grant.host_device_id = "612345678";
+        grant.host_cert_fingerprint.fill(0xABu);
+        grant.session_nonce.fill(0x11u);
+        grant.relay_endpoint = endpoint_to_wire(srv_sink.local_endpoint());
+        grant.slot_token24 = make_slot_token24(1, 77);
+        grant.client_bind_key.fill(0x22u);
+        const auto grant_body = encode_connect_grant(grant);
+        const auto grant_wire = seal_signal_frame(
+            {kSignalProtocolVersion, SignalOp::connect_grant, SignalStatus::ok, req_hdr.request_id,
+             static_cast<uint64_t>(grant_ts_us / 1000)},
+            grant_body.data(), grant_body.size(), keys.server_to_client);
+
+        const uint8_t *inner = nullptr;
+        size_t inner_sz = 0;
+        CHECK(conn.on_datagram(srv_sink.local_endpoint(), grant_wire.data(), grant_wire.size(), grant_ts_us,
+                               client_sock, inner, inner_sz)
+              == ClientWanConnector::InboundAction::consumed);
+        CHECK(conn.state() == ClientWanConnector::State::probing);
+        drain_signal_frames(srv_sink);
+    };
+
+    // Case A: Repeated ticks every 950ms in probing/ready while !authenticated_ cap at 4 retries and stop before 5s/10s TTL.
+    {
+        ClientWanConnector conn;
+        UdpSocket client_sock, srv_sink;
+        const int64_t t0 = 1'000'000;
+        setup_probing_connector(conn, client_sock, srv_sink, t0);
+
+        int total_retries = 0;
+        for (int i = 1; i <= 4; ++i) {
+            conn.tick(t0 + static_cast<int64_t>(i) * 950'000, client_sock);
+            const int got = drain_signal_frames(srv_sink);
+            CHECK(got == 1);
+            total_retries += got;
+        }
+        CHECK(total_retries == 4);
+        CHECK(conn.state() == ClientWanConnector::State::ready);
+
+        // Further ticks (at +4.75s, +6s, +11s, +15s) MUST NOT emit any more client_connect_req frames.
+        for (int64_t dt : {4'750'000ll, 6'000'000ll, 11'000'000ll, 15'000'000ll}) {
+            conn.tick(t0 + dt, client_sock);
+            CHECK(drain_signal_frames(srv_sink) == 0);
+        }
+    }
+
+    // Case B: Even with 0 prior retries, once elapsed > 7.5s since attempt start, no retry is ever emitted.
+    {
+        ClientWanConnector conn;
+        UdpSocket client_sock, srv_sink;
+        const int64_t t0 = 1'000'000;
+        setup_probing_connector(conn, client_sock, srv_sink, t0);
+
+        conn.tick(t0 + 7'600'000, client_sock);
+        CHECK(drain_signal_frames(srv_sink) == 0);
+        conn.tick(t0 + 11'000'000, client_sock);
+        CHECK(drain_signal_frames(srv_sink) == 0);
+    }
+
+    // Case C: Delayed connect_grant arriving 6.5s after initial request leaves only ~1s before 7.5s total TTL cutoff.
+    {
+        ClientWanConnector conn;
+        UdpSocket client_sock, srv_sink;
+        std::string err;
+        CHECK(client_sock.open("127.0.0.1", 0, err));
+        CHECK(srv_sink.open("127.0.0.1", 0, err));
+        CHECK(conn.init(to_string(srv_sink.local_endpoint()), server_key, "612345678",
+                        client_sock.local_endpoint().port, true, err));
+        const int64_t t_start = 1'000'000;
+        conn.start_attempt(t_start, client_sock);
+        uint8_t buf[2048]{};
+        Endpoint from{};
+        const int req_len = srv_sink.receive(buf, sizeof(buf), 500, &from);
+        CHECK(req_len > 0);
+        SignalHeader req_hdr{};
+        std::vector<uint8_t> req_body;
+        CHECK(open_signal_frame(buf, static_cast<size_t>(req_len), keys.client_to_server, req_hdr, req_body));
+
+        const int64_t t_grant = t_start + 6'500'000;
+        SignalConnectGrant grant{};
+        grant.offer_id = 43;
+        grant.host_device_id = "612345678";
+        grant.host_cert_fingerprint.fill(0xABu);
+        grant.session_nonce.fill(0x12u);
+        grant.relay_endpoint = endpoint_to_wire(srv_sink.local_endpoint());
+        grant.slot_token24 = make_slot_token24(1, 78);
+        grant.client_bind_key.fill(0x23u);
+        const auto grant_body = encode_connect_grant(grant);
+        const auto grant_wire = seal_signal_frame(
+            {kSignalProtocolVersion, SignalOp::connect_grant, SignalStatus::ok, req_hdr.request_id,
+             static_cast<uint64_t>(t_grant / 1000)},
+            grant_body.data(), grant_body.size(), keys.server_to_client);
+        const uint8_t *inner = nullptr;
+        size_t inner_sz = 0;
+        CHECK(conn.on_datagram(srv_sink.local_endpoint(), grant_wire.data(), grant_wire.size(), t_grant,
+                               client_sock, inner, inner_sz)
+              == ClientWanConnector::InboundAction::consumed);
+        drain_signal_frames(srv_sink);
+
+        // At +0.95s post-grant (7.45s since start): at most 1 retry.
+        conn.tick(t_grant + 950'000, client_sock);
+        CHECK(drain_signal_frames(srv_sink) == 1);
+        // At +1.9s post-grant (8.4s since start > 7.5s cutoff) and later: 0 retries!
+        for (int64_t dt : {1'900'000ll, 3'500'000ll, 6'000'000ll}) {
+            conn.tick(t_grant + dt, client_sock);
+            CHECK(drain_signal_frames(srv_sink) == 0);
+        }
+    }
+
+    // Case D: Signaling server must never allocate a ghost offer for an already-seen request_id after TTL/re-register.
+    {
+        const std::filesystem::path tmp_dir = make_unique_test_dir("pf_wan_late_req_dedup_test");
+        std::error_code rm_ec;
+        std::filesystem::remove_all(tmp_dir, rm_ec);
+        int alloc_calls = 0;
+        auto alloc_fn = [&](RelayAllocation &out) -> bool {
+            ++alloc_calls;
+            out.worker_index = 0;
+            out.relay_port = 36881;
+            out.slot_token24 = make_slot_token24(1, static_cast<uint32_t>(80 + alloc_calls));
+            random_bytes_csprng(out.client_bind_key.data(), 16);
+            random_bytes_csprng(out.host_bind_key.data(), 16);
+            return true;
+        };
+        SignalingService sig;
+        std::string err;
+        CHECK(sig.init(keys, tmp_dir.string(), 0x7F000001u, alloc_fn, [](uint32_t, uint32_t) {}, err));
+        std::vector<std::pair<WireEndpoint, std::vector<uint8_t>>> sent;
+        auto send_fn = [&](const WireEndpoint &to, const uint8_t *d, size_t n) {
+            sent.emplace_back(to, std::vector<uint8_t>(d, d + n));
+        };
+        HostIdentity hid{};
+        CHECK(generate_ephemeral_identity(hid, err));
+        hid.device_id = "699999999";
+        std::array<uint8_t, kP256UncompressedPubKeySize> pub{};
+        std::array<uint8_t, 32> fp{};
+        CHECK(extract_p256_pubkey_and_fingerprint(hid.cert_pem, pub, fp, err));
+        const WireEndpoint host_src{0x7F000001u, 36880u};
+        const WireEndpoint client_src{0x7F000001u, 45679u};
+        SignalHostHello hello{hid.device_id, fp, pub, {host_src}};
+        auto w_hello = seal_signal_frame({kSignalProtocolVersion, SignalOp::host_hello, SignalStatus::ok, 1, 1000},
+                                         encode_host_hello(hello).data(), encode_host_hello(hello).size(),
+                                         keys.client_to_server);
+        sig.on_datagram(host_src, w_hello.data(), w_hello.size(), 1000, send_fn);
+        SignalHeader rh{};
+        std::vector<uint8_t> rbody;
+        CHECK(open_signal_frame(sent[0].second.data(), sent[0].second.size(), keys.server_to_client, rh, rbody));
+        SignalServerChallenge ch{};
+        CHECK(decode_server_challenge(rbody.data(), rbody.size(), ch));
+        sent.clear();
+        SignalHostRegister reg{};
+        reg.device_id = hid.device_id;
+        reg.cert_fingerprint = fp;
+        reg.pubkey_p256 = pub;
+        reg.lan_candidates = {host_src};
+        reg.cookie = ch.cookie;
+        CHECK(sign_host_registration(hid.key_pem, reg.device_id, fp, ch.cookie, 1100, reg.ecdsa_signature, err));
+        auto w_reg = seal_signal_frame({kSignalProtocolVersion, SignalOp::host_register, SignalStatus::ok, 2, 1100},
+                                       encode_host_register(reg).data(), encode_host_register(reg).size(),
+                                       keys.client_to_server);
+        sig.on_datagram(host_src, w_reg.data(), w_reg.size(), 1100, send_fn);
+        sent.clear();
+        SignalClientConnectReq req{};
+        req.target_device_id = hid.device_id;
+        req.force_relay = true;
+        req.notify_busy = true;
+        req.client_lan_candidates = {client_src};
+        auto w_req = seal_signal_frame({kSignalProtocolVersion, SignalOp::client_connect_req, SignalStatus::ok, 777, 1200},
+                                       encode_client_connect_req(req).data(), encode_client_connect_req(req).size(),
+                                       keys.client_to_server);
+        sig.on_datagram(client_src, w_req.data(), w_req.size(), 1200, send_fn);
+        CHECK(alloc_calls == 1);
+        sent.clear();
+        // Retransmit the exact same request_id=777 after 12s (>10s dedup TTL). Must NOT re-allocate!
+        auto w_req_late =
+            seal_signal_frame({kSignalProtocolVersion, SignalOp::client_connect_req, SignalStatus::ok, 777, 13200},
+                              encode_client_connect_req(req).data(), encode_client_connect_req(req).size(),
+                              keys.client_to_server);
+        sig.on_datagram(client_src, w_req_late.data(), w_req_late.size(), 13200, send_fn);
+        CHECK(alloc_calls == 1);
+        CHECK(sent.empty());
+        std::filesystem::remove_all(tmp_dir, rm_ec);
+    }
+}
+
 } // namespace
 
 int main()
@@ -932,6 +1317,8 @@ int main()
     test_stun_rfc5389_and_ipv4_classification();
     test_signaling_stun_priority_over_snat_src();
     test_stun_gatherer_and_connector_flow();
+    test_signaling_busy_recovery_on_dropped_followup();
+    test_client_post_grant_connect_req_bounded();
     if (g_failures != 0) {
         std::printf("wan_protocol_test FAILED (%d failures)\n", g_failures);
         return 1;

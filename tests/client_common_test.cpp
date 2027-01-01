@@ -324,8 +324,572 @@ int main()
         const std::string warn_expr = "latencyMs < " + std::to_string(thresholds->get_int("latency_warn_below_ms"));
         CHECK(toolbar_qml.find(good_expr) != std::string::npos);
         CHECK(toolbar_qml.find(warn_expr) != std::string::npos);
+
+        // Stream resolution mode & bitrate contract parity
+        CHECK(static_cast<uint32_t>(thresholds->get_int("stream_min_bitrate_kbps")) == kStreamMinBitrateKbps);
+        CHECK(static_cast<uint32_t>(thresholds->get_int("stream_max_bitrate_kbps")) == kStreamMaxBitrateKbps);
+        CHECK(static_cast<uint32_t>(thresholds->get_int("stream_default_bitrate_kbps")) == kStreamDefaultBitrateKbps);
+        const auto *res_modes = contract->find("stream_resolution_modes");
+        CHECK(res_modes != nullptr && res_modes->is_array());
+        for (const auto &v : res_modes->as_array()) {
+            const std::string m = v.as_string();
+            CHECK(normalize_resolution_mode(m) == m);
+            CHECK(settings_qml.find(m) != std::string::npos);
+            CHECK(toolbar_qml.find(m) != std::string::npos);
+        }
+        const auto *br_modes = contract->find("stream_bitrate_modes");
+        CHECK(br_modes != nullptr && br_modes->is_array());
+        for (const auto &v : br_modes->as_array()) {
+            const std::string m = v.as_string();
+            CHECK(normalize_bitrate_mode(m) == m);
+        }
+        const auto *dialects = contract->find("agent_dialects");
+        CHECK(dialects != nullptr && dialects->is_array());
+        for (const auto &v : dialects->as_array()) {
+            const std::string d = v.as_string();
+            CHECK(normalize_dialect(d) == d);
+        }
+        const auto *efforts = contract->find("slow_reasoning_efforts");
+        CHECK(efforts != nullptr && efforts->is_array());
+        for (const auto &v : efforts->as_array()) {
+            const std::string ef = v.as_string();
+            CHECK(normalize_slow_reasoning_effort(ef) == ef);
+        }
     }
 #endif
+
+    // 7. Stream resolution mode & bitrate helpers
+    {
+        CHECK(normalize_resolution_mode("") == "native");
+        CHECK(normalize_resolution_mode("NATIVE") == "native");
+        CHECK(normalize_resolution_mode("window") == "adaptive");
+        CHECK(normalize_resolution_mode("4k") == "cap_2160p");
+        CHECK(normalize_resolution_mode("2K") == "cap_1440p");
+        CHECK(normalize_resolution_mode("1080p") == "cap_1080p");
+        CHECK(normalize_resolution_mode("720p") == "cap_720p");
+
+        CHECK(normalize_bitrate_mode("") == "auto");
+        CHECK(normalize_bitrate_mode("FIXED") == "fixed");
+        CHECK(normalize_bitrate_mode("cbr") == "fixed");
+
+        CHECK(clamp_stream_bitrate_kbps(0) == kStreamDefaultBitrateKbps);
+        CHECK(clamp_stream_bitrate_kbps(500) == kStreamMinBitrateKbps);
+        CHECK(clamp_stream_bitrate_kbps(500000) == kStreamMaxBitrateKbps);
+        CHECK(clamp_stream_bitrate_kbps(35000) == 35000);
+
+        const auto v_native = compute_effective_view_size("native", 1280, 720, 2560, 1440);
+        CHECK(v_native.width == 0 && v_native.height == 0);
+        const auto v_adapt = compute_effective_view_size("adaptive", 1280, 720, 2560, 1440);
+        CHECK(v_adapt.width == 1280 && v_adapt.height == 720);
+        const auto v_1080 = compute_effective_view_size("cap_1080p", 1280, 720, 2560, 1440);
+        CHECK(v_1080.width == 1920 && v_1080.height == 1080);
+        // Portrait remote screen auto-flips cap long/short edge
+        const auto v_portrait = compute_effective_view_size("cap_1080p", 1280, 720, 1440, 2560);
+        CHECK(v_portrait.width == 1080 && v_portrait.height == 1920);
+    }
+
+    // 7b. Local-only device unlock credential store & fingerprint-change auto-wipe
+    {
+        CHECK(normalize_unlock_kind("") == "password");
+        CHECK(normalize_unlock_kind("PIN") == "pin");
+        CHECK(is_valid_unlock_secret("P@ss1234"));
+        CHECK(is_valid_unlock_secret("Pass 密码 2026!"));
+        CHECK(!is_valid_unlock_secret(""));
+        CHECK(!is_valid_unlock_secret("abc\ndef"));
+        CHECK(!is_valid_unlock_secret("abc\tdef"));
+        CHECK(!is_valid_unlock_secret("abc\x1b" "def"));
+        CHECK(!is_valid_unlock_secret("abc\x7f" "def"));
+        CHECK(!is_valid_unlock_secret(std::string_view("ab\0cd", 5)));
+        CHECK(!is_valid_unlock_secret("\xFF\xFE"));
+        CHECK(!is_valid_unlock_secret("\xC0\xAF"));       // overlong UTF-8
+        CHECK(!is_valid_unlock_secret("\xED\xA0\x80"));   // UTF-16 surrogate
+        CHECK(!is_valid_unlock_secret("\xE4\xB8"));       // truncated 3-byte UTF-8
+
+        DeviceHistoryStore store;
+        SavedDeviceRecord rec;
+        rec.device_id = "123456789";
+        rec.host_name = "MyPC";
+        rec.platform = "windows";
+        rec.cert_fingerprint = std::string(64, 'a');
+        rec.last_connected_epoch_ms = 1000;
+        rec.encrypted_access_code = "ENC_PAIR";
+        CHECK(store.upsert_confirmed(rec, true));
+
+        CHECK(store.set_unlock_credential("123456789", "ENC_UNLOCK_BLOB", "pin", true));
+        const auto *saved = store.find("123456789");
+        CHECK(saved != nullptr && saved->encrypted_unlock_secret == "ENC_UNLOCK_BLOB"
+              && saved->unlock_kind == "pin" && saved->auto_unlock);
+
+        DeviceHistoryStore reloaded;
+        reloaded.from_json(store.to_json("windows"), "windows");
+        const auto *r = reloaded.find("123456789");
+        CHECK(r != nullptr && r->encrypted_unlock_secret == "ENC_UNLOCK_BLOB" && r->unlock_kind == "pin"
+              && r->auto_unlock);
+
+        // Reconnect with same fingerprint preserves unlock credential
+        rec.last_connected_epoch_ms = 2000;
+        CHECK(reloaded.upsert_confirmed(rec, true));
+        CHECK(reloaded.find("123456789")->encrypted_unlock_secret == "ENC_UNLOCK_BLOB");
+
+        // Fingerprint change MUST wipe stored unlock credential to prevent replay to a changed/impersonated host
+        rec.cert_fingerprint = std::string(64, 'b');
+        rec.last_connected_epoch_ms = 3000;
+        CHECK(reloaded.upsert_confirmed(rec, true));
+        CHECK(reloaded.find("123456789")->encrypted_unlock_secret.empty());
+    }
+
+    // 8. Session failure classification & user-facing reason formatting (shared Windows + Android)
+    {
+        // 8a. Busy (other controller active) — never invalidates saved pairing code
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrBusy;
+            ctx.raw_detail = "remote host is busy";
+            const auto info = classify_session_failure(ctx);
+            CHECK(info.category == "busy");
+            CHECK(!info.should_invalidate_saved_code);
+            CHECK(info.user_message.find("其他远控端控制") != std::string::npos);
+            CHECK(info.user_message.find("无需重新配对") != std::string::npos);
+            auto parsed = pf::json::parse(dump_session_failure_json(info));
+            CHECK(parsed.has_value() && parsed->get_string("category") == "busy");
+            CHECK(parsed->get_bool("shouldInvalidateSavedCode") == false);
+        }
+
+        // 8b. Offline target via signaling
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrConnection;
+            ctx.raw_detail = "signaling rejected connection to device 123456789: offline";
+            const auto info = classify_session_failure(ctx);
+            CHECK(info.category == "offline");
+            CHECK(!info.should_invalidate_saved_code);
+            CHECK(info.user_message.find("不在线") != std::string::npos);
+        }
+
+        // 8c. Signaling server unreachable
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrConnection;
+            ctx.raw_detail = "signaling server 1.2.3.4:36881 did not respond (verify server address, port, and server key)";
+            const auto info = classify_session_failure(ctx);
+            CHECK(info.category == "signaling_timeout");
+            CHECK(info.user_message.find("信令服务器无响应") != std::string::npos);
+        }
+
+        // 8d. Unbound relay handshake timeout gives actionable busy/network hint
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrConnection;
+            ctx.raw_detail = "QUIC handshake timed out (no direct or relay response; relay unbound)";
+            const auto info = classify_session_failure(ctx);
+            CHECK(info.category == "handshake_timeout");
+            CHECK(info.user_message.find("其他远控端控制") != std::string::npos);
+        }
+
+        // 8e. Auth rate-limit must NOT wipe saved pairing code
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrAuth;
+            ctx.raw_detail = "too many failed authentication attempts; try again later";
+            const auto info = classify_session_failure(ctx);
+            CHECK(info.category == "rate_limited");
+            CHECK(!info.should_invalidate_saved_code);
+            CHECK(info.user_message.find("30 秒") != std::string::npos);
+        }
+
+        // 8f. Wrong pairing code invalidates saved code on server mode, not on direct IP mode
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrAuth;
+            ctx.raw_detail = "invalid access code";
+            const auto srv = classify_session_failure(ctx);
+            CHECK(srv.category == "auth_failed");
+            CHECK(srv.should_invalidate_saved_code);
+            ctx.direct_ip = true;
+            const auto lan = classify_session_failure(ctx);
+            CHECK(lan.category == "auth_failed");
+            CHECK(!lan.should_invalidate_saved_code);
+        }
+
+        // 8g. Cert fingerprint mismatch vs local computation error
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrAuth;
+            ctx.raw_detail = "host certificate fingerprint mismatch";
+            const auto info = classify_session_failure(ctx);
+            CHECK(info.category == "cert_mismatch");
+            CHECK(info.should_invalidate_saved_code);
+            CHECK(info.user_message.find("证书指纹") != std::string::npos);
+
+            ctx.raw_detail = "host did not present a TLS certificate";
+            const auto nocert = classify_session_failure(ctx);
+            CHECK(nocert.category == "cert_mismatch");
+            CHECK(nocert.should_invalidate_saved_code);
+
+            // Local OpenSSL fingerprint calculation error must NOT be misclassified as peer cert mismatch
+            ctx.raw_detail = "failed to compute host certificate fingerprint";
+            const auto calc_err = classify_session_failure(ctx);
+            CHECK(calc_err.category != "cert_mismatch");
+        }
+
+        // 8g2. Auth failure during path switching MUST NOT be swallowed by path_switch_failed
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrAuth;
+            ctx.path_switching = true;
+            ctx.switching_to_relay = true;
+            ctx.authenticated = false;
+            ctx.raw_detail = "invalid access code";
+            const auto auth_sw = classify_session_failure(ctx);
+            CHECK(auth_sw.category == "auth_failed");
+            CHECK(auth_sw.should_invalidate_saved_code);
+
+            ctx.raw_detail = "host certificate fingerprint mismatch";
+            const auto cert_sw = classify_session_failure(ctx);
+            CHECK(cert_sw.category == "cert_mismatch");
+            CHECK(cert_sw.should_invalidate_saved_code);
+
+            ctx.raw_detail = "too many failed authentication attempts";
+            const auto rate_sw = classify_session_failure(ctx);
+            CHECK(rate_sw.category == "rate_limited");
+            CHECK(!rate_sw.should_invalidate_saved_code);
+
+            // Connection error during path switching still classifies as path switch failure
+            ctx.error_code = kSessionErrConnection;
+            ctx.raw_detail = "QUIC handshake timed out";
+            const auto conn_sw = classify_session_failure(ctx);
+            CHECK(conn_sw.category == "handshake_timeout");
+            CHECK(conn_sw.user_message.find("切换到 UDP 中继失败") != std::string::npos);
+        }
+
+        // 8h. Unsupported hardware codec (4:2:0 vs 4:4:4)
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrUnsupported;
+            ctx.raw_detail = "no common hardware codec (chroma: 4:4:4)";
+            const auto c444 = classify_session_failure(ctx);
+            CHECK(c444.category == "unsupported_codec");
+            CHECK(c444.user_message.find("4:4:4") != std::string::npos);
+        }
+
+        // 8i. Post-authentication host disconnect vs network timeout
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrConnection;
+            ctx.authenticated = true;
+            ctx.raw_detail = "disconnected by host";
+            const auto disc = classify_session_failure(ctx);
+            CHECK(disc.category == "host_disconnected");
+            CHECK(disc.user_message.find("对方主动断开") != std::string::npos);
+        }
+    }
+
+    // 9. Multi-Channel Model Pool (DSH paradigm), Heterogeneous Fast/Slow Dual-Brain & Playbook Reducer
+    {
+        // 9a. Legacy single-model settings seamlessly migrate to Channel #1 ("ch_default")
+        AgentSettingsData legacy;
+        legacy.dialect = "deepseek";
+        legacy.url = "https://api.deepseek.com/v1";
+        legacy.model = "deepseek-vl-fast";
+        normalize_and_migrate_agent_settings(legacy, "ENC_LEGACY_KEY");
+        CHECK(legacy.channels.size() == 1);
+        CHECK(legacy.channels[0].id == "ch_default");
+        CHECK(legacy.channels[0].encrypted_api_key == "ENC_LEGACY_KEY");
+        CHECK(legacy.fast_provider_id == "ch_default");
+        CHECK(legacy.fast_model == "deepseek-vl-fast");
+
+        // Redacted UI JSON never leaks encryptedApiKey blob
+        const std::string ui_json = agent_channels_to_json(legacy.channels, true);
+        CHECK(ui_json.find("ENC_LEGACY_KEY") == std::string::npos);
+        CHECK(ui_json.find("\"hasApiKey\":true") != std::string::npos);
+
+        // 9b. Cross-channel Fast + Slow Brain resolution & minimal secret isolation
+        AgentProviderChannel ch_fast;
+        ch_fast.id = "ch_local";
+        ch_fast.name = "本机 vLLM";
+        ch_fast.dialect = "deepseek";
+        ch_fast.base_url = "http://127.0.0.1:8000/v1";
+        ch_fast.models = {"qwen2.5-vl-7b"};
+        ch_fast.encrypted_api_key = "ENC_FAST";
+
+        AgentProviderChannel ch_slow;
+        ch_slow.id = "ch_openrouter";
+        ch_slow.name = "OpenRouter";
+        ch_slow.dialect = "deepseek";
+        ch_slow.base_url = "https://openrouter.ai/api/v1";
+        ch_slow.models = {"anthropic/claude-sonnet-4", "google/gemini-2.5-pro"};
+        ch_slow.encrypted_api_key = "ENC_SLOW";
+
+        AgentProviderChannel ch_unused;
+        ch_unused.id = "ch_unused";
+        ch_unused.name = "Unused Secret";
+        ch_unused.dialect = "deepseek";
+        ch_unused.base_url = "https://unused.example/v1";
+        ch_unused.models = {"unused-m"};
+        ch_unused.encrypted_api_key = "ENC_UNUSED_NEVER_SENT";
+
+        AgentProviderChannel ch_live;
+        ch_live.id = "ch_live";
+        ch_live.name = "Gemini Live";
+        ch_live.dialect = "gemini_live";
+        ch_live.models = {"gemini-2.0-flash-live-001"};
+        ch_live.encrypted_api_key = "ENC_LIVE";
+
+        AgentSettingsData multi;
+        multi.channels = {ch_fast, ch_slow, ch_unused, ch_live};
+        multi.fast_provider_id = "ch_local";
+        multi.fast_model = "qwen2.5-vl-7b";
+        multi.slow_mode = "custom";
+        multi.slow_provider_id = "ch_openrouter";
+        multi.slow_model = "anthropic/claude-sonnet-4";
+        multi.slow_reasoning_effort = "high";
+        multi.playbook_enabled = true;
+
+        const auto ep = resolve_agent_brain_endpoints(multi);
+        CHECK(!ep.fast_is_realtime);
+        CHECK(ep.fast_encrypted_api_key == "ENC_FAST");
+        CHECK(ep.slow_enabled);
+        CHECK(!ep.slow_inherit_key);
+        CHECK(ep.slow_encrypted_api_key == "ENC_SLOW");
+        CHECK(ep.slow_url == "https://openrouter.ai/api/v1");
+        CHECK(ep.slow_model == "anthropic/claude-sonnet-4");
+        CHECK(ep.slow_reasoning_effort == "high");
+
+        const std::string dual_payload =
+            build_remote_config_payload_json(multi, "plain-fast-k", "plain-slow-k", "", true);
+        auto dp = pf::json::parse(dual_payload);
+        CHECK(dp.has_value());
+        CHECK(dp->get_string("url") == "http://127.0.0.1:8000/v1");
+        CHECK(dp->get_string("model") == "qwen2.5-vl-7b");
+        CHECK(dp->get_string("token") == "plain-fast-k");
+        const auto *pf_node = dp->find("playfast");
+        CHECK(pf_node != nullptr && pf_node->get_bool("playbook_enabled") == true);
+        const auto *slow_node = pf_node->find("slow_llm");
+        CHECK(slow_node != nullptr && slow_node->get_bool("enabled") == true);
+        CHECK(slow_node->get_string("url") == "https://openrouter.ai/api/v1");
+        CHECK(slow_node->get_string("model") == "anthropic/claude-sonnet-4");
+        CHECK(slow_node->get_string("token") == "plain-slow-k");
+        CHECK(slow_node->get_string("reasoning_effort") == "high");
+        CHECK(dual_payload.find("ENC_UNUSED") == std::string::npos);
+
+        // Selecting a Realtime / Gemini Live primary model auto-collapses Slow Brain!
+        multi.fast_provider_id = "ch_live";
+        multi.fast_model = "gemini-2.0-flash-live-001";
+        const auto ep_live = resolve_agent_brain_endpoints(multi);
+        CHECK(ep_live.fast_is_realtime);
+        CHECK(!ep_live.slow_enabled);
+        const std::string live_payload =
+            build_remote_config_payload_json(multi, "plain-live-k", "plain-slow-k", "", true);
+        auto lp = pf::json::parse(live_payload);
+        CHECK(lp.has_value());
+        CHECK(lp->find("playfast")->find("slow_llm")->get_bool("enabled") == false);
+        CHECK(lp->find("playfast")->find("slow_llm")->get_string("token").empty());
+
+        // Selecting a keyless channel in multi-channel mode must NOT resurrect legacy_encrypted_api_key
+        {
+            AgentProviderChannel ch_nokey = ch_fast;
+            ch_nokey.id = "ch_nokey";
+            ch_nokey.encrypted_api_key.clear();
+            AgentSettingsData keyless_cfg;
+            keyless_cfg.channels = {ch_nokey, ch_slow};
+            keyless_cfg.fast_provider_id = "ch_nokey";
+            keyless_cfg.fast_model = "qwen2.5-vl-7b";
+            const auto ep_nokey = resolve_agent_brain_endpoints(keyless_cfg, "ENC_STALE_LEGACY");
+            CHECK(ep_nokey.fast_encrypted_api_key.empty());
+        }
+
+        // 40-char channel ID deduplication stays <= 40 chars and round-trips identically
+        {
+            const std::string long_id(40, 'a');
+            const std::string dup_json =
+                R"([{"id":")" + long_id + R"(","name":"A","dialect":"deepseek","baseUrl":"http://127.0.0.1:8000/v1","models":["m1"]},)"
+                R"({"id":")" + long_id + R"(","name":"B","dialect":"deepseek","baseUrl":"http://127.0.0.1:8001/v1","models":["m2"]}])";
+            const auto parsed_chs = agent_channels_from_json(dup_json);
+            CHECK(parsed_chs.size() == 2);
+            CHECK(parsed_chs[0].id == long_id);
+            CHECK(parsed_chs[1].id.size() <= 40);
+            CHECK(parsed_chs[1].id != parsed_chs[0].id);
+            const auto roundtrip_chs = agent_channels_from_json(agent_channels_to_json(parsed_chs, false));
+            CHECK(roundtrip_chs.size() == 2 && roundtrip_chs[1].id == parsed_chs[1].id);
+        }
+
+        // 9c. `/models` endpoint URL builder (including ?query & #fragment) & OpenAI/Gemini list parser (>128 models)
+        CHECK(build_openai_models_url("https://api.openai.com/v1") == "https://api.openai.com/v1/models");
+        CHECK(build_openai_models_url("https://api.openai.com") == "https://api.openai.com/v1/models");
+        CHECK(build_openai_models_url("https://openrouter.ai/api/v1/") == "https://openrouter.ai/api/v1/models");
+        CHECK(build_openai_models_url(
+                  "https://res.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01#frag") ==
+              "https://res.openai.azure.com/openai/deployments/gpt4/models?api-version=2024-06-01");
+        CHECK(build_openai_models_url("https://res.openai.azure.com/openai/models/?api-version=2024-06-01#sec") ==
+              "https://res.openai.azure.com/openai/models?api-version=2024-06-01");
+        CHECK(build_openai_models_url("https://res.openai.azure.com/?api-version=2024-06-01") ==
+              "https://res.openai.azure.com/v1/models?api-version=2024-06-01");
+        CHECK(build_openai_models_url("wss://api.openai.com/v1/realtime").empty());
+        const auto parsed_models = parse_openai_models_response(
+            R"({"data":[{"id":"gpt-4.1-mini"},{"id":"claude-sonnet-4"},{"id":"gpt-4.1-mini"}]})");
+        CHECK(parsed_models.size() == 2 && parsed_models[0] == "gpt-4.1-mini" &&
+              parsed_models[1] == "claude-sonnet-4");
+        const auto gemini_models =
+            parse_openai_models_response(R"({"models":[{"name":"models/gemini-2.5-flash"}]})");
+        CHECK(gemini_models.size() == 1 && gemini_models[0] == "gemini-2.5-flash");
+        {
+            std::string big_models_json = R"({"data":[)";
+            for (int i = 0; i < 1100; ++i) {
+                if (i > 0) big_models_json.push_back(',');
+                big_models_json += R"({"id":"m_)" + std::to_string(i) + R"("})";
+            }
+            big_models_json += "]}";
+            const auto big_models = parse_openai_models_response(big_models_json);
+            CHECK(big_models.size() == 1024);
+        }
+
+        // 9d. Playbook undo toast, empty label fallback, count clamping & offline guards in AgentProtocolReducer
+        AgentProtocolReducer pb_red;
+        pb_red.update_settings_meta(true, true, true, false, "auto");
+        pb_red.on_tunnel_message(5, R"({"available":true})", 100);
+        pb_red.on_tunnel_message(
+            1,
+            R"({"type":"playbook.learned","data":{"id":"pb_12ab","label":"wegame.exe","rule":"桌面图标需双击打开","source":"auto","count":7}})",
+            500);
+        CHECK(pb_red.state().has_playbook_toast());
+        CHECK(pb_red.state().playbook_toast_id == "pb_12ab");
+        CHECK(pb_red.state().playbook_toast_label == "wegame.exe");
+        CHECK(pb_red.state().playbook_count == 7);
+        auto ufx = pb_red.undo_playbook_entry();
+        CHECK(!pb_red.state().has_playbook_toast());
+        CHECK(ufx.size() == 1 && ufx[0].text.find("playbook.undo") != std::string::npos &&
+              ufx[0].text.find("pb_12ab") != std::string::npos);
+
+        // Empty label falls back to "全局" & huge count clamps to 1000000
+        pb_red.on_tunnel_message(
+            1,
+            R"({"type":"playbook.learned","data":{"id":"pb_empty","label":"   ","rule":"规则二","source":"auto","count":999999999}})",
+            550);
+        CHECK(pb_red.state().has_playbook_toast());
+        CHECK(pb_red.state().playbook_toast_label == "全局");
+        CHECK(pb_red.state().playbook_count == 1000000);
+
+        // host_status available=false resets playbook_count & dismisses toast
+        pb_red.on_tunnel_message(5, R"({"available":false})", 600);
+        CHECK(!pb_red.state().has_playbook_toast());
+        CHECK(pb_red.state().playbook_count == 0);
+
+        // Offline clear_playbook & undo_playbook_entry return failure notice without clearing local state
+        {
+            AgentProtocolReducer pb_off;
+            pb_off.update_settings_meta(true, true, true, false, "auto");
+            pb_off.on_tunnel_message(
+                1,
+                R"({"type":"playbook.learned","data":{"id":"pb_off1","label":"","rule":"离线规则","source":"auto","count":5}})",
+                100);
+            CHECK(pb_off.state().playbook_count == 5);
+            CHECK(pb_off.state().has_playbook_toast());
+            CHECK(pb_off.state().playbook_toast_label == "全局");
+            auto cfx_off = pb_off.clear_playbook();
+            CHECK(cfx_off.empty());
+            CHECK(!pb_off.state().save_notice_ok && !pb_off.state().save_notice.empty());
+            CHECK(pb_off.state().playbook_count == 5);
+            CHECK(pb_off.state().has_playbook_toast());
+            pb_off.clear_save_notice();
+            auto ufx_off = pb_off.undo_playbook_entry();
+            CHECK(ufx_off.empty());
+            CHECK(!pb_off.state().save_notice_ok && !pb_off.state().save_notice.empty());
+        }
+
+        // Online clear succeeds
+        pb_red.on_tunnel_message(5, R"({"available":true})", 700);
+        pb_red.on_tunnel_message(
+            1,
+            R"({"type":"playbook.learned","data":{"id":"pb_3","label":"app","rule":"规则三","source":"auto","count":3}})",
+            750);
+        auto cfx = pb_red.clear_playbook();
+        CHECK(pb_red.state().playbook_count == 0);
+        CHECK(!pb_red.state().has_playbook_toast());
+        CHECK(cfx.size() == 1 && cfx[0].text.find("playbook.clear") != std::string::npos);
+
+        // 9e. Cleartext HTTP/WS secret leakage guard (allows localhost/LAN/Tailscale, blocks public HTTP+key)
+        CHECK(!is_insecure_public_cleartext_endpoint("https://api.openai.com/v1", true));
+        CHECK(!is_insecure_public_cleartext_endpoint("wss://api.openai.com/v1/realtime", true));
+        CHECK(!is_insecure_public_cleartext_endpoint("http://api.example.com/v1", false));
+        CHECK(!is_insecure_public_cleartext_endpoint("http://127.0.0.1:8000/v1", true));
+        CHECK(!is_insecure_public_cleartext_endpoint("http://localhost:11434/v1", true));
+        CHECK(!is_insecure_public_cleartext_endpoint("http://192.168.1.50:8000/v1", true));
+        CHECK(!is_insecure_public_cleartext_endpoint("http://10.0.0.8:8000/v1", true));
+        CHECK(!is_insecure_public_cleartext_endpoint("http://172.20.1.3:8000/v1", true));
+        CHECK(!is_insecure_public_cleartext_endpoint("http://100.90.12.4:8000/v1", true));
+        CHECK(!is_insecure_public_cleartext_endpoint("http://[::1]:8000/v1", true));
+        CHECK(!is_insecure_public_cleartext_endpoint("http://vllm-box.local:8000/v1", true));
+        CHECK(is_insecure_public_cleartext_endpoint("http://api.openai.com/v1", true));
+        CHECK(is_insecure_public_cleartext_endpoint("http://8.8.8.8:8000/v1", true));
+        CHECK(is_insecure_public_cleartext_endpoint("ws://api.openai.com/v1/realtime", true));
+
+        // 9f. Fallback channel ID does not steal later explicit "ch_1"
+        {
+            const std::string raw = R"([
+                {"name":"NoId","dialect":"deepseek","baseUrl":"https://a.example/v1","models":["m-a"]},
+                {"id":"ch_1","name":"ExplicitOne","dialect":"deepseek","baseUrl":"https://b.example/v1","models":["m-b"]}
+            ])";
+            const auto parsed_chs = agent_channels_from_json(raw);
+            CHECK(parsed_chs.size() == 2);
+            CHECK(parsed_chs[0].id != "ch_1");
+            CHECK(parsed_chs[1].id == "ch_1");
+        }
+
+        // 9g. Deleted/invalid slow channel falls back to follow_fast (never rebinds to another billing channel)
+        {
+            AgentSettingsData st;
+            st.channels = {
+                {"ch_fast", "Fast", "deepseek", "https://fast.example/v1", {"fast-m"}, "enc_fast", true},
+                {"ch_other", "Other", "deepseek", "https://other.example/v1", {"other-m"}, "enc_other", true},
+            };
+            st.fast_provider_id = "ch_fast";
+            st.fast_model = "fast-m";
+            st.slow_mode = "custom";
+            st.slow_provider_id = "ch_deleted";
+            st.slow_model = "gone-m";
+            normalize_and_migrate_agent_settings(st, "");
+            CHECK(st.slow_mode == "follow_fast");
+            CHECK(st.slow_provider_id.empty());
+            CHECK(st.slow_model.empty());
+        }
+
+        // 9h. Slow channel with empty baseUrl inherits fast_url AND fast_encrypted_api_key
+        {
+            AgentSettingsData st;
+            st.channels = {
+                {"ch_fast", "Fast", "deepseek", "https://gw.example/v1", {"fast-m"}, "enc_fast", true},
+                {"ch_slow", "Slow", "deepseek", "", {"slow-m"}, "", true},
+            };
+            st.fast_provider_id = "ch_fast";
+            st.fast_model = "fast-m";
+            st.slow_mode = "custom";
+            st.slow_provider_id = "ch_slow";
+            st.slow_model = "slow-m";
+            const auto ep_inherit = resolve_agent_brain_endpoints(st, "");
+            CHECK(ep_inherit.slow_enabled);
+            CHECK(ep_inherit.slow_url == "https://gw.example/v1");
+            CHECK(ep_inherit.slow_inherit_key);
+            CHECK(ep_inherit.slow_encrypted_api_key == "enc_fast");
+        }
+
+        // 9i. Targeted undo of another entry ID does not dismiss the currently displayed toast
+        {
+            AgentProtocolReducer r;
+            r.update_settings_meta(true, true, true, false, "auto");
+            r.on_tunnel_message(5, R"({"available":true})", 100);
+            r.on_tunnel_message(
+                1,
+                R"({"type":"playbook.learned","data":{"id":"pb_cur","label":"app","rule":"当前提示","source":"auto","count":2}})",
+                120);
+            CHECK(r.state().playbook_toast_id == "pb_cur");
+            auto fx_other = r.undo_playbook_entry("pb_other");
+            CHECK(fx_other.size() == 1);
+            CHECK(r.state().playbook_toast_id == "pb_cur");
+            auto fx_cur = r.undo_playbook_entry("pb_cur");
+            CHECK(fx_cur.size() == 1);
+            CHECK(r.state().playbook_toast_id.empty());
+        }
+    }
 
     std::puts("client_common_test: PASS");
     return 0;

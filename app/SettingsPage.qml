@@ -575,6 +575,288 @@ FocusScope {
                         height: 1
                         color: page.line
                     }
+
+                    // 远控画质与分辨率默认设置
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 20
+                        Layout.bottomMargin: 20
+                        spacing: 14
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: qsTr("默认远程分辨率")
+                                color: page.ink
+                                font.pixelSize: 15
+                                font.weight: Font.DemiBold
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: qsTr("默认按被控端物理分辨率原生传输，避免窗口略小导致画面降采样变糊；弱网或带宽受限时可改为自适应窗口或上限档位。会话中也可随时热切换远端系统物理分辨率。")
+                                color: page.muted
+                                font.pixelSize: 13
+                                lineHeight: 1.3
+                                wrapMode: Text.Wrap
+                            }
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Repeater {
+                                model: [
+                                    { id: "native", label: qsTr("原生物理分辨率") },
+                                    { id: "adaptive", label: qsTr("自适应窗口") },
+                                    { id: "cap_2160p", label: qsTr("上限 4K") },
+                                    { id: "cap_1440p", label: qsTr("上限 2K") },
+                                    { id: "cap_1080p", label: qsTr("上限 1080p") },
+                                    { id: "cap_720p", label: qsTr("上限 720p") }
+                                ]
+                                delegate: AbstractButton {
+                                    id: resChoiceBtn
+                                    required property var modelData
+                                    readonly property bool selected: (page.backend && page.backend.defaultResolutionMode
+                                        ? String(page.backend.defaultResolutionMode)
+                                        : "native") === modelData.id
+
+                                    objectName: "settingsResMode-" + modelData.id
+                                    implicitWidth: resChoiceLabel.implicitWidth + 24
+                                    implicitHeight: 34
+                                    hoverEnabled: true
+                                    focusPolicy: Qt.TabFocus
+
+                                    background: Rectangle {
+                                        radius: 8
+                                        color: resChoiceBtn.selected
+                                            ? Qt.alpha(page.accent, page.darkMode ? 0.22 : 0.12)
+                                            : (resChoiceBtn.hovered ? page.hoverFill : page.inset)
+                                        border.width: resChoiceBtn.selected ? 1.5 : 1
+                                        border.color: resChoiceBtn.selected ? page.accent : page.line
+                                    }
+
+                                    contentItem: Text {
+                                        id: resChoiceLabel
+                                        text: resChoiceBtn.modelData.label
+                                        color: resChoiceBtn.selected ? page.accent : page.ink
+                                        font.pixelSize: 13
+                                        font.weight: resChoiceBtn.selected ? Font.DemiBold : Font.Normal
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+
+                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    onClicked: {
+                                        if (page.backend && page.backend.defaultResolutionMode !== undefined)
+                                            page.backend.defaultResolutionMode = resChoiceBtn.modelData.id
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: page.line
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 20
+                        Layout.bottomMargin: 20
+                        spacing: 14
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 16
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: qsTr("默认视频码率")
+                                    color: page.ink
+                                    font.pixelSize: 15
+                                    font.weight: Font.DemiBold
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: qsTr("自适应模式（ABR）根据网络拥塞动态调节且不超过设定上限；固定码率模式锁定设定值（中继路径仍受服务端上限保护）。会话中支持零黑屏热切换。")
+                                    color: page.muted
+                                    font.pixelSize: 13
+                                    lineHeight: 1.3
+                                    wrapMode: Text.Wrap
+                                }
+                            }
+
+                            Row {
+                                spacing: 8
+                                Repeater {
+                                    model: [
+                                        { id: "auto", label: qsTr("自适应 (ABR)") },
+                                        { id: "fixed", label: qsTr("固定码率") }
+                                    ]
+                                    delegate: AbstractButton {
+                                        id: brModeChoice
+                                        required property var modelData
+                                        readonly property bool selected: (page.backend && page.backend.defaultBitrateMode
+                                            ? String(page.backend.defaultBitrateMode)
+                                            : "auto") === modelData.id
+
+                                        objectName: "settingsBitrateMode-" + modelData.id
+                                        implicitWidth: brModeChoiceLbl.implicitWidth + 22
+                                        implicitHeight: 34
+                                        hoverEnabled: true
+                                        focusPolicy: Qt.TabFocus
+
+                                        background: Rectangle {
+                                            radius: 8
+                                            color: brModeChoice.selected
+                                                ? Qt.alpha(page.accent, page.darkMode ? 0.22 : 0.12)
+                                                : (brModeChoice.hovered ? page.hoverFill : page.inset)
+                                            border.width: brModeChoice.selected ? 1.5 : 1
+                                            border.color: brModeChoice.selected ? page.accent : page.line
+                                        }
+                                        contentItem: Text {
+                                            id: brModeChoiceLbl
+                                            text: brModeChoice.modelData.label
+                                            color: brModeChoice.selected ? page.accent : page.ink
+                                            font.pixelSize: 13
+                                            font.weight: brModeChoice.selected ? Font.DemiBold : Font.Normal
+                                            horizontalAlignment: Text.AlignHCenter
+                                            verticalAlignment: Text.AlignVCenter
+                                        }
+                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                        onClicked: {
+                                            if (page.backend && page.backend.defaultBitrateMode !== undefined)
+                                                page.backend.defaultBitrateMode = brModeChoice.modelData.id
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Repeater {
+                                model: [
+                                    { kbps: 4000, label: qsTr("流畅 · 4 Mbps") },
+                                    { kbps: 8000, label: qsTr("标清 · 8 Mbps") },
+                                    { kbps: 15000, label: qsTr("高清 · 15 Mbps") },
+                                    { kbps: 20000, label: qsTr("超清 · 20 Mbps") },
+                                    { kbps: 35000, label: qsTr("原画 · 35 Mbps") },
+                                    { kbps: 50000, label: qsTr("极清 · 50 Mbps") }
+                                ]
+                                delegate: AbstractButton {
+                                    id: brPresetChoice
+                                    required property var modelData
+                                    readonly property int curKbps: page.backend && page.backend.defaultBitrateKbps !== undefined
+                                        ? Number(page.backend.defaultBitrateKbps)
+                                        : 20000
+                                    readonly property bool selected: Math.round(curKbps / 1000) === Math.round(modelData.kbps / 1000)
+
+                                    objectName: "settingsBitratePreset-" + modelData.kbps
+                                    implicitWidth: brPresetLbl.implicitWidth + 22
+                                    implicitHeight: 32
+                                    hoverEnabled: true
+                                    focusPolicy: Qt.TabFocus
+
+                                    background: Rectangle {
+                                        radius: 8
+                                        color: brPresetChoice.selected
+                                            ? Qt.alpha(page.accent, page.darkMode ? 0.22 : 0.12)
+                                            : (brPresetChoice.hovered ? page.hoverFill : page.inset)
+                                        border.width: brPresetChoice.selected ? 1.5 : 1
+                                        border.color: brPresetChoice.selected ? page.accent : page.line
+                                    }
+                                    contentItem: Text {
+                                        id: brPresetLbl
+                                        text: brPresetChoice.modelData.label
+                                        color: brPresetChoice.selected ? page.accent : page.ink
+                                        font.pixelSize: 12
+                                        font.weight: brPresetChoice.selected ? Font.DemiBold : Font.Normal
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    onClicked: {
+                                        if (page.backend && page.backend.defaultBitrateKbps !== undefined)
+                                            page.backend.defaultBitrateKbps = brPresetChoice.modelData.kbps
+                                    }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 14
+
+                            Slider {
+                                id: settingsBitrateSlider
+                                objectName: "settingsBitrateSlider"
+                                Layout.fillWidth: true
+                                from: 2
+                                to: 100
+                                stepSize: 1
+                                live: true
+                                property bool dragging: false
+                                property int pendingMbps: 20
+                                Binding {
+                                    target: settingsBitrateSlider
+                                    property: "value"
+                                    value: Math.max(2, Math.min(100, Math.round(
+                                        (page.backend && page.backend.defaultBitrateKbps !== undefined
+                                            ? Number(page.backend.defaultBitrateKbps)
+                                            : 20000) / 1000)))
+                                    when: !settingsBitrateSlider.pressed && !settingsBitrateSlider.dragging
+                                    restoreMode: Binding.RestoreBindingOrValue
+                                }
+                                onPressedChanged: {
+                                    if (pressed) {
+                                        dragging = true
+                                        pendingMbps = Math.round(value)
+                                    } else if (dragging) {
+                                        const commitMbps = pendingMbps
+                                        if (page.backend && page.backend.defaultBitrateKbps !== undefined)
+                                            page.backend.defaultBitrateKbps = commitMbps * 1000
+                                        dragging = false
+                                    }
+                                }
+                                onMoved: {
+                                    pendingMbps = Math.round(value)
+                                    if (!pressed && page.backend && page.backend.defaultBitrateKbps !== undefined)
+                                        page.backend.defaultBitrateKbps = pendingMbps * 1000
+                                }
+                            }
+
+                            Text {
+                                objectName: "settingsBitrateSliderValue"
+                                Layout.preferredWidth: 68
+                                horizontalAlignment: Text.AlignRight
+                                text: Math.round(settingsBitrateSlider.value) + " Mbps"
+                                color: page.ink
+                                font.pixelSize: 13
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: page.line
+                    }
                 }
 
                 // “控制与快捷键” Tab 内容
@@ -1220,7 +1502,7 @@ FocusScope {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: qsTr("默认普通用户模式下，受 Windows 用户界面特权隔离（UIPI）限制，远端无法操作管理员权限窗口（如任务管理器、安装程序、管理员终端）、UAC 授权弹窗及系统锁屏界面。安装并启用 Windows SYSTEM 后台服务后，即使主窗口最小化到托盘或完全退出，也能在全桌面及锁屏场景下保持完整键鼠控制，且本机控制码与配对码保持不变。")
+                                text: qsTr("默认普通用户模式下，受 Windows 用户界面特权隔离（UIPI）限制，远端无法操作管理员权限窗口（如任务管理器、安装程序、管理员终端）、UAC 授权弹窗及系统锁屏界面。安装并启用 Windows SYSTEM 后台服务后，即使主窗口最小化到托盘或完全退出，也能在全桌面及锁屏场景下保持完整键鼠控制与远程自动解锁，且本机控制码与配对码保持不变。")
                                 color: page.muted
                                 font.pixelSize: 13
                                 lineHeight: 1.35

@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -46,9 +47,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -110,6 +113,8 @@ fun HomeScreen(
     onUpdateDeviceCode: (SavedDevice, String) -> Unit,
     onDismissAuthRetry: () -> Unit,
     onRemoveDevice: (SavedDevice) -> Unit,
+    onSaveDeviceUnlock: (deviceId: String, plainSecret: String, unlockKind: String, autoUnlock: Boolean) -> Unit = { _, _, _, _ -> },
+    onClearDeviceUnlock: (deviceId: String) -> Unit = {},
     onOpenSettings: (tab: String) -> Unit,
     onClearError: () -> Unit,
 ) {
@@ -122,6 +127,7 @@ fun HomeScreen(
     var codeInput by remember { mutableStateOf("") }
     var showCode by remember { mutableStateOf(false) }
     var editingDevice by remember { mutableStateOf<SavedDevice?>(null) }
+    var unlockEditDevice by remember { mutableStateOf<SavedDevice?>(null) }
     var pendingDeleteDevice by remember { mutableStateOf<SavedDevice?>(null) }
 
     val targetReady = if (!directIpMode) {
@@ -180,11 +186,17 @@ fun HomeScreen(
             }
 
             // 居中主内容区（对齐桌面 HomePage.qml）
+            val scrollState = rememberScrollState()
+            LaunchedEffect(state.errorMessage) {
+                if (state.errorMessage.isNotEmpty() && scrollState.value > 0) {
+                    scrollState.animateScrollTo(0)
+                }
+            }
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(scrollState),
                 contentAlignment = Alignment.TopCenter,
             ) {
                 val wide = maxWidth >= 640.dp
@@ -328,6 +340,7 @@ fun HomeScreen(
                                 text = state.errorMessage,
                                 color = palette.warning,
                                 fontSize = 12.sp,
+                                lineHeight = 16.sp,
                             )
                         }
 
@@ -440,6 +453,7 @@ fun HomeScreen(
                                         else editingDevice = device
                                     },
                                     onEditCode = { editingDevice = device },
+                                    onEditUnlock = { unlockEditDevice = device },
                                     onRequestDelete = { pendingDeleteDevice = device },
                                 )
                             }
@@ -450,6 +464,141 @@ fun HomeScreen(
                 }
             }
         }
+    }
+
+    unlockEditDevice?.let { dev ->
+        var secretInput by remember(dev.deviceId) { mutableStateOf("") }
+        var showSecret by remember(dev.deviceId) { mutableStateOf(false) }
+        var kind by remember(dev.deviceId) { mutableStateOf(dev.unlockKind.ifBlank { "password" }) }
+        var autoUnlock by remember(dev.deviceId) { mutableStateOf(dev.autoUnlock) }
+        var errMsg by remember(dev.deviceId) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { unlockEditDevice = null },
+            containerColor = palette.panel,
+            title = {
+                Text(
+                    "远程解锁设置 · ${dev.hostName.ifBlank { dev.formattedId }}",
+                    color = palette.ink,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "密码仅通过 Android Keystore 硬件加密保存在本机并绑定该设备证书指纹，绝不上传或留在被控端。被控端需运行 SYSTEM 系统服务。",
+                        fontSize = 12.sp,
+                        color = palette.muted,
+                        lineHeight = 18.sp,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("password" to "系统密码（回车）", "pin" to "Windows PIN").forEach { (id, label) ->
+                            val selected = kind == id
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) palette.accent.copy(alpha = 0.18f) else palette.inset)
+                                    .border(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) palette.accent else palette.line,
+                                        shape = RoundedCornerShape(8.dp),
+                                    )
+                                    .clickable { kind = id }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) palette.accent else palette.ink,
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = secretInput,
+                        onValueChange = { secretInput = it.take(256); errMsg = "" },
+                        singleLine = true,
+                        label = {
+                            Text(
+                                if (dev.hasUnlockSecret) "留空保持原密码，或输入新密码/PIN"
+                                else if (kind == "pin") "输入远端 Windows PIN 码"
+                                else "输入远端 Windows 登录密码",
+                            )
+                        },
+                        visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showSecret = !showSecret }) {
+                                Icon(
+                                    if (showSecret) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                    contentDescription = "切换可见性",
+                                    tint = palette.muted,
+                                )
+                            }
+                        },
+                        colors = textFieldColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("连上锁屏时自动解锁", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.ink)
+                            Text("单次锁屏最多自动尝试 1 次防锁死", fontSize = 11.sp, color = palette.muted)
+                        }
+                        Switch(checked = autoUnlock, onCheckedChange = { autoUnlock = it })
+                    }
+                    if (errMsg.isNotEmpty()) {
+                        Text(errMsg, fontSize = 12.sp, color = palette.dangerInk)
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (dev.hasUnlockSecret) {
+                        TextButton(onClick = {
+                            onClearDeviceUnlock(dev.deviceId)
+                            unlockEditDevice = null
+                        }) {
+                            Text("清除", color = palette.dangerInk)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            if (secretInput.isEmpty() && !dev.hasUnlockSecret) {
+                                errMsg = "请输入解锁密码或 PIN 码"
+                                return@Button
+                            }
+                            if (secretInput.isNotEmpty()) {
+                                val utf8Bytes = secretInput.toByteArray(Charsets.UTF_8).size
+                                if (utf8Bytes > 128) {
+                                    errMsg = "解锁密码/PIN UTF-8 长度不能超过 128 字节（当前 $utf8Bytes 字节）"
+                                    return@Button
+                                }
+                                if (!DeviceHistoryLogic.isValidUnlockSecret(secretInput)) {
+                                    errMsg = "解锁密码/PIN 格式无效（不可包含换行或控制字符，且不超过 128 字节）"
+                                    return@Button
+                                }
+                            }
+                            onSaveDeviceUnlock(dev.deviceId, secretInput, kind, autoUnlock)
+                            unlockEditDevice = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
+                    ) {
+                        Text("保存")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { unlockEditDevice = null }) {
+                    Text("取消", color = palette.muted)
+                }
+            },
+        )
     }
 
     // 删除设备二次确认弹窗（严格对齐桌面 HomePage.qml deleteConfirmDialog）
@@ -644,6 +793,7 @@ private fun DeviceHistoryTile(
     modifier: Modifier = Modifier,
     onConnect: () -> Unit,
     onEditCode: () -> Unit,
+    onEditUnlock: () -> Unit,
     onRequestDelete: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -718,6 +868,21 @@ private fun DeviceHistoryTile(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(if (device.hasUnlockSecret) palette.accent.copy(alpha = 0.14f) else Color.Transparent)
+                    .clickable(onClick = onEditUnlock),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Key,
+                    contentDescription = "远程解锁密码",
+                    tint = if (device.hasUnlockSecret) palette.accent else palette.muted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
 
         DropdownMenu(
@@ -725,6 +890,13 @@ private fun DeviceHistoryTile(
             onDismissRequest = { menuOpen = false },
             containerColor = palette.panel,
         ) {
+            DropdownMenuItem(
+                text = { Text("远程解锁密码…", color = palette.ink) },
+                onClick = {
+                    menuOpen = false
+                    onEditUnlock()
+                },
+            )
             DropdownMenuItem(
                 text = { Text("更新配对码", color = palette.ink) },
                 onClick = {

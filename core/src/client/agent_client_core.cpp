@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <string_view>
+#include <unordered_set>
 
 namespace pf::client {
 namespace {
@@ -20,6 +21,9 @@ constexpr const char *kGeminiLiveModel = "gemini-2.0-flash-live-001";
 constexpr int64_t kVoiceAsrTimeoutMs = 15000;
 constexpr int64_t kPendingCommandTimeoutMs = 12000;
 constexpr int64_t kDoubleEscWindowMs = 600;
+constexpr int64_t kPlaybookToastTtlMs = 12000;
+constexpr size_t kMaxFetchedModels = 1024;
+constexpr size_t kMaxChannelIdLen = 40;
 
 bool is_known_preset_url(std::string_view url)
 {
@@ -239,6 +243,603 @@ std::string normalize_dialect(std::string_view raw)
     return "deepseek";
 }
 
+bool is_realtime_dialect(std::string_view dialect)
+{
+    const std::string d = normalize_dialect(dialect);
+    return d == "openai_realtime" || d == "gemini_live";
+}
+
+std::string normalize_slow_mode(std::string_view raw)
+{
+    const std::string s = to_lower_ascii(trim_ascii(raw));
+    return (s == "custom") ? "custom" : "follow_fast";
+}
+
+std::string normalize_slow_reasoning_effort(std::string_view raw)
+{
+    const std::string s = to_lower_ascii(trim_ascii(raw));
+    if (s == "disabled" || s == "off" || s == "none") return "disabled";
+    if (s == "medium" || s == "med") return "medium";
+    if (s == "high") return "high";
+    return "low";
+}
+
+std::string sanitize_channel_id(std::string_view raw, size_t fallback_index)
+{
+    std::string out;
+    out.reserve(raw.size());
+    for (char ch : raw) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' ||
+            ch == '-') {
+            out.push_back(ch);
+            if (out.size() >= 40) break;
+        }
+    }
+    if (out.empty()) {
+        return "ch_" + std::to_string(fallback_index);
+    }
+    return out;
+}
+
+std::string default_channel_name_for_dialect(std::string_view dialect)
+{
+    const std::string d = normalize_dialect(dialect);
+    if (d == "openai_realtime") return "OpenAI Realtime";
+    if (d == "gemini_live") return "Gemini Live";
+    return "默认渠道";
+}
+
+std::string agent_channels_to_json(const std::vector<AgentProviderChannel> &channels, bool redact_encrypted_blobs)
+{
+    json::Value::Array arr;
+    arr.reserve(std::min(channels.size(), kMaxProviderChannels));
+    size_t idx = 1;
+    for (const auto &ch : channels) {
+        if (arr.size() >= kMaxProviderChannels) break;
+        json::Value o = json::Value::make_object();
+        const std::string cid = sanitize_channel_id(ch.id, idx++);
+        const std::string dialect = normalize_dialect(ch.dialect);
+        std::string name = truncate_codepoints(trim_ascii(ch.name), 36);
+        if (name.empty()) name = default_channel_name_for_dialect(dialect);
+        o.set("id", cid);
+        o.set("name", name);
+        o.set("dialect", dialect);
+        o.set("baseUrl", clean_ascii_field(ch.base_url));
+        o.set("enabled", ch.enabled);
+        o.set("hasApiKey", ch.has_api_key());
+        if (!redact_encrypted_blobs && !ch.encrypted_api_key.empty()) {
+            o.set("encryptedApiKey", ch.encrypted_api_key);
+        }
+        json::Value::Array m_arr;
+        std::vector<std::string> seen;
+        for (const auto &m : ch.models) {
+            if (m_arr.size() >= kMaxModelsPerChannel) break;
+            const std::string cm = clean_ascii_field(m);
+            if (!cm.empty() && std::find(seen.begin(), seen.end(), cm) == seen.end()) {
+                seen.push_back(cm);
+                m_arr.emplace_back(cm);
+            }
+        }
+        o.set("models", json::Value(std::move(m_arr)));
+        arr.push_back(std::move(o));
+    }
+    return json::dump(json::Value(std::move(arr)));
+}
+
+std::vector<AgentProviderChannel> agent_channels_from_json(std::string_view json_utf8)
+{
+    std::vector<AgentProviderChannel> out;
+    auto parsed = json::parse(json_utf8);
+    if (!parsed || !parsed->is_array()) {
+        return out;
+    }
+    std::vector<std::string> used_ids;
+    std::vector<std::string> explicit_ids;
+    for (const auto &v : parsed->as_array()) {
+        if (!v.is_object()) continue;
+        const std::string raw_id = std::string(trim_ascii(v.get_string("id")));
+        if (!raw_id.empty()) {
+            const std::string sid = sanitize_channel_id(raw_id, 1);
+            if (!sid.empty() && std::find(explicit_ids.begin(), explicit_ids.end(), sid) == explicit_ids.end()) {
+                explicit_ids.push_back(sid);
+            }
+        }
+    }
+    size_t idx = 1;
+    for (const auto &v : parsed->as_array()) {
+        if (!v.is_object() || out.size() >= kMaxProviderChannels) continue;
+        AgentProviderChannel ch;
+        const std::string raw_id = std::string(trim_ascii(v.get_string("id")));
+        std::string base_id;
+        if (!raw_id.empty()) {
+            base_id = sanitize_channel_id(raw_id, idx);
+        } else {
+            size_t gen_idx = idx;
+            do {
+                base_id = "ch_" + std::to_string(gen_idx++);
+            } while (std::find(explicit_ids.begin(), explicit_ids.end(), base_id) != explicit_ids.end()
+                     || std::find(used_ids.begin(), used_ids.end(), base_id) != used_ids.end());
+        }
+        std::string cid = base_id;
+        size_t dup = 2;
+        while (std::find(used_ids.begin(), used_ids.end(), cid) != used_ids.end()
+               || (raw_id.empty() && std::find(explicit_ids.begin(), explicit_ids.end(), cid) != explicit_ids.end())) {
+            const std::string suffix = "_" + std::to_string(dup++);
+            const size_t max_prefix = (suffix.size() < kMaxChannelIdLen) ? (kMaxChannelIdLen - suffix.size()) : 0;
+            cid = base_id.substr(0, std::min(base_id.size(), max_prefix)) + suffix;
+        }
+        used_ids.push_back(cid);
+        ch.id = cid;
+        ch.dialect = normalize_dialect(v.get_string("dialect"));
+        ch.name = truncate_codepoints(trim_ascii(v.get_string("name")), 36);
+        if (ch.name.empty()) {
+            ch.name = default_channel_name_for_dialect(ch.dialect);
+        }
+        std::string raw_url = v.get_string("baseUrl");
+        if (raw_url.empty()) raw_url = v.get_string("base_url");
+        if (raw_url.empty()) raw_url = v.get_string("url");
+        ch.base_url = clean_ascii_field(raw_url);
+        ch.enabled = v.get_bool("enabled", true);
+        ch.encrypted_api_key = std::string(trim_ascii(v.get_string("encryptedApiKey")));
+        if (ch.encrypted_api_key.empty()) {
+            ch.encrypted_api_key = std::string(trim_ascii(v.get_string("encrypted_api_key")));
+        }
+
+        if (const json::Value *m_arr = v.find("models"); m_arr != nullptr && m_arr->is_array()) {
+            for (const auto &mv : m_arr->as_array()) {
+                if (ch.models.size() >= kMaxModelsPerChannel) break;
+                const std::string cm = clean_ascii_field(mv.as_string_or(""));
+                if (!cm.empty() && std::find(ch.models.begin(), ch.models.end(), cm) == ch.models.end()) {
+                    ch.models.push_back(cm);
+                }
+            }
+        }
+        if (ch.models.empty() && is_realtime_dialect(ch.dialect)) {
+            const std::string preset_m = dialect_preset_model(ch.dialect);
+            if (!preset_m.empty()) ch.models.push_back(preset_m);
+        }
+        if (ch.base_url.empty() && is_realtime_dialect(ch.dialect)) {
+            ch.base_url = dialect_preset_url(ch.dialect);
+        }
+        out.push_back(std::move(ch));
+        ++idx;
+    }
+    return out;
+}
+
+void normalize_and_migrate_agent_settings(AgentSettingsData &settings, std::string_view legacy_encrypted_api_key)
+{
+    settings.dialect = normalize_dialect(settings.dialect);
+    settings.url = clean_ascii_field(settings.url);
+    settings.model = clean_ascii_field(settings.model);
+    settings.fast_provider_id = trim_ascii(settings.fast_provider_id).empty()
+                                    ? std::string{}
+                                    : sanitize_channel_id(settings.fast_provider_id, 1);
+    settings.fast_model = clean_ascii_field(settings.fast_model);
+    settings.slow_mode = normalize_slow_mode(settings.slow_mode);
+    settings.slow_provider_id = trim_ascii(settings.slow_provider_id).empty()
+                                    ? std::string{}
+                                    : sanitize_channel_id(settings.slow_provider_id, 1);
+    settings.slow_model = clean_ascii_field(settings.slow_model);
+    settings.slow_reasoning_effort = normalize_slow_reasoning_effort(settings.slow_reasoning_effort);
+
+    // Seamless migration of legacy single-model configuration into Channel #1 ("ch_default").
+    if (settings.channels.empty()) {
+        const bool has_legacy = !settings.url.empty() || !settings.model.empty() ||
+                                !legacy_encrypted_api_key.empty() || settings.dialect != "deepseek";
+        if (has_legacy) {
+            AgentProviderChannel def;
+            def.id = "ch_default";
+            def.dialect = settings.dialect;
+            def.name = default_channel_name_for_dialect(def.dialect);
+            def.base_url = settings.url.empty() ? dialect_preset_url(def.dialect) : settings.url;
+            const std::string eff_m = settings.model.empty() ? dialect_preset_model(def.dialect) : settings.model;
+            if (!eff_m.empty()) {
+                def.models.push_back(eff_m);
+            }
+            def.encrypted_api_key = std::string(trim_ascii(legacy_encrypted_api_key));
+            def.enabled = true;
+            settings.channels.push_back(std::move(def));
+            settings.fast_provider_id = "ch_default";
+            settings.fast_model = eff_m;
+        }
+    } else {
+        // Normalize existing channels via round-trip sanitization.
+        settings.channels = agent_channels_from_json(agent_channels_to_json(settings.channels, false));
+    }
+
+    if (!settings.channels.empty()) {
+        const AgentProviderChannel *fast_ch = nullptr;
+        for (const auto &ch : settings.channels) {
+            if (ch.enabled && ch.id == settings.fast_provider_id) {
+                fast_ch = &ch;
+                break;
+            }
+        }
+        if (fast_ch == nullptr) {
+            for (const auto &ch : settings.channels) {
+                if (ch.enabled) {
+                    fast_ch = &ch;
+                    break;
+                }
+            }
+        }
+        if (fast_ch == nullptr) {
+            fast_ch = &settings.channels.front();
+        }
+        settings.fast_provider_id = fast_ch->id;
+        if (settings.fast_model.empty() ||
+            (!fast_ch->models.empty() &&
+             std::find(fast_ch->models.begin(), fast_ch->models.end(), settings.fast_model) == fast_ch->models.end())) {
+            settings.fast_model = fast_ch->models.empty() ? dialect_preset_model(fast_ch->dialect)
+                                                          : fast_ch->models.front();
+        }
+        // Mirror active Fast Brain onto legacy flat fields for 100% backward compatibility.
+        settings.dialect = fast_ch->dialect;
+        settings.url = fast_ch->base_url;
+        settings.model = settings.fast_model;
+
+        // Validate Slow Brain selection (must point to an HTTP VLM "deepseek" channel).
+        if (settings.slow_mode == "custom") {
+            const AgentProviderChannel *slow_ch = nullptr;
+            for (const auto &ch : settings.channels) {
+                if (ch.enabled && !is_realtime_dialect(ch.dialect) && ch.id == settings.slow_provider_id) {
+                    slow_ch = &ch;
+                    break;
+                }
+            }
+            if (slow_ch == nullptr) {
+                // Never silently rebind a deleted/invalid slow channel to another billing provider.
+                settings.slow_mode = "follow_fast";
+                settings.slow_provider_id.clear();
+                settings.slow_model.clear();
+            } else {
+                settings.slow_provider_id = slow_ch->id;
+                if (settings.slow_model.empty() ||
+                    (!slow_ch->models.empty() &&
+                     std::find(slow_ch->models.begin(), slow_ch->models.end(), settings.slow_model) ==
+                         slow_ch->models.end())) {
+                    settings.slow_model = slow_ch->models.empty() ? std::string{} : slow_ch->models.front();
+                }
+                if (settings.slow_model.empty()) {
+                    settings.slow_mode = "follow_fast";
+                }
+            }
+        }
+    }
+}
+
+AgentResolvedBrainEndpoints resolve_agent_brain_endpoints(const AgentSettingsData &settings,
+                                                          std::string_view legacy_encrypted_api_key)
+{
+    AgentSettingsData copy = settings;
+    normalize_and_migrate_agent_settings(copy, legacy_encrypted_api_key);
+
+    AgentResolvedBrainEndpoints out;
+    out.slow_reasoning_effort = copy.slow_reasoning_effort;
+
+    if (copy.channels.empty()) {
+        out.fast_dialect = copy.dialect;
+        out.fast_url = copy.url;
+        out.fast_model = copy.model;
+        out.fast_encrypted_api_key = std::string(trim_ascii(legacy_encrypted_api_key));
+        out.fast_is_realtime = is_realtime_dialect(out.fast_dialect);
+        return out;
+    }
+
+    const AgentProviderChannel *fast_ch = nullptr;
+    for (const auto &ch : copy.channels) {
+        if (ch.id == copy.fast_provider_id) {
+            fast_ch = &ch;
+            break;
+        }
+    }
+    if (fast_ch == nullptr) {
+        fast_ch = &copy.channels.front();
+    }
+
+    out.fast_provider_id = fast_ch->id;
+    out.fast_dialect = fast_ch->dialect;
+    out.fast_url = fast_ch->base_url;
+    out.fast_model = copy.fast_model;
+    out.fast_encrypted_api_key = fast_ch->encrypted_api_key;
+    out.fast_is_realtime = is_realtime_dialect(out.fast_dialect);
+
+    if (!out.fast_is_realtime && copy.slow_mode == "custom" && !copy.slow_provider_id.empty() &&
+        !copy.slow_model.empty()) {
+        const AgentProviderChannel *slow_ch = nullptr;
+        for (const auto &ch : copy.channels) {
+            if (ch.id == copy.slow_provider_id && !is_realtime_dialect(ch.dialect)) {
+                slow_ch = &ch;
+                break;
+            }
+        }
+        if (slow_ch != nullptr) {
+            const bool same_provider = (slow_ch->id == fast_ch->id);
+            const bool same_target = same_provider && (copy.slow_model == out.fast_model);
+            if (!same_target) {
+                out.slow_enabled = true;
+                out.slow_provider_id = slow_ch->id;
+                out.slow_url = slow_ch->base_url.empty() ? out.fast_url : slow_ch->base_url;
+                out.slow_model = copy.slow_model;
+                out.slow_inherit_key =
+                    same_provider
+                    || (slow_ch->encrypted_api_key.empty() && !out.slow_url.empty() && out.slow_url == out.fast_url);
+                out.slow_encrypted_api_key =
+                    out.slow_inherit_key ? out.fast_encrypted_api_key : slow_ch->encrypted_api_key;
+            }
+        }
+    }
+    return out;
+}
+
+std::string build_openai_models_url(std::string_view base_url)
+{
+    std::string u = clean_ascii_field(base_url);
+    if (u.empty()) {
+        return {};
+    }
+    if (const size_t hash_pos = u.find('#'); hash_pos != std::string::npos) {
+        u.resize(hash_pos);
+    }
+    std::string query;
+    if (const size_t q_pos = u.find('?'); q_pos != std::string::npos) {
+        if (q_pos + 1 < u.size()) {
+            query = u.substr(q_pos);
+        }
+        u.resize(q_pos);
+    }
+    while (!u.empty() && u.back() == '/') {
+        u.pop_back();
+    }
+    if (u.empty()) {
+        return {};
+    }
+    const std::string low = to_lower_ascii(u);
+    if (low.rfind("ws://", 0) == 0 || low.rfind("wss://", 0) == 0) {
+        return {};
+    }
+    if (low.size() >= 7 && low.substr(low.size() - 7) == "/models") {
+        return u + query;
+    }
+    const std::string suffix_cc = "/chat/completions";
+    if (low.size() > suffix_cc.size() && low.substr(low.size() - suffix_cc.size()) == suffix_cc) {
+        u.resize(u.size() - suffix_cc.size());
+        while (!u.empty() && u.back() == '/') {
+            u.pop_back();
+        }
+    }
+    if (u.empty()) {
+        return {};
+    }
+    const std::string low2 = to_lower_ascii(u);
+    const size_t scheme_pos = low2.find("://");
+    const size_t path_pos = (scheme_pos == std::string::npos) ? low2.find('/') : low2.find('/', scheme_pos + 3);
+    if (path_pos == std::string::npos) {
+        return u + "/v1/models" + query;
+    }
+    return u + "/models" + query;
+}
+
+namespace {
+
+bool parse_ipv4_octets(std::string_view host, std::array<int, 4> &octets)
+{
+    size_t idx = 0;
+    size_t start = 0;
+    while (start <= host.size() && idx < 4) {
+        const size_t dot = host.find('.', start);
+        const std::string_view part =
+            (dot == std::string_view::npos) ? host.substr(start) : host.substr(start, dot - start);
+        if (part.empty() || part.size() > 3) return false;
+        int val = 0;
+        for (char c : part) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + (c - '0');
+        }
+        if (val < 0 || val > 255) return false;
+        octets[idx++] = val;
+        if (dot == std::string_view::npos) {
+            return idx == 4;
+        }
+        start = dot + 1;
+    }
+    return false;
+}
+
+bool is_private_or_local_host(std::string_view raw_host)
+{
+    std::string h = to_lower_ascii(trim_ascii(raw_host));
+    if (h.empty()) return true;
+    if (h.front() == '[' && h.back() == ']' && h.size() >= 2) {
+        h = h.substr(1, h.size() - 2);
+    }
+    if (h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "0.0.0.0") {
+        return true;
+    }
+    auto ends_with = [&](std::string_view suffix) {
+        return h.size() >= suffix.size() && h.compare(h.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    if (ends_with(".localhost") || ends_with(".local") || ends_with(".lan") || ends_with(".internal") ||
+        ends_with(".home.arpa")) {
+        return true;
+    }
+    // IPv6 ULA (fc00::/7 -> fc.. or fd..) and link-local (fe80::/10)
+    if (h.find(':') != std::string::npos) {
+        if (h.rfind("fc", 0) == 0 || h.rfind("fd", 0) == 0 || h.rfind("fe80:", 0) == 0) {
+            return true;
+        }
+        return false;
+    }
+    std::array<int, 4> ip{};
+    if (parse_ipv4_octets(h, ip)) {
+        if (ip[0] == 127 || ip[0] == 10) return true;
+        if (ip[0] == 192 && ip[1] == 168) return true;
+        if (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) return true;
+        if (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) return true; // Tailscale / CGNAT
+        if (ip[0] == 169 && ip[1] == 254) return true;                // Link-local
+        return false;
+    }
+    // Single-label intranet hostname without dots (e.g. "vllm-server", "my-pc")
+    if (h.find('.') == std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool is_insecure_public_cleartext_endpoint(std::string_view endpoint_url, bool has_api_key)
+{
+    if (!has_api_key) {
+        return false;
+    }
+    const std::string u = clean_ascii_field(endpoint_url);
+    if (u.empty()) {
+        return false;
+    }
+    const std::string low = to_lower_ascii(u);
+    size_t host_start = 0;
+    if (low.rfind("http://", 0) == 0) {
+        host_start = 7;
+    } else if (low.rfind("ws://", 0) == 0) {
+        host_start = 5;
+    } else {
+        return false;
+    }
+    std::string_view authority = std::string_view(low).substr(host_start);
+    const size_t slash = authority.find_first_of("/?#");
+    if (slash != std::string_view::npos) {
+        authority = authority.substr(0, slash);
+    }
+    const size_t at = authority.rfind('@');
+    if (at != std::string_view::npos) {
+        authority = authority.substr(at + 1);
+    }
+    std::string_view host = authority;
+    if (!host.empty() && host.front() == '[') {
+        const size_t rb = host.find(']');
+        if (rb != std::string_view::npos) {
+            host = host.substr(0, rb + 1);
+        }
+    } else {
+        const size_t colon = host.find(':');
+        if (colon != std::string_view::npos) {
+            host = host.substr(0, colon);
+        }
+    }
+    if (host.empty()) {
+        return false;
+    }
+    return !is_private_or_local_host(host);
+}
+
+std::vector<std::string> parse_openai_models_response(std::string_view json_utf8)
+{
+    std::vector<std::string> out;
+    auto parsed = json::parse(json_utf8);
+    if (!parsed) {
+        return out;
+    }
+    const json::Value::Array *arr = nullptr;
+    if (parsed->is_array()) {
+        arr = &parsed->as_array();
+    } else if (parsed->is_object()) {
+        if (const json::Value *d = parsed->find("data"); d != nullptr && d->is_array()) {
+            arr = &d->as_array();
+        } else if (const json::Value *m = parsed->find("models"); m != nullptr && m->is_array()) {
+            arr = &m->as_array();
+        }
+    }
+    if (arr == nullptr) {
+        return out;
+    }
+    std::unordered_set<std::string> seen;
+    seen.reserve(std::min(arr->size(), kMaxFetchedModels));
+    for (const auto &item : *arr) {
+        if (out.size() >= kMaxFetchedModels) break;
+        std::string mid;
+        if (item.is_string()) {
+            mid = item.as_string();
+        } else if (item.is_object()) {
+            mid = item.get_string("id");
+            if (mid.empty()) mid = item.get_string("name");
+            if (mid.empty()) mid = item.get_string("model");
+        }
+        mid = clean_ascii_field(mid);
+        if (mid.rfind("models/", 0) == 0 && mid.size() > 7) {
+            mid.erase(0, 7);
+        }
+        if (!mid.empty() && seen.insert(mid).second) {
+            out.push_back(std::move(mid));
+        }
+    }
+    return out;
+}
+
+std::string parse_openai_models_response_json(std::string_view json_utf8)
+{
+    const auto models = parse_openai_models_response(json_utf8);
+    json::Value::Array arr;
+    arr.reserve(models.size());
+    for (const auto &m : models) {
+        arr.emplace_back(m);
+    }
+    return json::dump(json::Value(std::move(arr)));
+}
+
+std::string normalize_agent_settings_envelope_json(std::string_view input_json_utf8)
+{
+    AgentSettingsData cfg;
+    std::string legacy_enc;
+    if (auto parsed = json::parse(input_json_utf8); parsed && parsed->is_object()) {
+        cfg.dialect = parsed->get_string("dialect", "deepseek");
+        cfg.url = parsed->get_string("url");
+        cfg.model = parsed->get_string("model");
+        legacy_enc = parsed->get_string("legacyEncryptedApiKey");
+        if (const json::Value *ch_val = parsed->find("channels"); ch_val != nullptr && ch_val->is_array()) {
+            cfg.channels = agent_channels_from_json(json::dump(*ch_val));
+        } else {
+            const std::string ch_str = parsed->get_string("channelsJson");
+            if (!ch_str.empty()) {
+                cfg.channels = agent_channels_from_json(ch_str);
+            }
+        }
+        cfg.fast_provider_id = parsed->get_string("fastProviderId");
+        cfg.fast_model = parsed->get_string("fastModel");
+        cfg.slow_mode = parsed->get_string("slowMode", "follow_fast");
+        cfg.slow_provider_id = parsed->get_string("slowProviderId");
+        cfg.slow_model = parsed->get_string("slowModel");
+        cfg.slow_reasoning_effort = parsed->get_string("slowReasoningEffort", "low");
+        cfg.playbook_enabled = parsed->get_bool("playbookEnabled", true);
+    }
+
+    normalize_and_migrate_agent_settings(cfg, legacy_enc);
+    const AgentResolvedBrainEndpoints ep = resolve_agent_brain_endpoints(cfg, legacy_enc);
+
+    json::Value out = json::Value::make_object();
+    out.set("dialect", cfg.dialect);
+    out.set("url", cfg.url);
+    out.set("model", cfg.model);
+    if (auto ch_parsed = json::parse(agent_channels_to_json(cfg.channels, false)); ch_parsed) {
+        out.set("channels", std::move(*ch_parsed));
+    }
+    out.set("fastProviderId", cfg.fast_provider_id);
+    out.set("fastModel", cfg.fast_model);
+    out.set("fastEncryptedApiKey", ep.fast_encrypted_api_key);
+    out.set("fastIsRealtime", ep.fast_is_realtime);
+    out.set("slowMode", cfg.slow_mode);
+    out.set("slowEnabled", ep.slow_enabled);
+    out.set("slowProviderId", cfg.slow_provider_id);
+    out.set("slowUrl", ep.slow_url);
+    out.set("slowModel", cfg.slow_model);
+    out.set("slowEncryptedApiKey", ep.slow_encrypted_api_key);
+    out.set("slowInheritKey", ep.slow_inherit_key);
+    out.set("slowReasoningEffort", cfg.slow_reasoning_effort);
+    out.set("playbookEnabled", cfg.playbook_enabled);
+    return json::dump(out);
+}
+
 std::string normalize_asr_mode(std::string_view raw)
 {
     return (trim_ascii(raw) == "http") ? "http" : "local";
@@ -290,12 +891,21 @@ std::pair<std::string, std::string> select_dialect_presets(std::string_view curr
 std::string build_remote_config_payload_json(const AgentSettingsData &settings, std::string_view plain_api_key,
                                              std::string_view plain_asr_api_key, bool include_secrets)
 {
+    return build_remote_config_payload_json(settings, plain_api_key, "", plain_asr_api_key, include_secrets);
+}
+
+std::string build_remote_config_payload_json(const AgentSettingsData &settings, std::string_view plain_fast_api_key,
+                                             std::string_view plain_slow_api_key, std::string_view plain_asr_api_key,
+                                             bool include_secrets)
+{
+    const AgentResolvedBrainEndpoints ep = resolve_agent_brain_endpoints(settings);
+
     json::Value obj = json::Value::make_object();
-    obj.set("dialect", normalize_dialect(settings.dialect));
-    if (!settings.url.empty()) obj.set("url", settings.url);
-    if (!settings.model.empty()) obj.set("model", settings.model);
+    obj.set("dialect", normalize_dialect(ep.fast_dialect));
+    if (!ep.fast_url.empty()) obj.set("url", ep.fast_url);
+    if (!ep.fast_model.empty()) obj.set("model", ep.fast_model);
     if (include_secrets) {
-        obj.set("token", std::string(plain_api_key));
+        obj.set("token", std::string(plain_fast_api_key));
     }
 
     json::Value asr = json::Value::make_object();
@@ -325,19 +935,36 @@ std::string build_remote_config_payload_json(const AgentSettingsData &settings, 
     pf_ext.set("click_hover_ms", std::clamp(settings.click_hover_ms, kMinClickMs, kMaxClickMs));
     pf_ext.set("click_hold_ms", std::clamp(settings.click_hold_ms, kMinClickMs, kMaxClickMs));
     pf_ext.set("remote_esc_stop", settings.remote_esc_stop);
+    pf_ext.set("playbook_enabled", settings.playbook_enabled);
+
+    json::Value slow_obj = json::Value::make_object();
+    slow_obj.set("enabled", ep.slow_enabled);
+    slow_obj.set("url", ep.slow_enabled ? ep.slow_url : std::string{});
+    slow_obj.set("model", ep.slow_enabled ? ep.slow_model : std::string{});
+    slow_obj.set("inherit_key", ep.slow_inherit_key);
+    slow_obj.set("reasoning_effort", ep.slow_reasoning_effort);
+    if (include_secrets) {
+        if (ep.slow_enabled && !ep.slow_inherit_key) {
+            slow_obj.set("token", std::string(plain_slow_api_key));
+        } else {
+            slow_obj.set("token", std::string{});
+        }
+    }
+    pf_ext.set("slow_llm", std::move(slow_obj));
     obj.set("playfast", std::move(pf_ext));
 
     return json::dump(obj);
 }
 
 std::string build_playfast_patch_json(int max_steps_per_task, int click_hover_ms, int click_hold_ms,
-                                      bool remote_esc_stop)
+                                      bool remote_esc_stop, bool playbook_enabled)
 {
     json::Value pf_ext = json::Value::make_object();
     pf_ext.set("max_steps_per_task", std::clamp(max_steps_per_task, kMinMaxStepsPerTask, kMaxMaxStepsPerTask));
     pf_ext.set("click_hover_ms", std::clamp(click_hover_ms, kMinClickMs, kMaxClickMs));
     pf_ext.set("click_hold_ms", std::clamp(click_hold_ms, kMinClickMs, kMaxClickMs));
     pf_ext.set("remote_esc_stop", remote_esc_stop);
+    pf_ext.set("playbook_enabled", playbook_enabled);
     json::Value payload = json::Value::make_object();
     payload.set("playfast", std::move(pf_ext));
     return json::dump(payload);
@@ -599,6 +1226,8 @@ std::vector<AgentSideEffect> AgentProtocolReducer::on_tunnel_message(uint32_t ki
             end_stale_tasks("stopped", false);
             state_.remote_displays.clear();
             state_.saving_config = false;
+            dismiss_playbook_toast();
+            state_.playbook_count = 0;
             fx.push_back({AgentSideEffectKind::SetMicActive, 0, {}, false, 1.0f});
             if (!err.empty()) {
                 show_say(err, true, now_ms);
@@ -1047,6 +1676,49 @@ void AgentProtocolReducer::set_save_notice(std::string_view message, bool ok)
     state_.save_notice_ok = ok;
 }
 
+std::vector<AgentSideEffect> AgentProtocolReducer::undo_playbook_entry(std::string_view entry_id)
+{
+    const std::string target_id = entry_id.empty() ? state_.playbook_toast_id : std::string(trim_ascii(entry_id));
+    if (target_id.empty()) {
+        dismiss_playbook_toast();
+        return {};
+    }
+    if (!remote_active_ || !state_.host_available) {
+        state_.save_notice = "运行端离线，无法撤销该条经验";
+        state_.save_notice_ok = false;
+        return {};
+    }
+    if (entry_id.empty() || target_id == state_.playbook_toast_id) {
+        dismiss_playbook_toast();
+    }
+    json::Value data = json::Value::make_object();
+    data.set("id", target_id);
+    return {{AgentSideEffectKind::SendTunnel, options_.msg_ws_json,
+             make_ws_frame("playbook.undo", json::dump(data)), false, 1.0f}};
+}
+
+std::vector<AgentSideEffect> AgentProtocolReducer::clear_playbook()
+{
+    if (!remote_active_ || !state_.host_available) {
+        state_.save_notice = "连接运行端后可一键清空运行端经验库";
+        state_.save_notice_ok = false;
+        return {};
+    }
+    dismiss_playbook_toast();
+    state_.playbook_count = 0;
+    state_.save_notice = "已请求清空运行端经验手册";
+    state_.save_notice_ok = true;
+    return {{AgentSideEffectKind::SendTunnel, options_.msg_ws_json, make_ws_frame("playbook.clear", "{}"), false, 1.0f}};
+}
+
+void AgentProtocolReducer::dismiss_playbook_toast()
+{
+    state_.playbook_toast_id.clear();
+    state_.playbook_toast_label.clear();
+    state_.playbook_toast_rule.clear();
+    state_.playbook_toast_expiry_ms = 0;
+}
+
 std::vector<AgentSideEffect> AgentProtocolReducer::on_tts_speaking_changed(bool speaking)
 {
     if (!remote_active_ || !state_.host_available) {
@@ -1112,6 +1784,11 @@ bool AgentProtocolReducer::tick_expiry(int64_t now_ms)
     if (state_.cursor_visible && state_.cursor_expiry_ms > 0 && now_ms >= state_.cursor_expiry_ms) {
         state_.cursor_visible = false;
         state_.cursor_expiry_ms = 0;
+        changed = true;
+    }
+    if (!state_.playbook_toast_id.empty() && state_.playbook_toast_expiry_ms > 0 &&
+        now_ms >= state_.playbook_toast_expiry_ms) {
+        dismiss_playbook_toast();
         changed = true;
     }
     const size_t ink_before = state_.ink_items.size();
@@ -1203,6 +1880,14 @@ void AgentProtocolReducer::handle_rpc_response(const void *json_obj_ptr, int64_t
         const bool ok = (status >= 200 && status < 300);
         if (ok) {
             state_.session_connected = true;
+            if (body != nullptr && body->is_object()) {
+                if (const json::Value *pf_obj = body->find("playfast"); pf_obj != nullptr && pf_obj->is_object()) {
+                    if (pf_obj->contains("playbook_count")) {
+                        state_.playbook_count = static_cast<int>(
+                            std::clamp<int64_t>(pf_obj->get_int("playbook_count", 0), 0, 1000000));
+                    }
+                }
+            }
             if (state_.saving_config) {
                 state_.saving_config = false;
                 state_.save_notice_ok = true;
@@ -1466,6 +2151,36 @@ void AgentProtocolReducer::handle_ws_event(const void *json_obj_ptr, int64_t now
 
     if (etype == "tts.stop") {
         fx.push_back({AgentSideEffectKind::StopTts, 0, {}, false, 1.0f});
+        return;
+    }
+
+    if (etype == "playbook.learned") {
+        const std::string pid = std::string(trim_ascii(d.get_string("id")));
+        const std::string prule = sanitize_model_display_text(d.get_string("rule"));
+        const std::string psrc = to_lower_ascii(trim_ascii(d.get_string("source", "auto")));
+        state_.playbook_count = static_cast<int>(
+            std::clamp<int64_t>(d.get_int("count", static_cast<int64_t>(state_.playbook_count) + 1), 0, 1000000));
+        if (!pid.empty() && !prule.empty() && psrc != "user") {
+            state_.playbook_toast_id = pid;
+            const std::string raw_label_str = d.get_string("label");
+            const std::string_view raw_label = trim_ascii(raw_label_str);
+            state_.playbook_toast_label = raw_label.empty() ? std::string("全局") : truncate_codepoints(raw_label, 24);
+            state_.playbook_toast_rule = truncate_codepoints(prule, 80);
+            state_.playbook_toast_expiry_ms = now_ms + kPlaybookToastTtlMs;
+        }
+        return;
+    }
+
+    if (etype == "playbook.updated") {
+        state_.playbook_count = static_cast<int>(std::clamp<int64_t>(d.get_int("count", 0), 0, 1000000));
+        const std::string undone = std::string(trim_ascii(d.get_string("undone_id")));
+        if (d.get_bool("cleared", false)) {
+            dismiss_playbook_toast();
+            state_.save_notice = "已清空运行端经验手册";
+            state_.save_notice_ok = true;
+        } else if (!undone.empty() && undone == state_.playbook_toast_id) {
+            dismiss_playbook_toast();
+        }
         return;
     }
 
@@ -1794,6 +2509,11 @@ std::string AgentProtocolReducer::dump_state_json() const
     o.set("savingConfig", state_.saving_config);
     o.set("saveNotice", state_.save_notice);
     o.set("saveNoticeOk", state_.save_notice_ok);
+    o.set("playbookToastId", state_.playbook_toast_id);
+    o.set("playbookToastLabel", state_.playbook_toast_label);
+    o.set("playbookToastRule", state_.playbook_toast_rule);
+    o.set("playbookToastExpiryMs", state_.playbook_toast_expiry_ms);
+    o.set("playbookCount", state_.playbook_count);
     return json::dump(o);
 }
 

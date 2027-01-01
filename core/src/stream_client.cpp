@@ -198,6 +198,7 @@ public:
         if (receive_thread_.joinable()) {
             receive_thread_.join();
         }
+        reset_unlock_state();
 #if defined(__ANDROID__)
         {
             const std::lock_guard<std::mutex> lock(render_mutex_);
@@ -618,6 +619,39 @@ public:
         return PF_OK;
     }
 
+    pf_result unlock_remote(pf_unlock_kind kind, const char *secret_utf8, size_t byte_len, bool send_sas) override
+    {
+        if ((kind != PF_UNLOCK_PASSWORD && kind != PF_UNLOCK_PIN) || byte_len > PF_MAX_UNLOCK_SECRET_BYTES
+            || (byte_len == 0 && !send_sas)) {
+            return PF_ERR_INVALID_ARGUMENT;
+        }
+        if (!connected_.load(std::memory_order_acquire)) {
+            return PF_ERR_CONNECTION;
+        }
+        net::UnlockRequestMsg req{};
+        req.kind = kind;
+        req.send_sas = send_sas;
+        if (byte_len > 0 && secret_utf8 != nullptr) {
+            req.secret_utf8.assign(secret_utf8, byte_len);
+        }
+        {
+            const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+            if (++next_unlock_req_id_ == 0) {
+                next_unlock_req_id_ = 1;
+            }
+            req.request_id = next_unlock_req_id_;
+            active_unlock_req_id_.store(req.request_id, std::memory_order_release);
+            if (pending_unlock_req_.has_value() && !pending_unlock_req_->secret_utf8.empty()) {
+                volatile char *p = pending_unlock_req_->secret_utf8.data();
+                for (size_t i = 0; i < pending_unlock_req_->secret_utf8.size(); ++i) {
+                    p[i] = 0;
+                }
+            }
+            pending_unlock_req_ = std::move(req);
+        }
+        return PF_OK;
+    }
+
     pf_result send_clipboard_text(const char *utf8_text, size_t byte_len) override
     {
         if (!params_.enable_clipboard) {
@@ -752,6 +786,10 @@ public:
         out.rx_bitrate_kbps = rx_bitrate_kbps_.load(std::memory_order_relaxed);
         out.abr_disabled = abr_disabled_.load(std::memory_order_relaxed) ? 1u : 0u;
         out.display_modes_serial = display_modes_serial_.load(std::memory_order_acquire);
+        out.remote_locked = remote_locked_.load(std::memory_order_acquire) ? 1u : 0u;
+        out.remote_can_unlock = remote_can_unlock_.load(std::memory_order_acquire) ? 1u : 0u;
+        out.unlock_result_serial = unlock_result_serial_.load(std::memory_order_acquire);
+        out.unlock_result_status = unlock_result_status_.load(std::memory_order_acquire);
 
         {
             const std::lock_guard<std::mutex> lock(input_state_mutex_);
@@ -828,7 +866,26 @@ private:
         return socket_.send_to(peer_, cipher, cipher_size);
     }
 
-    // 接收线程：立刻擦除当前会话的双向媒体加密状态并暂停输入通道、重置音频缓冲。
+    void reset_unlock_state()
+    {
+        {
+            const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+            if (pending_unlock_req_.has_value()) {
+                if (!pending_unlock_req_->secret_utf8.empty()) {
+                    volatile char *p = pending_unlock_req_->secret_utf8.data();
+                    for (size_t i = 0; i < pending_unlock_req_->secret_utf8.size(); ++i) {
+                        p[i] = 0;
+                    }
+                }
+                pending_unlock_req_.reset();
+            }
+        }
+        active_unlock_req_id_.store(0, std::memory_order_release);
+        remote_locked_.store(false, std::memory_order_release);
+        remote_can_unlock_.store(false, std::memory_order_release);
+    }
+
+    // 接收线程：立刻擦除当前会话的双向媒体加密状态并暂停输入通道、重置音频缓冲与待发解锁请求/锁屏态。
     void clear_media_crypto()
     {
         media_rx_.clear();
@@ -841,6 +898,7 @@ private:
             input_sender_.reset(0);
         }
         reset_audio_receiver();
+        reset_unlock_state();
     }
 
     void reset_audio_receiver()
@@ -1003,6 +1061,22 @@ private:
         display_modes_serial_.fetch_add(1, std::memory_order_release);
     }
 
+    void on_lock_state(const net::LockStateMsg &msg)
+    {
+        remote_locked_.store(msg.locked, std::memory_order_release);
+        remote_can_unlock_.store(msg.can_unlock, std::memory_order_release);
+    }
+
+    void on_unlock_result(const net::UnlockResultMsg &msg)
+    {
+        const uint32_t expected_id = active_unlock_req_id_.load(std::memory_order_acquire);
+        if (msg.request_id != 0 && expected_id != 0 && msg.request_id != expected_id) {
+            return;
+        }
+        unlock_result_status_.store(static_cast<uint32_t>(msg.status), std::memory_order_release);
+        unlock_result_serial_.fetch_add(1, std::memory_order_release);
+    }
+
     bool has_pending_control_tx() const
     {
 #if defined(PF_HAS_AGENT_SESSION)
@@ -1013,7 +1087,7 @@ private:
         const std::lock_guard<std::mutex> lock(control_tx_mutex_);
         return pending_select_display_.has_value() || pending_select_format_.has_value()
             || pending_set_bitrate_.has_value() || pending_set_display_mode_.has_value()
-            || pending_clipboard_tx_.has_value();
+            || pending_unlock_req_.has_value() || pending_clipboard_tx_.has_value();
     }
 
     bool has_pending_view_size_tx() const
@@ -1085,8 +1159,11 @@ private:
             qcfg.on_display_list = [this](const net::DisplayListMsg &msg) { on_display_list(msg); };
             qcfg.on_stream_capabilities = [this](const net::StreamCapabilitiesMsg &msg) { on_stream_capabilities(msg); };
             qcfg.on_display_modes = [this](const net::DisplayModesMsg &msg) { on_display_modes(msg); };
+            qcfg.on_lock_state = [this](const net::LockStateMsg &msg) { on_lock_state(msg); };
+            qcfg.on_unlock_result = [this](const net::UnlockResultMsg &msg) { on_unlock_result(msg); };
             cursor_rx_cache_.reset();
             reset_remote_input_state();
+            reset_unlock_state();
 
             auto client = std::make_unique<net::QuicControlClient>();
             if (!client->start(qcfg, ts_ns, send_quic, err)) {
@@ -1226,6 +1303,7 @@ private:
                 std::optional<net::SetViewSizeMsg> view_sz;
                 std::optional<net::SetBitrateMsg> set_br;
                 std::optional<net::SetDisplayModeMsg> set_dm;
+                std::optional<net::UnlockRequestMsg> unlock_req;
                 std::optional<std::string> clip_text;
                 {
                     const std::lock_guard<std::mutex> lock(control_tx_mutex_);
@@ -1249,6 +1327,10 @@ private:
                     if (pending_set_display_mode_.has_value()) {
                         set_dm = pending_set_display_mode_;
                         pending_set_display_mode_.reset();
+                    }
+                    if (pending_unlock_req_.has_value()) {
+                        unlock_req = std::move(pending_unlock_req_);
+                        pending_unlock_req_.reset();
                     }
                     if (pending_clipboard_tx_.has_value() && !quic_client->has_pending_tx()) {
                         clip_text = std::move(pending_clipboard_tx_);
@@ -1281,6 +1363,16 @@ private:
                 }
                 if (set_dm.has_value()) {
                     quic_client->send_set_display_mode(*set_dm, ts_ns, send_quic);
+                }
+                if (unlock_req.has_value()) {
+                    quic_client->send_unlock_request(*unlock_req, ts_ns, send_quic);
+                    if (!unlock_req->secret_utf8.empty()) {
+                        volatile char *p = unlock_req->secret_utf8.data();
+                        for (size_t i = 0; i < unlock_req->secret_utf8.size(); ++i) {
+                            p[i] = 0;
+                        }
+                        unlock_req->secret_utf8.clear();
+                    }
                 }
                 if (clip_text.has_value()) {
                     net::ClipboardMsg msg{};
@@ -1548,10 +1640,14 @@ private:
                         break;
                     }
                     if (!ever_authenticated) {
-                        const std::string msg = quic_client->error_message().empty()
+                        std::string msg = quic_client->error_message().empty()
                             ? "no response from " + peer_text_
                                   + " (is playfast-host running there, and is the UDP port reachable?)"
                             : quic_client->error_message();
+                        if (params_.use_wan && !wan_.relay_bound() && !wan_.has_direct_candidate()
+                            && quic_client->error_result() == PF_ERR_CONNECTION) {
+                            msg += " (no direct or relay response; relay unbound)";
+                        }
                         clear_media_crypto();
                         fail(quic_client->error_result(), msg);
                         break;
@@ -1888,6 +1984,7 @@ private:
     std::optional<net::SetViewSizeMsg> pending_view_size_;
     std::optional<net::SetBitrateMsg> pending_set_bitrate_;
     std::optional<net::SetDisplayModeMsg> pending_set_display_mode_;
+    std::optional<net::UnlockRequestMsg> pending_unlock_req_;
     std::optional<std::string> pending_clipboard_tx_;
 
     mutable std::mutex clipboard_rx_mutex_;
@@ -1930,6 +2027,12 @@ private:
     std::atomic<uint32_t> rx_bitrate_kbps_{0};
     std::atomic<bool> abr_disabled_{false};
     std::atomic<uint32_t> display_modes_serial_{0};
+    std::atomic<bool> remote_locked_{false};
+    std::atomic<bool> remote_can_unlock_{false};
+    std::atomic<uint32_t> unlock_result_serial_{0};
+    std::atomic<uint32_t> unlock_result_status_{PF_UNLOCK_STATUS_NONE};
+    std::atomic<uint32_t> active_unlock_req_id_{0};
+    uint32_t next_unlock_req_id_ = 0;
     std::atomic<bool> nack_disabled_{false};
 
     // 由 mutex_ 保护
@@ -2077,6 +2180,11 @@ public:
     pf_result set_display_mode(uint32_t width, uint32_t height, uint32_t refresh_hz) override
     {
         return client_->set_display_mode(width, height, refresh_hz);
+    }
+
+    pf_result unlock_remote(pf_unlock_kind kind, const char *secret_utf8, size_t byte_len, bool send_sas) override
+    {
+        return client_->unlock_remote(kind, secret_utf8, byte_len, send_sas);
     }
 
     pf_result send_clipboard_text(const char *utf8_text, size_t byte_len) override

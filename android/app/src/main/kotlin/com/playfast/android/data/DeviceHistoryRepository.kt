@@ -14,8 +14,12 @@ data class SavedDevice(
     val encryptedAccessCode: String = "",
     val preferredCodec: Int = 0,
     val lastDirectAddress: String = "",
+    val encryptedUnlockSecret: String = "",
+    val unlockKind: String = "password",
+    val autoUnlock: Boolean = true,
 ) {
     val hasSavedCode: Boolean get() = encryptedAccessCode.isNotEmpty()
+    val hasUnlockSecret: Boolean get() = encryptedUnlockSecret.isNotEmpty()
     val formattedId: String get() = DeviceHistoryLogic.formatDeviceId(deviceId)
 }
 
@@ -40,6 +44,20 @@ object DeviceHistoryLogic {
             bytes.fill(0)
         }
     }
+
+    fun isValidUnlockSecret(raw: String): Boolean {
+        val bytes = PlayfastClientNative.utf8Bytes(raw)
+        return try {
+            PlayfastClientNative.isValidUnlockSecret(bytes)
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    fun normalizeUnlockKind(raw: String): String =
+        PlayfastClientNative.fromUtf8Bytes(
+            PlayfastClientNative.normalizeUnlockKind(PlayfastClientNative.utf8Bytes(raw)),
+        )
 
     fun isValidFingerprint(raw: String): Boolean =
         PlayfastClientNative.isValidFingerprint(PlayfastClientNative.utf8Bytes(raw))
@@ -68,6 +86,9 @@ object DeviceHistoryLogic {
                     put("encCode", d.encryptedAccessCode)
                     put("preferredCodec", d.preferredCodec)
                     put("directAddr", d.lastDirectAddress)
+                    put("encUnlock", d.encryptedUnlockSecret)
+                    put("unlockKind", d.unlockKind)
+                    put("autoUnlock", d.autoUnlock)
                 },
             )
         }
@@ -92,6 +113,9 @@ object DeviceHistoryLogic {
                         encryptedAccessCode = o.optString("encCode"),
                         preferredCodec = o.optInt("preferredCodec", 0),
                         lastDirectAddress = o.optString("directAddr"),
+                        encryptedUnlockSecret = o.optString("encUnlock"),
+                        unlockKind = o.optString("unlockKind", "password"),
+                        autoUnlock = o.optBoolean("autoUnlock", true),
                     ),
                 )
             }
@@ -143,6 +167,31 @@ object DeviceHistoryLogic {
         val out = PlayfastClientNative.deviceHistoryNormalizeJson(PlayfastClientNative.utf8Bytes(rawJson))
         return fromJsonBytes(out)
     }
+
+    fun setUnlockCredential(
+        existing: List<SavedDevice>,
+        deviceId: String,
+        encryptedUnlockSecret: String,
+        unlockKind: String,
+        autoUnlock: Boolean,
+    ): List<SavedDevice> {
+        val out = PlayfastClientNative.deviceHistorySetUnlockJson(
+            listJson = toJsonBytes(existing),
+            deviceId = PlayfastClientNative.utf8Bytes(deviceId),
+            encryptedUnlockSecret = PlayfastClientNative.utf8Bytes(encryptedUnlockSecret),
+            unlockKind = PlayfastClientNative.utf8Bytes(unlockKind),
+            autoUnlock = autoUnlock,
+        )
+        return fromJsonBytes(out)
+    }
+
+    fun clearUnlockCredential(existing: List<SavedDevice>, deviceId: String): List<SavedDevice> {
+        val out = PlayfastClientNative.deviceHistoryClearUnlockJson(
+            listJson = toJsonBytes(existing),
+            deviceId = PlayfastClientNative.utf8Bytes(deviceId),
+        )
+        return fromJsonBytes(out)
+    }
 }
 
 class DeviceHistoryRepository(context: Context) {
@@ -166,6 +215,9 @@ class DeviceHistoryRepository(context: Context) {
                     put("encCode", d.encryptedAccessCode)
                     put("preferredCodec", d.preferredCodec)
                     put("directAddr", d.lastDirectAddress)
+                    put("encUnlock", d.encryptedUnlockSecret)
+                    put("unlockKind", d.unlockKind)
+                    put("autoUnlock", d.autoUnlock)
                 },
             )
         }
@@ -202,6 +254,31 @@ class DeviceHistoryRepository(context: Context) {
     }
 
     fun decryptAccessCode(device: SavedDevice): String = KeystoreCrypto.decrypt(device.encryptedAccessCode)
+
+    fun decryptUnlockSecret(device: SavedDevice): String = KeystoreCrypto.decrypt(device.encryptedUnlockSecret)
+
+    fun saveUnlockCredential(
+        deviceId: String,
+        plainSecret: String,
+        unlockKind: String,
+        autoUnlock: Boolean,
+    ): List<SavedDevice> {
+        val enc = if (plainSecret.isNotEmpty()) {
+            if (!DeviceHistoryLogic.isValidUnlockSecret(plainSecret)) return load()
+            KeystoreCrypto.encrypt(plainSecret)
+        } else {
+            ""
+        }
+        val next = DeviceHistoryLogic.setUnlockCredential(load(), deviceId, enc, unlockKind, autoUnlock)
+        save(next)
+        return next
+    }
+
+    fun clearUnlockCredential(deviceId: String): List<SavedDevice> {
+        val next = DeviceHistoryLogic.clearUnlockCredential(load(), deviceId)
+        save(next)
+        return next
+    }
 
     fun invalidateCode(deviceId: String): List<SavedDevice> {
         val next = DeviceHistoryLogic.invalidateCode(load(), deviceId)

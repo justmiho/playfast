@@ -43,7 +43,7 @@ add_library(playfast_session SHARED
     ${shader_dir}/ayuv_ps.h
 )
 target_include_directories(playfast_session PRIVATE ${shader_dir})
-target_link_libraries(playfast_session PRIVATE playfast::session_core playfast::builtin_server SDL3::SDL3 d3d11 dxgi user32 gdi32 comctl32 crypt32)
+target_link_libraries(playfast_session PRIVATE playfast::session_core playfast::client_common playfast::builtin_server SDL3::SDL3 d3d11 dxgi user32 gdi32 comctl32 crypt32)
 if(MSVC AND PLAYFAST_BUILD_TESTS)
     # SDL3's imported target may be scoped to this directory. Only dynamically
     # linked builds expose individual capture/playback imports to the PE test.

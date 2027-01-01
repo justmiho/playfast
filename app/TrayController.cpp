@@ -23,6 +23,7 @@ namespace {
 
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayCallbackMsg = WM_APP + 101;
+constexpr int kHotkeyToggleAgentBar = 0x5046;
 constexpr wchar_t kTrayWindowClass[] = L"PlayfastTrayMessageWindowClass";
 constexpr WORD kResIdAppIconColor = 101;
 constexpr WORD kResIdAppIconGray = 102;
@@ -31,6 +32,7 @@ enum TrayMenuCommand : UINT {
     kCmdShowWindow = 1001,
     kCmdQuit = 1002,
     kCmdEnableService = 1003,
+    kCmdToggleAgentBar = 1004,
 };
 
 HMODULE currentUiModuleHandle()
@@ -73,6 +75,7 @@ struct TrayController::Win32State {
     HICON icon = nullptr;
     UINT taskbarCreatedMsg = 0;
     bool iconAdded = false;
+    bool hotkeyRegistered = false;
     bool menuOpen = false;
     bool quitting = false;
     ULONGLONG lastMenuCloseTick = 0;
@@ -101,6 +104,12 @@ struct TrayController::Win32State {
             if (!self->m_win->quitting) {
                 self->m_win->iconAdded = false;
                 self->updateWin32TrayIcon();
+            }
+            return 0;
+        }
+        if (msg == WM_HOTKEY && static_cast<int>(wParam) == kHotkeyToggleAgentBar) {
+            if (!self->m_win->quitting && self->m_agentSupported) {
+                QMetaObject::invokeMethod(self, [self] { emit self->toggleAgentBarRequested(); }, Qt::QueuedConnection);
             }
             return 0;
         }
@@ -163,13 +172,34 @@ void TrayController::createWin32Tray()
     }
 
     updateWin32TrayIcon();
+    syncWin32AgentHotkey();
     m_available = m_win->iconAdded;
+}
+
+void TrayController::syncWin32AgentHotkey()
+{
+    if (m_win == nullptr || m_win->hwnd == nullptr || m_win->quitting) {
+        return;
+    }
+    if (m_agentSupported && !m_win->hotkeyRegistered) {
+        if (RegisterHotKey(m_win->hwnd, kHotkeyToggleAgentBar,
+                           MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE) != FALSE) {
+            m_win->hotkeyRegistered = true;
+        }
+    } else if (!m_agentSupported && m_win->hotkeyRegistered) {
+        UnregisterHotKey(m_win->hwnd, kHotkeyToggleAgentBar);
+        m_win->hotkeyRegistered = false;
+    }
 }
 
 void TrayController::destroyWin32Tray()
 {
     if (m_win == nullptr) {
         return;
+    }
+    if (m_win->hotkeyRegistered && m_win->hwnd != nullptr) {
+        UnregisterHotKey(m_win->hwnd, kHotkeyToggleAgentBar);
+        m_win->hotkeyRegistered = false;
     }
     if (m_win->iconAdded && m_win->hwnd != nullptr) {
         NOTIFYICONDATAW nid{};
@@ -287,6 +317,10 @@ void TrayController::showWin32ContextMenu()
 
     AppendMenuW(menu, MF_STRING, kCmdShowWindow, toStdWString(tr("打开")).c_str());
     SetMenuDefaultItem(menu, kCmdShowWindow, FALSE);
+    if (m_agentSupported) {
+        AppendMenuW(menu, MF_STRING | (m_agentBarEnabled ? MF_CHECKED : 0), kCmdToggleAgentBar,
+                    toStdWString(tr("AI 悬浮条 (Ctrl+Alt+Space)")).c_str());
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (m_serviceManaged) {
         AppendMenuW(menu, MF_STRING | MF_GRAYED | MF_CHECKED, kCmdEnableService,
@@ -325,6 +359,9 @@ void TrayController::handleCommandId(unsigned int cmdId)
     switch (cmdId) {
     case kCmdShowWindow:
         emit showWindowRequested();
+        break;
+    case kCmdToggleAgentBar:
+        emit toggleAgentBarRequested();
         break;
     case kCmdEnableService:
         emit enableServiceRequested();
@@ -429,6 +466,27 @@ void TrayController::setServerConfigured(bool configured)
 #if defined(_WIN32)
     updateWin32TrayIcon();
 #endif
+    emit stateChanged();
+}
+
+void TrayController::setAgentSupported(bool supported)
+{
+    if (m_agentSupported == supported) {
+        return;
+    }
+    m_agentSupported = supported;
+#if defined(_WIN32)
+    syncWin32AgentHotkey();
+#endif
+    emit stateChanged();
+}
+
+void TrayController::setAgentBarEnabled(bool enabled)
+{
+    if (m_agentBarEnabled == enabled) {
+        return;
+    }
+    m_agentBarEnabled = enabled;
     emit stateChanged();
 }
 

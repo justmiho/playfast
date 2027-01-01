@@ -32,6 +32,7 @@
 #include <commctrl.h>
 #include "playfast/agent.h"
 #include "playfast/builtin_server.h"
+#include "playfast/client_common.h"
 #include "playfast/core.h"
 #include "../core/src/win/local_host_marker.h"
 #include "../launcher/credential_input.h"
@@ -85,7 +86,7 @@ struct Options {
     std::string server_key;
     bool force_relay = false;
     bool disable_abr = false;
-    bool native_resolution = false;
+    std::string resolution_mode = "native";
     bool loopback = false;
     bool ui_session = false;
     bool server_key_stdin = false;
@@ -198,11 +199,11 @@ void print_usage()
                  "usage: playfast session --host <host[:port]|device_id> --code <8 alnum> [--id <device id>]\n"
                  "                        [--server <addr[:port]>] [--server-key <pfk_...> | --server-key-stdin] [--force-relay]\n"
                  "                        [--fingerprint <sha256 hex>] [--codec auto|h264|hevc|av1]\n"
-                 "                        [--chroma 420|444|444-strict|--444] [--bitrate <kbps>] [--no-abr] [--native-res]\n"
+                 "                        [--chroma 420|444|444-strict|--444] [--bitrate <kbps>] [--no-abr] [--native-res|--res-mode <mode>]\n"
                  "                        [--audio|--no-audio] [--no-clipboard]\n"
                  "                        [--duration <seconds>] [--dump <file.bmp>]\n"
                  "       playfast session --loopback [--output <n>] [--codec auto|h264|hevc|av1]\n"
-                 "                        [--chroma 420|444|444-strict|--444] [--bitrate <kbps>] [--no-abr] [--native-res]\n"
+                 "                        [--chroma 420|444|444-strict|--444] [--bitrate <kbps>] [--no-abr] [--native-res|--res-mode <mode>]\n"
                  "                        [--audio|--no-audio] [--no-clipboard] ...\n");
 }
 
@@ -264,7 +265,7 @@ bool parse_args(int argc, char *argv[], Options &options)
             continue;
         }
         if (arg == "--native-res") {
-            options.native_resolution = true;
+            options.resolution_mode = "native";
             continue;
         }
         if (i + 1 >= argc) {
@@ -275,6 +276,8 @@ bool parse_args(int argc, char *argv[], Options &options)
         bool ok = true;
         if (arg == "--host") {
             options.host = value;
+        } else if (arg == "--res-mode") {
+            options.resolution_mode = pf::client::normalize_resolution_mode(value);
         } else if (arg == "--code") {
             options.access_code = value;
         } else if (arg == "--id") {
@@ -423,6 +426,20 @@ struct EmbedControlState {
     bool has_select_format = false;
     pf_codec select_format_codec = static_cast<pf_codec>(0);
     bool select_format_chroma_444 = false;
+    bool has_set_res_mode = false;
+    std::string set_res_mode;
+    bool has_set_bitrate = false;
+    uint32_t set_bitrate_kbps = 0;
+    bool set_bitrate_disable_abr = false;
+    bool has_set_display_mode = false;
+    uint32_t set_display_mode_w = 0;
+    uint32_t set_display_mode_h = 0;
+    uint32_t set_display_mode_hz = 0;
+    bool has_unlock_request = false;
+    bool unlock_parse_failed = false;
+    pf_unlock_kind unlock_kind = PF_UNLOCK_PASSWORD;
+    bool unlock_send_sas = false;
+    std::string unlock_secret;
     bool has_set_mute = false;
     bool mute_on = false;
     bool has_set_key_grab = false;
@@ -557,6 +574,83 @@ void start_embed_stdin_reader(const std::shared_ptr<EmbedControlState> &state)
                         state->select_format_codec = static_cast<pf_codec>(codec_val);
                         state->select_format_chroma_444 = chroma_val != 0;
                         state->has_select_format = true;
+                    }
+                } else if (line.rfind("SET_RES_MODE ", 0) == 0) {
+                    state->set_res_mode = pf::client::normalize_resolution_mode(line.substr(13));
+                    state->has_set_res_mode = true;
+                } else if (line.rfind("SET_BITRATE ", 0) == 0) {
+                    unsigned int kbps = 0;
+                    unsigned int fixed = 0;
+                    if (sscanf_s(line_buf.c_str() + 12, "%u %u", &kbps, &fixed) == 2 && fixed <= 1u) {
+                        state->set_bitrate_kbps = kbps;
+                        state->set_bitrate_disable_abr = (fixed != 0);
+                        state->has_set_bitrate = true;
+                    }
+                } else if (line.rfind("SET_DISPLAY_MODE ", 0) == 0) {
+                    unsigned int mw = 0;
+                    unsigned int mh = 0;
+                    unsigned int mhz = 0;
+                    if (sscanf_s(line_buf.c_str() + 17, "%u %u %u", &mw, &mh, &mhz) == 3 && ((mw == 0) == (mh == 0))) {
+                        state->set_display_mode_w = mw;
+                        state->set_display_mode_h = mh;
+                        state->set_display_mode_hz = mhz;
+                        state->has_set_display_mode = true;
+                    }
+                } else if (line == "UNLOCK" || line.rfind("UNLOCK ", 0) == 0) {
+                    // 格式：UNLOCK <kind:0|1> <send_sas:0|1> <hex_secret_or_dash>
+                    bool parsed_ok = false;
+                    if (line.size() > 7) {
+                        std::string_view rest = line.substr(7);
+                        const size_t sp1 = rest.find(' ');
+                        const size_t sp2 = (sp1 != std::string_view::npos) ? rest.find(' ', sp1 + 1) : std::string_view::npos;
+                        if (sp1 != std::string_view::npos && sp2 != std::string_view::npos) {
+                            const std::string_view kstr = rest.substr(0, sp1);
+                            const std::string_view sstr = rest.substr(sp1 + 1, sp2 - sp1 - 1);
+                            const std::string_view hex = rest.substr(sp2 + 1);
+                            const bool kind_ok = (kstr == "0" || kstr == "1");
+                            const bool sas_ok = (sstr == "0" || sstr == "1");
+                            if (kind_ok && sas_ok) {
+                                auto hex_val = [](char c) -> int {
+                                    if (c >= '0' && c <= '9') return c - '0';
+                                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                                    return -1;
+                                };
+                                std::string decoded;
+                                bool hex_ok = true;
+                                if (hex != "-") {
+                                    if ((hex.size() % 2) != 0 || (hex.size() / 2) > PF_MAX_UNLOCK_SECRET_BYTES) {
+                                        hex_ok = false;
+                                    } else {
+                                        decoded.reserve(hex.size() / 2);
+                                        for (size_t i = 0; i < hex.size(); i += 2) {
+                                            const int hi = hex_val(hex[i]);
+                                            const int lo = hex_val(hex[i + 1]);
+                                            if (hi < 0 || lo < 0) {
+                                                hex_ok = false;
+                                                break;
+                                            }
+                                            decoded.push_back(static_cast<char>((hi << 4) | lo));
+                                        }
+                                    }
+                                }
+                                if (hex_ok && (!decoded.empty() || sstr == "1")) {
+                                    if (!state->unlock_secret.empty()) {
+                                        SecureZeroMemory(state->unlock_secret.data(), state->unlock_secret.size());
+                                    }
+                                    state->unlock_kind = (kstr == "1") ? PF_UNLOCK_PIN : PF_UNLOCK_PASSWORD;
+                                    state->unlock_send_sas = (sstr == "1");
+                                    state->unlock_secret = std::move(decoded);
+                                    state->has_unlock_request = true;
+                                    parsed_ok = true;
+                                } else if (!decoded.empty()) {
+                                    SecureZeroMemory(decoded.data(), decoded.size());
+                                }
+                            }
+                        }
+                    }
+                    if (!parsed_ok) {
+                        state->unlock_parse_failed = true;
                     }
                 } else if (line == "SET_MUTE 1" || line == "SET_MUTE 0") {
                     state->mute_on = (line.back() == '1');
@@ -1918,21 +2012,48 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
     config.server_key = options.server_key.empty() ? nullptr : options.server_key.c_str();
     config.force_relay = options.force_relay ? 1u : 0u;
     config.disable_abr = options.disable_abr ? 1u : 0u;
-    if (!options.native_resolution && !IsIconic(hwnd)) {
-        RECT init_rc{};
-        if (GetClientRect(hwnd, &init_rc)) {
-            const LONG cw = init_rc.right - init_rc.left;
-            const LONG ch = init_rc.bottom - init_rc.top;
-            if (cw >= 64 && ch >= 64) {
-                config.view_width = static_cast<uint32_t>(cw);
-                config.view_height = static_cast<uint32_t>(ch);
+    std::string active_res_mode = pf::client::normalize_resolution_mode(options.resolution_mode);
+    uint32_t active_disp_phys_w = 0;
+    uint32_t active_disp_phys_h = 0;
+    if (active_res_mode != "native") {
+        uint32_t init_vw = 0;
+        uint32_t init_vh = 0;
+        if (!IsIconic(hwnd)) {
+            RECT init_rc{};
+            if (GetClientRect(hwnd, &init_rc)) {
+                const LONG cw = init_rc.right - init_rc.left;
+                const LONG ch = init_rc.bottom - init_rc.top;
+                if (cw >= 64 && ch >= 64) {
+                    init_vw = static_cast<uint32_t>(cw);
+                    init_vh = static_cast<uint32_t>(ch);
+                }
             }
         }
+        const auto target = pf::client::compute_effective_view_size(active_res_mode, init_vw, init_vh);
+        config.view_width = target.width;
+        config.view_height = target.height;
     }
+
+    const auto emit_ui_error = [&](pf_result err_code, const char *detail) {
+        if (!options.ui_session) {
+            return;
+        }
+        std::string text = (detail != nullptr && detail[0] != '\0')
+            ? std::string(detail)
+            : std::string(pf_result_string(err_code));
+        for (char &ch : text) {
+            if (ch == '\r' || ch == '\n') {
+                ch = ' ';
+            }
+        }
+        std::fprintf(stdout, "PF_ERROR %d %s\n", static_cast<int>(err_code), text.c_str());
+        std::fflush(stdout);
+    };
 
     pf_session *raw_session = nullptr;
     if (const pf_result result = pf_session_create(&config, &raw_session); result != PF_OK) {
         SDL_Log("pf_session_create failed: %s", pf_result_string(result));
+        emit_ui_error(result, pf_result_string(result));
         if (options.duration_s == 0 && !options.ui_session) {
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "playfast", pf_result_string(result), window.get());
         }
@@ -1947,30 +2068,33 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
     uint32_t last_sent_view_w = config.view_width;
     uint32_t last_sent_view_h = config.view_height;
     const auto sync_view_size = [&] {
-        if (options.native_resolution) {
-            return;
+        uint32_t vp_w = 0;
+        uint32_t vp_h = 0;
+        if (active_res_mode == "adaptive") {
+            if (!embedded && (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED) != 0) {
+                return;
+            }
+            if (IsIconic(hwnd)) {
+                return;
+            }
+            RECT rc{};
+            if (!GetClientRect(hwnd, &rc)) {
+                return;
+            }
+            const LONG cw = rc.right - rc.left;
+            const LONG ch = rc.bottom - rc.top;
+            if (cw < 64 || ch < 64) {
+                return;
+            }
+            vp_w = static_cast<uint32_t>(cw);
+            vp_h = static_cast<uint32_t>(ch);
         }
-        if (!embedded && (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED) != 0) {
-            return;
-        }
-        if (IsIconic(hwnd)) {
-            return;
-        }
-        RECT rc{};
-        if (!GetClientRect(hwnd, &rc)) {
-            return;
-        }
-        const LONG cw = rc.right - rc.left;
-        const LONG ch = rc.bottom - rc.top;
-        if (cw < 64 || ch < 64) {
-            return;
-        }
-        const auto vw = static_cast<uint32_t>(cw);
-        const auto vh = static_cast<uint32_t>(ch);
-        if (vw != last_sent_view_w || vh != last_sent_view_h) {
-            if (pf_session_set_view_size(session.get(), vw, vh) == PF_OK) {
-                last_sent_view_w = vw;
-                last_sent_view_h = vh;
+        const auto target = pf::client::compute_effective_view_size(active_res_mode, vp_w, vp_h, active_disp_phys_w,
+                                                                    active_disp_phys_h);
+        if (target.width != last_sent_view_w || target.height != last_sent_view_h) {
+            if (pf_session_set_view_size(session.get(), target.width, target.height) == PF_OK) {
+                last_sent_view_w = target.width;
+                last_sent_view_h = target.height;
             }
         }
     };
@@ -2055,12 +2179,19 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
     uint32_t last_reported_audio = UINT32_MAX;
     uint32_t last_reported_mute = UINT32_MAX;
     uint32_t last_reported_grab = UINT32_MAX;
+    uint32_t last_reported_target_kbps = UINT32_MAX;
+    uint32_t last_reported_abr_disabled = UINT32_MAX;
+    uint32_t last_display_modes_serial = 0;
+    uint32_t last_reported_locked = UINT32_MAX;
+    uint32_t last_reported_can_unlock = UINT32_MAX;
+    uint32_t last_unlock_result_serial = 0;
     bool has_reported_rtt = false;
     bool has_pipeline_ms = false;
     double last_pipeline_ms = 0.0;
     double latest_latency_ms = -1.0;
     bool toolbar_state_dirty = false;
     std::string last_displays_line;
+    std::string last_display_modes_line;
 
     const auto emit_toolbar_state = [&](const pf_session_stats &net, uint32_t eff_w, uint32_t eff_h, double lat_ms,
                                         double rtt_ms) {
@@ -2072,10 +2203,11 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         const uint32_t grab_on = sys_key_grabber.enabled() ? 1u : 0u;
         std::fprintf(stdout,
                      "PF_TOOLBAR res=%ux%u lat=%.1f rtt=%.1f codec=%u chroma444=%u mask=%u disp=%u disp_count=%u "
-                     "conn=%u audio=%u mute=%u grab=%u\n",
+                     "conn=%u audio=%u mute=%u grab=%u target_kbps=%u rx_kbps=%u abr_disabled=%u\n",
                      eff_w, eff_h, lat_ms, rtt_ms, static_cast<unsigned int>(net.negotiated_codec),
                      net.negotiated_chroma_444 != 0 ? 1u : 0u, net.common_format_mask, net.active_display_index,
-                     net.display_count, static_cast<unsigned int>(net.connection_mode), audio_on, mute_on, grab_on);
+                     net.display_count, static_cast<unsigned int>(net.connection_mode), audio_on, mute_on, grab_on,
+                     net.target_bitrate_kbps, net.rx_bitrate_kbps, net.abr_disabled != 0 ? 1u : 0u);
         std::fflush(stdout);
         last_reported_w = eff_w;
         last_reported_h = eff_h;
@@ -2088,14 +2220,13 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         last_reported_audio = audio_on;
         last_reported_mute = mute_on;
         last_reported_grab = grab_on;
+        last_reported_target_kbps = net.target_bitrate_kbps;
+        last_reported_abr_disabled = net.abr_disabled != 0 ? 1u : 0u;
         has_reported_rtt = rtt_ms >= 0.0;
         toolbar_state_dirty = false;
     };
 
     const auto emit_displays_if_changed = [&] {
-        if (!embedded) {
-            return;
-        }
         std::array<pf_display_info, PF_MAX_DISPLAYS> displays{};
         uint32_t count = 0;
         uint32_t active = 0;
@@ -2104,6 +2235,19 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             return;
         }
         const uint32_t shown = std::min<uint32_t>(count, PF_MAX_DISPLAYS);
+        for (uint32_t i = 0; i < shown; ++i) {
+            if (displays[i].index == active && displays[i].width > 0 && displays[i].height > 0) {
+                if (active_disp_phys_w != displays[i].width || active_disp_phys_h != displays[i].height) {
+                    active_disp_phys_w = displays[i].width;
+                    active_disp_phys_h = displays[i].height;
+                    sync_view_size();
+                }
+                break;
+            }
+        }
+        if (!embedded) {
+            return;
+        }
         if (last_synced_active_disp != active) {
             const bool switched = (last_synced_active_disp != UINT32_MAX);
             last_synced_active_disp = active;
@@ -2128,6 +2272,39 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         }
         if (line != last_displays_line) {
             last_displays_line = line;
+            std::fprintf(stdout, "%s\n", line.c_str());
+            std::fflush(stdout);
+        }
+    };
+
+    const auto emit_display_modes_if_changed = [&](uint32_t serial) {
+        if (!embedded || serial == 0 || serial == last_display_modes_serial) {
+            return;
+        }
+        std::array<pf_display_mode, PF_MAX_DISPLAY_MODES> modes{};
+        uint32_t count = 0;
+        uint32_t modified = 0;
+        uint32_t orig_w = 0;
+        uint32_t orig_h = 0;
+        if (pf_session_get_display_modes(session.get(), modes.data(), PF_MAX_DISPLAY_MODES, &count, &modified, &orig_w,
+                                         &orig_h)
+            != PF_OK) {
+            return;
+        }
+        last_display_modes_serial = serial;
+        const uint32_t shown = std::min<uint32_t>(count, PF_MAX_DISPLAY_MODES);
+        std::string line = "PF_DISPLAY_MODES " + std::to_string(modified != 0 ? 1u : 0u) + " " + std::to_string(orig_w)
+            + " " + std::to_string(orig_h) + " " + std::to_string(shown);
+        for (uint32_t i = 0; i < shown; ++i) {
+            line += " ";
+            line += std::to_string(modes[i].width);
+            line += ",";
+            line += std::to_string(modes[i].height);
+            line += ",";
+            line += std::to_string(modes[i].refresh_hz);
+        }
+        if (line != last_display_modes_line) {
+            last_display_modes_line = line;
             std::fprintf(stdout, "%s\n", line.c_str());
             std::fflush(stdout);
         }
@@ -2216,8 +2393,10 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         const pf_result result = pf_session_acquire_frame(session.get(), 4, &frame);
         const bool new_frame = result == PF_OK;
         if (result < 0) {
-            failure = std::string(pf_result_string(result)) + ": " + pf_session_last_error(session.get());
+            const char *last_err = pf_session_last_error(session.get());
+            failure = std::string(pf_result_string(result)) + ": " + (last_err != nullptr ? last_err : "");
             SDL_Log("session failed: %s", failure.c_str());
+            emit_ui_error(result, last_err);
             exit_code = options.ui_session ? pf::session_exit::failure(result) : 1;
             running = false;
             return;
@@ -2315,6 +2494,20 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             bool apply_select_format = false;
             pf_codec select_fmt_codec = static_cast<pf_codec>(0);
             bool select_fmt_chroma444 = false;
+            bool apply_set_res_mode = false;
+            std::string next_res_mode;
+            bool apply_set_bitrate = false;
+            uint32_t next_bitrate_kbps = 0;
+            bool next_bitrate_disable_abr = false;
+            bool apply_set_display_mode = false;
+            uint32_t next_dm_w = 0;
+            uint32_t next_dm_h = 0;
+            uint32_t next_dm_hz = 0;
+            bool apply_unlock = false;
+            bool report_unlock_parse_failed = false;
+            pf_unlock_kind next_unlock_kind = PF_UNLOCK_PASSWORD;
+            bool next_unlock_sas = false;
+            std::string next_unlock_secret;
             bool apply_set_mute = false;
             bool next_mute = false;
             bool apply_set_key_grab = false;
@@ -2353,6 +2546,36 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                     select_fmt_codec = embed_control->select_format_codec;
                     select_fmt_chroma444 = embed_control->select_format_chroma_444;
                     embed_control->has_select_format = false;
+                }
+                if (embed_control->has_set_res_mode) {
+                    apply_set_res_mode = true;
+                    next_res_mode = embed_control->set_res_mode;
+                    embed_control->has_set_res_mode = false;
+                }
+                if (embed_control->has_set_bitrate) {
+                    apply_set_bitrate = true;
+                    next_bitrate_kbps = embed_control->set_bitrate_kbps;
+                    next_bitrate_disable_abr = embed_control->set_bitrate_disable_abr;
+                    embed_control->has_set_bitrate = false;
+                }
+                if (embed_control->has_set_display_mode) {
+                    apply_set_display_mode = true;
+                    next_dm_w = embed_control->set_display_mode_w;
+                    next_dm_h = embed_control->set_display_mode_h;
+                    next_dm_hz = embed_control->set_display_mode_hz;
+                    embed_control->has_set_display_mode = false;
+                }
+                if (embed_control->has_unlock_request) {
+                    apply_unlock = true;
+                    next_unlock_kind = embed_control->unlock_kind;
+                    next_unlock_sas = embed_control->unlock_send_sas;
+                    next_unlock_secret = std::move(embed_control->unlock_secret);
+                    embed_control->unlock_secret.clear();
+                    embed_control->has_unlock_request = false;
+                }
+                if (embed_control->unlock_parse_failed) {
+                    report_unlock_parse_failed = true;
+                    embed_control->unlock_parse_failed = false;
                 }
                 if (embed_control->has_set_mute) {
                     apply_set_mute = true;
@@ -2433,6 +2656,53 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                 } else {
                     SDL_Log("select_format(%s%s) rejected: %s", codec_label(select_fmt_codec),
                             select_fmt_chroma444 ? " 4:4:4" : "", pf_result_string(fr));
+                }
+            }
+            if (apply_set_res_mode) {
+                active_res_mode = pf::client::normalize_resolution_mode(next_res_mode);
+                sync_view_size();
+                toolbar_state_dirty = true;
+            }
+            if (apply_set_bitrate) {
+                const pf_result br =
+                    pf_session_set_bitrate(session.get(), next_bitrate_kbps, next_bitrate_disable_abr ? 1u : 0u);
+                if (br == PF_OK) {
+                    toolbar_state_dirty = true;
+                    SDL_Log("requesting remote bitrate %u kbps (abr=%s)", next_bitrate_kbps,
+                            next_bitrate_disable_abr ? "fixed" : "auto");
+                } else {
+                    SDL_Log("set_bitrate(%u kbps, abr=%s) rejected: %s", next_bitrate_kbps,
+                            next_bitrate_disable_abr ? "fixed" : "auto", pf_result_string(br));
+                }
+            }
+            if (apply_set_display_mode) {
+                const pf_result dr = pf_session_set_display_mode(session.get(), next_dm_w, next_dm_h, next_dm_hz);
+                if (dr == PF_OK) {
+                    SDL_Log("requesting remote physical display mode %ux%u@%uHz", next_dm_w, next_dm_h, next_dm_hz);
+                } else {
+                    SDL_Log("set_display_mode(%ux%u@%uHz) rejected: %s", next_dm_w, next_dm_h, next_dm_hz,
+                            pf_result_string(dr));
+                }
+            }
+            if (report_unlock_parse_failed) {
+                SDL_Log("unlock_remote rejected: invalid UNLOCK stdin arguments");
+                std::fprintf(stdout, "PF_UNLOCK_RESULT status=%u\n",
+                             static_cast<unsigned int>(PF_UNLOCK_STATUS_FAILED));
+                std::fflush(stdout);
+            }
+            if (apply_unlock) {
+                const pf_result ur =
+                    pf_session_unlock_remote(session.get(), next_unlock_kind, next_unlock_secret.data(),
+                                             next_unlock_secret.size(), next_unlock_sas ? 1u : 0u);
+                if (!next_unlock_secret.empty()) {
+                    SecureZeroMemory(next_unlock_secret.data(), next_unlock_secret.size());
+                    next_unlock_secret.clear();
+                }
+                if (ur != PF_OK) {
+                    SDL_Log("unlock_remote rejected: %s", pf_result_string(ur));
+                    std::fprintf(stdout, "PF_UNLOCK_RESULT status=%u\n",
+                                 static_cast<unsigned int>(PF_UNLOCK_STATUS_FAILED));
+                    std::fflush(stdout);
                 }
             }
             if (apply_set_mute) {
@@ -2720,6 +2990,19 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                 }
             }
             emit_displays_if_changed();
+            emit_display_modes_if_changed(net.display_modes_serial);
+            if (embedded && (net.remote_locked != last_reported_locked || net.remote_can_unlock != last_reported_can_unlock)) {
+                last_reported_locked = net.remote_locked;
+                last_reported_can_unlock = net.remote_can_unlock;
+                std::fprintf(stdout, "PF_LOCK_STATE locked=%u can_unlock=%u\n",
+                             net.remote_locked != 0 ? 1u : 0u, net.remote_can_unlock != 0 ? 1u : 0u);
+                std::fflush(stdout);
+            }
+            if (embedded && net.unlock_result_serial != 0 && net.unlock_result_serial != last_unlock_result_serial) {
+                last_unlock_result_serial = net.unlock_result_serial;
+                std::fprintf(stdout, "PF_UNLOCK_RESULT status=%u\n", net.unlock_result_status);
+                std::fflush(stdout);
+            }
 
             const double rtt_ms = net.rtt_us >= 0 ? static_cast<double>(net.rtt_us) / 1000.0 : -1.0;
             if (latest_latency_ms < 0.0 && rtt_ms >= 0.0) {
@@ -2820,6 +3103,8 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                         || cur_audio_on != last_reported_audio
                         || cur_mute_on != last_reported_mute
                         || cur_grab_on != last_reported_grab
+                        || net.target_bitrate_kbps != last_reported_target_kbps
+                        || (net.abr_disabled != 0 ? 1u : 0u) != last_reported_abr_disabled
                         || (rtt_ms >= 0.0 && !has_reported_rtt);
                     if (fields_changed && (net.connected != 0 || net.negotiated_codec != 0 || current_frame_w > 0)) {
                         emit_toolbar_state(net, current_frame_w, current_frame_h, latest_latency_ms, rtt_ms);

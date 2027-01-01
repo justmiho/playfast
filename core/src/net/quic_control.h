@@ -60,6 +60,8 @@ struct QuicClientConfig {
     std::function<void(const DisplayListMsg &msg)> on_display_list;
     std::function<void(const StreamCapabilitiesMsg &msg)> on_stream_capabilities;
     std::function<void(const DisplayModesMsg &msg)> on_display_modes;
+    std::function<void(const LockStateMsg &msg)> on_lock_state;
+    std::function<void(const UnlockResultMsg &msg)> on_unlock_result;
     std::function<void(std::vector<uint8_t> payload)> on_agent_message;
 };
 
@@ -116,6 +118,7 @@ public:
     bool send_set_view_size(const SetViewSizeMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_set_bitrate(const SetBitrateMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_set_display_mode(const SetDisplayModeMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
+    bool send_unlock_request(const UnlockRequestMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_agent_message(const uint8_t *payload, size_t len, uint64_t now_ns, const SendDatagramFn &send);
     bool has_pending_tx() const;
 
@@ -170,6 +173,7 @@ struct QuicHostCallbacks {
     std::function<void(const SetViewSizeMsg &msg)> on_set_view_size;
     std::function<void(const SetBitrateMsg &msg)> on_set_bitrate;
     std::function<void(const SetDisplayModeMsg &msg)> on_set_display_mode;
+    std::function<void(UnlockRequestMsg &&msg)> on_unlock_request;
     std::function<void(std::vector<uint8_t> payload)> on_agent_message;
 };
 
@@ -204,6 +208,8 @@ public:
     bool send_clipboard(const ClipboardMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_display_list(const DisplayListMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_display_modes(const DisplayModesMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
+    bool send_lock_state(const LockStateMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
+    bool send_unlock_result(const UnlockResultMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_stream_capabilities(const StreamCapabilitiesMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_agent_message(const uint8_t *payload, size_t len, uint64_t now_ns, const SendDatagramFn &send);
     bool has_pending_tx() const;

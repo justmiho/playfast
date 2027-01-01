@@ -13,7 +13,10 @@
 #endif
 #include <windows.h>
 
+#include "playfast/core.h"
+
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace pf::win {
@@ -50,6 +53,24 @@ bool is_foreground_uipi_blocked();
 
 // 远程会话连入或桌面暂不可访问时唤醒息屏显示器，并在无密码保护的屏保桌面（Screen-saver）下自动退出屏保。
 void wake_display_for_remote_session();
+
+// 查询当前交互会话是否处于真正的 Windows 锁屏态（WTS_SESSIONSTATE_LOCK，严格区分于 UAC 提权弹窗与普通桌面）。
+bool is_current_session_locked();
+
+// 通过系统 sas.dll 发送 Ctrl+Alt+Del（SAS），仅 SYSTEM 服务权限下生效。
+bool send_sas_to_session();
+
+struct LockScreenUnlockOutcome {
+    pf_unlock_status status = PF_UNLOCK_STATUS_FAILED;
+    std::string detail;
+};
+
+// 在独立锁屏上下文中执行一次性安全解锁：
+//   - 二次校验当前确为锁屏态，否则立即拒绝并擦除 secret_utf8；
+//   - 使用 SendInput(KEYEVENTF_UNICODE) 注入字符（免疫 CapsLock / 输入法 / 键盘布局，不污染剪贴板）；
+//   - 无论成功或失败，返回前必将 secret_utf8 与临时 UTF-16 缓冲清零。
+LockScreenUnlockOutcome perform_lock_screen_unlock(pf_unlock_kind kind, std::string &secret_utf8, bool send_sas,
+                                                   const std::function<bool()> &should_cancel = {});
 
 // 远程会话活跃期在持久线程（如采集线程）保持显示器常亮并阻止系统进入息屏或屏保；析构或 release() 时恢复默认策略。
 class DisplayAwakeGuard {

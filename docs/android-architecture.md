@@ -216,18 +216,20 @@ playfast/
 |---|---|---|
 | 首页 — 本机被控卡片 | `HomePage.qml` | 由 `supportsHostRole=false` 隐藏 |
 | 首页 — 远控伙伴设备（控制码/IP直连/配对码显隐） | `HomePage.qml` | 已对齐（统一术语与视觉） |
-| 首页 — 我的设备（平台图标/上次连接/改码/删除二次确认） | `HomePage.qml` | 已对齐（含 `PlatformGlyphIcon` 与删除确认弹窗） |
-| 设置 — `显示`（跟随系统 / 浅色 / 深色 + 预览卡） | `SettingsPage.qml` | 已对齐（全屏自适应多 Tab 设置页） |
+| 首页 — 我的设备（平台图标/上次连接/改码/本地加密远程解锁密码/删除二次确认） | `HomePage.qml` | 已对齐（含 Keystore 加密远程解锁弹窗与 `PlatformGlyphIcon`） |
+| 设置 — `显示`（跟随系统 / 浅色 / 深色 + 预览卡 + 默认远程分辨率模式 + 默认码率 ABR/固定/滑块） | `SettingsPage.qml` | 已对齐（全屏自适应多 Tab 设置页） |
 | 设置 — `控制`（默认触控模式/默认静音/手势说明） | `SettingsPage.qml` | 按 `isTouchDevice=true` 适配 |
 | 设置 — `网络`（中继地址/KEY 眼睛切换/清空保存/强制中继） | `SettingsPage.qml` | 已对齐 |
-| 设置 — `AI 助手`（协议预设/URL/模型/密钥/ASR/截图质量/叠加开关） | `AgentSettingsPanel.qml` | 已对齐（隐藏 `supportsLocalAiPackages`） |
+| 设置 — `AI 助手`（多渠道模型池/拉取 `/models`/快慢异构双脑与思考档位/持久经验手册开关与清空/ASR/截图质量/叠加开关/桌面全局 AI 悬浮条本机↔远端自动切换） | `AgentSettingsPanel.qml` | 已对齐（Keystore 按渠道加密密钥，隐藏 `supportsLocalAiPackages` 与桌面本机悬浮条/全局热键 `Ctrl+Alt+Space`） |
 | 设置 — `系统服务` | `SettingsPage.qml` | 由 `supportsWindowsService=false` 隐藏 |
 | 设置 — `关于`（图标字标/版本/手动检查更新/多源切换/硬解组件/安全传输/开源许可） | `SettingsPage.qml` | 已对齐（`AppUpdateManager.kt` + `FileProvider` SHA-256 校验安装） |
 | 会话 — 延迟三色圆点（`<30ms`/`<80ms`/`>=80ms`） | `RemoteToolbar.qml` | 已对齐 |
+| 会话 — 分辨率热切（原生物理/自适应/上限档位 + 远端系统物理分辨率切换与断连自动恢复） | `RemoteToolbar.qml` | 已对齐（悬浮菜单内联分辨率面板） |
+| 会话 — 码率热切（ABR 自适应上限 / 固定码率 + 画质预设 + 2~100 Mbps 滑块，零 IDR 生效） | `RemoteToolbar.qml` | 已对齐（悬浮菜单内联码率面板） |
 | 会话 — 连接方式热切（`P2P直连` ↔ `强制中继` / `切回直连`） | `RemoteToolbar.qml` | 已对齐（含 `PF_ERR_BUSY` 重试切换） |
 | 会话 — 多屏切换（含 `主屏` 标记）& 硬解格式切换 | `RemoteToolbar.qml` | 已对齐 |
 | 会话 — `1:1` 像素缩放切换 | `RemoteToolbar.qml` | 已对齐 |
 | 会话 — 断开连接二次确认弹窗 | `CloseRemoteDialog.qml` | 已对齐（右上角 `✕` 与系统返回键均触发） |
-| AI — 悬浮球/胶囊、任务历史、叠加开关与会话内模型设置 | `AgentFloatingWindow.qml` | 已对齐（零常驻遮挡 + C3 灵动毛玻璃 + AI 球长按说话/短按单行胶囊 + 底部点击穿透羽化字幕） |
+| AI — 悬浮球/胶囊、快慢脑切换、经验自学习一键撤销轻提示、任务历史与会话内模型设置 | `AgentFloatingWindow.qml` | 已对齐（零常驻遮挡 + C3 灵动毛玻璃 + AI 球长按说话/短按单行胶囊 + 经验撤销胶囊 + 底部点击穿透羽化字幕） |
 | 会话 — 悬浮圆角毛玻璃菜单（C3 原地舒展 + C1 `2×4` 网格） | `RemoteToolbar.qml` | 已对齐（顶部无框状态自动淡出、按需悬浮键盘修饰条、零遮挡任务栏与窗口控制区） |
 | AI — 完整任务历史弹窗（清空已完成/停止/重跑） | `AgentHistoryWindow.qml` | 已对齐（`AgentHistoryDialog`） |

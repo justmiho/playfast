@@ -2,6 +2,7 @@
 
 #include "AgentController.h"
 #include "DeviceHistory.h"
+#include "LocalAgentBridge.h"
 #include "PackageManager.h"
 
 #include <QList>
@@ -53,6 +54,26 @@ class SessionLauncher : public QObject
     Q_PROPERTY(int remotePhysicalWidth READ remotePhysicalWidth NOTIFY remoteDisplaysChanged)
     Q_PROPERTY(int remotePhysicalHeight READ remotePhysicalHeight NOTIFY remoteDisplaysChanged)
     Q_PROPERTY(QString remoteResolutionText READ remoteResolutionText NOTIFY remoteTelemetryChanged)
+    Q_PROPERTY(QString remoteResolutionMode READ remoteResolutionMode NOTIFY remoteStreamConfigChanged)
+    Q_PROPERTY(QString remoteBitrateMode READ remoteBitrateMode NOTIFY remoteStreamConfigChanged)
+    Q_PROPERTY(int remoteBitrateKbps READ remoteBitrateKbps NOTIFY remoteStreamConfigChanged)
+    Q_PROPERTY(int remoteTargetBitrateKbps READ remoteTargetBitrateKbps NOTIFY remoteTelemetryChanged)
+    Q_PROPERTY(int remoteRxBitrateKbps READ remoteRxBitrateKbps NOTIFY remoteTelemetryChanged)
+    Q_PROPERTY(QVariantList remoteDisplayModes READ remoteDisplayModes NOTIFY remoteDisplayModesChanged)
+    Q_PROPERTY(bool remoteDisplayModeModified READ remoteDisplayModeModified NOTIFY remoteDisplayModesChanged)
+    Q_PROPERTY(int remoteOriginalPhysicalWidth READ remoteOriginalPhysicalWidth NOTIFY remoteDisplayModesChanged)
+    Q_PROPERTY(int remoteOriginalPhysicalHeight READ remoteOriginalPhysicalHeight NOTIFY remoteDisplayModesChanged)
+    Q_PROPERTY(bool remoteLocked READ remoteLocked NOTIFY remoteUnlockChanged)
+    Q_PROPERTY(bool remoteCanUnlock READ remoteCanUnlock NOTIFY remoteUnlockChanged)
+    Q_PROPERTY(bool remoteHasUnlockSecret READ remoteHasUnlockSecret NOTIFY remoteUnlockChanged)
+    Q_PROPERTY(bool remoteAutoUnlockEnabled READ remoteAutoUnlockEnabled NOTIFY remoteUnlockChanged)
+    Q_PROPERTY(QString remoteUnlockKind READ remoteUnlockKind NOTIFY remoteUnlockChanged)
+    Q_PROPERTY(bool remoteUnlockBusy READ remoteUnlockBusy NOTIFY remoteUnlockChanged)
+    Q_PROPERTY(QString remoteUnlockStatusText READ remoteUnlockStatusText NOTIFY remoteUnlockChanged)
+    Q_PROPERTY(bool remoteUnlockError READ remoteUnlockError NOTIFY remoteUnlockChanged)
+    Q_PROPERTY(QString remoteSessionDeviceId READ remoteSessionDeviceId NOTIFY remoteSessionChanged)
+    Q_PROPERTY(int localScreenPhysicalWidth READ localScreenPhysicalWidth NOTIFY hostWindowChanged)
+    Q_PROPERTY(int localScreenPhysicalHeight READ localScreenPhysicalHeight NOTIFY hostWindowChanged)
     Q_PROPERTY(double remoteLatencyMs READ remoteLatencyMs NOTIFY remoteTelemetryChanged)
     Q_PROPERTY(double remoteRttMs READ remoteRttMs NOTIFY remoteTelemetryChanged)
     Q_PROPERTY(QString remoteLatencyText READ remoteLatencyText NOTIFY remoteTelemetryChanged)
@@ -98,6 +119,9 @@ class SessionLauncher : public QObject
     Q_PROPERTY(bool shareClipboard READ shareClipboard WRITE setShareClipboard NOTIFY hostConfigChanged)
     Q_PROPERTY(bool localInputPreempt READ localInputPreempt WRITE setLocalInputPreempt NOTIFY hostConfigChanged)
     Q_PROPERTY(bool grabSystemKeysByDefault READ grabSystemKeysByDefault WRITE setGrabSystemKeysByDefault NOTIFY sessionOptionsChanged)
+    Q_PROPERTY(QString defaultResolutionMode READ defaultResolutionMode WRITE setDefaultResolutionMode NOTIFY sessionOptionsChanged)
+    Q_PROPERTY(QString defaultBitrateMode READ defaultBitrateMode WRITE setDefaultBitrateMode NOTIFY sessionOptionsChanged)
+    Q_PROPERTY(int defaultBitrateKbps READ defaultBitrateKbps WRITE setDefaultBitrateKbps NOTIFY sessionOptionsChanged)
     Q_PROPERTY(bool preferChroma444 READ preferChroma444 WRITE setPreferChroma444 NOTIFY sessionOptionsChanged)
     Q_PROPERTY(bool forceRelay READ forceRelay WRITE setForceRelay NOTIFY sessionOptionsChanged)
     Q_PROPERTY(QString serverAddress READ serverAddress NOTIFY serverConfigChanged)
@@ -121,7 +145,15 @@ class SessionLauncher : public QObject
     Q_PROPERTY(QString serviceActionMessage READ serviceActionMessage NOTIFY serviceStateChanged)
     Q_PROPERTY(bool serviceOnboardingVisible READ serviceOnboardingVisible NOTIFY serviceStateChanged)
     Q_PROPERTY(bool agentSupported READ agentSupported CONSTANT)
-    Q_PROPERTY(QObject *agent READ agent CONSTANT)
+    Q_PROPERTY(QObject *agent READ agent NOTIFY activeAgentChanged)
+    Q_PROPERTY(bool agentBarEnabled READ agentBarEnabled WRITE setAgentBarEnabled NOTIFY activeAgentChanged)
+    Q_PROPERTY(bool agentInRemoteMode READ agentInRemoteMode NOTIFY activeAgentChanged)
+    Q_PROPERTY(QString activeAgentTargetLabel READ activeAgentTargetLabel NOTIFY activeAgentChanged)
+    Q_PROPERTY(QRect localAgentOverlayRect READ localAgentOverlayRect NOTIFY localAgentOverlayRectChanged)
+    Q_PROPERTY(QString agentHotkeyLabel READ agentHotkeyLabel CONSTANT)
+    Q_PROPERTY(bool agentBarHasCustomPos READ agentBarHasCustomPos NOTIFY agentBarPosChanged)
+    Q_PROPERTY(int agentBarPosX READ agentBarPosX NOTIFY agentBarPosChanged)
+    Q_PROPERTY(int agentBarPosY READ agentBarPosY NOTIFY agentBarPosChanged)
     Q_PROPERTY(QObject *packages READ packages CONSTANT)
 
 public:
@@ -154,6 +186,26 @@ public:
         return m_remotePhysicalHeight > 0 ? m_remotePhysicalHeight : m_remoteVideoHeight;
     }
     QString remoteResolutionText() const;
+    QString remoteResolutionMode() const { return m_remoteResolutionMode; }
+    QString remoteBitrateMode() const { return m_remoteBitrateMode; }
+    int remoteBitrateKbps() const { return m_remoteBitrateKbps; }
+    int remoteTargetBitrateKbps() const { return m_remoteTargetBitrateKbps; }
+    int remoteRxBitrateKbps() const { return m_remoteRxBitrateKbps; }
+    QVariantList remoteDisplayModes() const { return m_remoteDisplayModes; }
+    bool remoteDisplayModeModified() const { return m_remoteDisplayModeModified; }
+    int remoteOriginalPhysicalWidth() const { return m_remoteOriginalPhysicalWidth; }
+    int remoteOriginalPhysicalHeight() const { return m_remoteOriginalPhysicalHeight; }
+    bool remoteLocked() const { return m_remoteLocked; }
+    bool remoteCanUnlock() const { return m_remoteCanUnlock; }
+    bool remoteHasUnlockSecret() const;
+    bool remoteAutoUnlockEnabled() const;
+    QString remoteUnlockKind() const;
+    bool remoteUnlockBusy() const { return m_remoteUnlockBusy; }
+    QString remoteUnlockStatusText() const { return m_remoteUnlockStatusText; }
+    bool remoteUnlockError() const { return m_remoteUnlockError; }
+    QString remoteSessionDeviceId() const { return m_remoteSessionDeviceId; }
+    int localScreenPhysicalWidth() const;
+    int localScreenPhysicalHeight() const;
     double remoteLatencyMs() const { return m_remoteLatencyMs; }
     double remoteRttMs() const { return m_remoteRttMs; }
     QString remoteLatencyText() const;
@@ -210,6 +262,15 @@ public:
     bool grabSystemKeysByDefault() const { return m_grabSystemKeysByDefault; }
     void setGrabSystemKeysByDefault(bool grab);
 
+    QString defaultResolutionMode() const { return m_defaultResolutionMode; }
+    void setDefaultResolutionMode(const QString &mode);
+
+    QString defaultBitrateMode() const { return m_defaultBitrateMode; }
+    void setDefaultBitrateMode(const QString &mode);
+
+    int defaultBitrateKbps() const { return m_defaultBitrateKbps; }
+    void setDefaultBitrateKbps(int kbps);
+
     bool preferChroma444() const { return m_preferChroma444; }
     void setPreferChroma444(bool prefer);
 
@@ -238,7 +299,16 @@ public:
     QString serviceActionMessage() const { return m_serviceActionMessage; }
     bool serviceOnboardingVisible() const;
     bool agentSupported() const;
-    QObject *agent() const { return m_agent; }
+    QObject *agent() const;
+    bool agentBarEnabled() const { return m_agentBarEnabled; }
+    Q_INVOKABLE void setAgentBarEnabled(bool enabled);
+    bool agentInRemoteMode() const;
+    QString activeAgentTargetLabel() const;
+    QRect localAgentOverlayRect() const;
+    QString agentHotkeyLabel() const { return QStringLiteral("Ctrl+Alt+Space"); }
+    bool agentBarHasCustomPos() const { return m_agentBarHasCustomPos; }
+    int agentBarPosX() const { return m_agentBarPosX; }
+    int agentBarPosY() const { return m_agentBarPosY; }
     QObject *packages() const { return m_packages; }
 
     Q_INVOKABLE void connectTo(const QString &host, const QString &accessCode);
@@ -249,6 +319,17 @@ public:
     Q_INVOKABLE void closeRemoteSession();
     Q_INVOKABLE void selectRemoteDisplay(int displayIndex);
     Q_INVOKABLE void selectRemoteFormat(int codec, bool chroma444);
+    Q_INVOKABLE void setRemoteResolutionMode(const QString &mode);
+    Q_INVOKABLE void setRemoteDisplayMode(int width, int height, int refreshHz = 0);
+    Q_INVOKABLE void restoreRemoteDisplayMode();
+    Q_INVOKABLE void setRemoteBitrate(int bitrateKbps, bool fixedMode);
+    Q_INVOKABLE bool saveDeviceUnlockCredential(const QString &deviceId, const QString &plainSecret,
+                                                const QString &unlockKind, bool autoUnlock);
+    Q_INVOKABLE bool clearDeviceUnlockCredential(const QString &deviceId);
+    Q_INVOKABLE void unlockRemoteNow(bool sendSas = false);
+    Q_INVOKABLE bool unlockRemoteWithSecret(const QString &plainSecret, const QString &unlockKind,
+                                            bool saveToDevice, bool autoUnlock, bool sendSas = false);
+    Q_INVOKABLE void sendRemoteCtrlAltDel();
     // 当前为 P2P 直连时，断开并以 --force-relay 重新连接同一设备（仅对本次会话生效，不修改全局设置）。
     Q_INVOKABLE void forceRemoteRelay();
     // 仅当本次会话是从 P2P 直连切到中继时，允许断开并切回 P2P 直连。
@@ -281,15 +362,30 @@ public:
     Q_INVOKABLE void dismissServiceOnboarding();
     Q_INVOKABLE void refreshServiceState();
     Q_INVOKABLE void setWindowHiddenInTray(bool hidden);
+    Q_INVOKABLE void setWindowMinimized(bool minimized);
+    Q_INVOKABLE void toggleAgentBar();
+    Q_INVOKABLE void setWindowCaptureExcluded(QWindow *window, bool excluded);
+    Q_INVOKABLE void rememberPreviousForegroundWindow();
+    Q_INVOKABLE void restorePreviousForegroundWindow();
+    Q_INVOKABLE void saveAgentBarPosition(int pillX, int pillY);
+    Q_INVOKABLE void resetAgentBarPosition();
+    Q_INVOKABLE QRect screenBoundsForPoint(int x, int y) const;
+    Q_INVOKABLE QPoint clampAgentBarPosition(int pillX, int pillY, int barWidth, int barHeight) const;
 
 signals:
     void hostWindowChanged();
+    void activeAgentChanged();
+    void localAgentOverlayRectChanged();
+    void agentBarPosChanged();
     void recentDevicesChanged();
     void sessionAuthenticated(const QString &deviceId);
     void activeSessionsChanged();
     void remoteSessionChanged();
     void remoteTelemetryChanged();
     void remoteDisplaysChanged();
+    void remoteDisplayModesChanged();
+    void remoteStreamConfigChanged();
+    void remoteUnlockChanged();
     void remoteFormatChanged();
     void remoteConnectionChanged();
     void remoteSessionStarted();
@@ -318,7 +414,11 @@ private:
 
     DeviceHistory m_history;
     AgentController *m_agent = nullptr;
+    AgentController *m_localAgent = nullptr;
+    LocalAgentBridge *m_localAgentBridge = nullptr;
     PackageManager *m_packages = nullptr;
+    void syncUnifiedAgentState();
+    void syncMainWindowCaptureExclusion();
     void startSession(const QString &target, const QString &code, const QString &fingerprint,
                       bool ignoreSavedFormat = false, PathOverride pathOverride = PathOverride::Default,
                       int busyRetriesLeft = 0);
@@ -328,8 +428,14 @@ private:
     void clearActiveSessionState(bool emitClosed);
     void sendEmbeddedCommand(const QByteArray &line);
     void sendEmbeddedRect();
+    void applySessionBitrateOnly(int clampedKbps, bool fixedMode);
     void syncEmbeddedVisibility();
     void parseRemoteDisplaysLine(const QByteArray &payload);
+    void parseRemoteDisplayModesLine(const QByteArray &payload);
+    void parseRemoteLockStateLine(const QByteArray &payload);
+    void parseRemoteUnlockResultLine(const QByteArray &payload);
+    void sendUnlockPayload(const QString &plainSecret, const QString &unlockKind, bool sendSas);
+    void maybeAutoUnlockRemote();
     void parseRemoteToolbarLine(const QByteArray &payload);
     void rebuildAvailableFormats();
     void applyOneToOneWindowGeometry(qreal topChromeHeight, qreal sideInset, qreal bottomInset);
@@ -362,6 +468,9 @@ private:
     bool m_shareClipboard = true;
     bool m_localInputPreempt = false;
     bool m_grabSystemKeysByDefault = true;
+    QString m_defaultResolutionMode = QStringLiteral("native");
+    QString m_defaultBitrateMode = QStringLiteral("auto");
+    int m_defaultBitrateKbps = 20000;
     bool m_preferChroma444 = false;
     bool m_forceRelay = false;
     QString m_serverAddress;
@@ -392,6 +501,7 @@ private:
     QList<QProcess *> m_sessionProcesses;
 
     QPointer<QQuickWindow> m_hostWindow;
+    QPointer<QScreen> m_trackedScreen;
     QProcess *m_activeSessionProcess = nullptr;
     std::shared_ptr<bool> m_activeSessionUserClosed;
     bool m_activeSessionEmbedded = false;
@@ -418,6 +528,21 @@ private:
     int m_remoteVideoHeight = 0;
     int m_remotePhysicalWidth = 0;
     int m_remotePhysicalHeight = 0;
+    QString m_remoteResolutionMode = QStringLiteral("native");
+    QString m_remoteBitrateMode = QStringLiteral("auto");
+    int m_remoteBitrateKbps = 20000;
+    int m_remoteTargetBitrateKbps = 0;
+    int m_remoteRxBitrateKbps = 0;
+    QVariantList m_remoteDisplayModes;
+    bool m_remoteDisplayModeModified = false;
+    int m_remoteOriginalPhysicalWidth = 0;
+    int m_remoteOriginalPhysicalHeight = 0;
+    bool m_remoteLocked = false;
+    bool m_remoteCanUnlock = false;
+    bool m_remoteUnlockBusy = false;
+    bool m_remoteUnlockError = false;
+    bool m_autoUnlockAttemptedForLockCycle = false;
+    QString m_remoteUnlockStatusText;
     double m_remoteLatencyMs = -1.0;
     double m_remoteRttMs = -1.0;
     QVariantList m_remoteDisplays;
@@ -442,7 +567,17 @@ private:
     quint64 m_sessionGeneration = 0;
 
     QTimer *m_servicePollTimer = nullptr;
+    QTimer *m_remoteUnlockTimeoutTimer = nullptr;
     bool m_windowHiddenInTray = false;
+    bool m_windowMinimized = false;
+    bool m_agentBarEnabled = false;
+    bool m_agentBarHasCustomPos = false;
+    int m_agentBarPosX = 0;
+    int m_agentBarPosY = 0;
+    bool m_lastAgentInRemoteMode = false;
+    bool m_localAgentConnected = false;
+    bool m_hostWindowExcludedApplied = false;
+    quintptr m_prevExternalForegroundHwnd = 0;
     std::shared_ptr<std::atomic<bool>> m_alive;
     std::shared_ptr<std::mutex> m_postMutex;
 #if defined(PF_HAS_WIN_SERVICE)

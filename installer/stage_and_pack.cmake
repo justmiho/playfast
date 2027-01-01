@@ -81,16 +81,18 @@ if(EXISTS "${STAGE_DIR}/playfast_ui.dll")
     endif()
 endif()
 
-# 3.5. 随主包内置轻量 MiniSkydive 桥接与外部拓展插件目录（与宿主管道协议版本严格同步，AI Core 数据包按需单独下载）
+# 3.5. 随主包内置轻量 MiniSkydive 桥接、OS 抽象后端与外部拓展插件目录（与宿主管道协议版本严格同步，AI Core 数据包按需单独下载）
 if(DEFINED SOURCE_ROOT AND EXISTS "${SOURCE_ROOT}/integrations/miniskydive/host_bridge.py")
     file(MAKE_DIRECTORY "${STAGE_DIR}/bridge")
     file(COPY "${SOURCE_ROOT}/integrations/miniskydive/host_bridge.py" DESTINATION "${STAGE_DIR}/bridge")
-    if(EXISTS "${SOURCE_ROOT}/integrations/miniskydive/plugins")
-        file(COPY "${SOURCE_ROOT}/integrations/miniskydive/plugins"
-             DESTINATION "${STAGE_DIR}/bridge"
-             PATTERN "__pycache__" EXCLUDE
-             PATTERN "*.pyc" EXCLUDE)
-    endif()
+    foreach(_pf_bridge_pkg os_backend plugins)
+        if(EXISTS "${SOURCE_ROOT}/integrations/miniskydive/${_pf_bridge_pkg}")
+            file(COPY "${SOURCE_ROOT}/integrations/miniskydive/${_pf_bridge_pkg}"
+                 DESTINATION "${STAGE_DIR}/bridge"
+                 PATTERN "__pycache__" EXCLUDE
+                 PATTERN "*.pyc" EXCLUDE)
+        endif()
+    endforeach()
 endif()
 
 # 4. 写入 LGPLv3 开源合规声明（安装后用户可在目录中直接查看，且所有 Qt 库均保持独立 DLL 可替换）

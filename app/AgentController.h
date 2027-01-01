@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <vector>
 
 // Controller-side MiniSkydive client wrapper backed by cross-platform pf::client::AgentProtocolReducer.
@@ -57,11 +58,31 @@ class AgentController : public QObject {
     Q_PROPERTY(QString cursorVerb READ cursorVerb NOTIFY overlayChanged)
     Q_PROPERTY(QVariantList ripples READ ripples NOTIFY overlayChanged)
 
-    // Upstream settings (all synced cleanly to/from Playfast settings & remote /v1/config)
+    // Upstream settings & DSH-style Multi-Channel Model Pool + Dual-Brain + Playbook
     Q_PROPERTY(QString dialect READ dialect NOTIFY settingsChanged)
     Q_PROPERTY(QString url READ url NOTIFY settingsChanged)
     Q_PROPERTY(QString model READ model NOTIFY settingsChanged)
     Q_PROPERTY(bool hasApiKey READ hasApiKey NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantList channels READ channels NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantList fastModelPool READ fastModelPool NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantList slowModelPool READ slowModelPool NOTIFY settingsChanged)
+    Q_PROPERTY(QString fastProviderId READ fastProviderId NOTIFY settingsChanged)
+    Q_PROPERTY(QString fastModel READ fastModel NOTIFY settingsChanged)
+    Q_PROPERTY(bool fastIsRealtime READ fastIsRealtime NOTIFY settingsChanged)
+    Q_PROPERTY(QString slowMode READ slowMode NOTIFY settingsChanged)
+    Q_PROPERTY(QString slowProviderId READ slowProviderId NOTIFY settingsChanged)
+    Q_PROPERTY(QString slowModel READ slowModel NOTIFY settingsChanged)
+    Q_PROPERTY(QString slowReasoningEffort READ slowReasoningEffort NOTIFY settingsChanged)
+    Q_PROPERTY(bool playbookEnabled READ playbookEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(int playbookCount READ playbookCount NOTIFY stateChanged)
+    Q_PROPERTY(bool hasPlaybookToast READ hasPlaybookToast NOTIFY replyChanged)
+    Q_PROPERTY(QString playbookToastId READ playbookToastId NOTIFY replyChanged)
+    Q_PROPERTY(QString playbookToastLabel READ playbookToastLabel NOTIFY replyChanged)
+    Q_PROPERTY(QString playbookToastRule READ playbookToastRule NOTIFY replyChanged)
+    Q_PROPERTY(bool fetchingModels READ fetchingModels NOTIFY modelsFetchChanged)
+    Q_PROPERTY(QString modelsFetchStatus READ modelsFetchStatus NOTIFY modelsFetchChanged)
+    Q_PROPERTY(bool modelsFetchOk READ modelsFetchOk NOTIFY modelsFetchChanged)
+    Q_PROPERTY(QVariantList fetchedModels READ fetchedModels NOTIFY modelsFetchChanged)
     Q_PROPERTY(QString asrMode READ asrMode NOTIFY settingsChanged)
     Q_PROPERTY(QString asrProfile READ asrProfile NOTIFY settingsChanged)
     Q_PROPERTY(QString asrEndpoint READ asrEndpoint NOTIFY settingsChanged)
@@ -87,10 +108,12 @@ class AgentController : public QObject {
 public:
     using SendLineFn = std::function<bool(const QByteArray &line)>;
 
-    explicit AgentController(QObject *parent = nullptr);
+    explicit AgentController(QObject *parent = nullptr, bool localMode = false);
     ~AgentController() override;
 
+    bool isLocalMode() const { return m_localMode; }
     void setSendCallback(SendLineFn fn);
+    void reloadSettingsFromDisk();
 
     // Lifecycle hooks called by SessionLauncher
     void onRemoteConnected();
@@ -140,6 +163,26 @@ public:
     QString url() const { return m_settings.url; }
     QString model() const { return m_settings.model; }
     bool hasApiKey() const { return m_settings.hasApiKey(); }
+    QVariantList channels() const { return m_settings.channelsForUi(); }
+    QVariantList fastModelPool() const;
+    QVariantList slowModelPool() const;
+    QString fastProviderId() const { return m_settings.fastProviderId; }
+    QString fastModel() const { return m_settings.fastModel; }
+    bool fastIsRealtime() const;
+    QString slowMode() const { return m_settings.slowMode; }
+    QString slowProviderId() const { return m_settings.slowProviderId; }
+    QString slowModel() const { return m_settings.slowModel; }
+    QString slowReasoningEffort() const { return m_settings.slowReasoningEffort; }
+    bool playbookEnabled() const { return m_settings.playbookEnabled; }
+    int playbookCount() const { return m_reducer.state().playbook_count; }
+    bool hasPlaybookToast() const { return m_reducer.state().has_playbook_toast(); }
+    QString playbookToastId() const { return QString::fromStdString(m_reducer.state().playbook_toast_id); }
+    QString playbookToastLabel() const { return QString::fromStdString(m_reducer.state().playbook_toast_label); }
+    QString playbookToastRule() const { return QString::fromStdString(m_reducer.state().playbook_toast_rule); }
+    bool fetchingModels() const { return m_fetchingModels; }
+    QString modelsFetchStatus() const { return m_modelsFetchStatus; }
+    bool modelsFetchOk() const { return m_modelsFetchOk; }
+    QVariantList fetchedModels() const { return m_fetchedModels; }
     QString asrMode() const { return m_settings.asrMode; }
     QString asrProfile() const { return m_settings.asrProfile; }
     QString asrEndpoint() const { return m_settings.asrEndpoint; }
@@ -197,6 +240,21 @@ public:
                                 const QString &asrEndpoint, const QString &asrModel,
                                 const QString &asrApiKey, bool clearAsrApiKey,
                                 int captureMaxEdge, int captureJpegQuality, bool quick);
+    Q_INVOKABLE QString saveProviderChannel(const QString &id, const QString &name, const QString &dialect,
+                                            const QString &baseUrl, const QStringList &models,
+                                            const QString &plainApiKey, bool clearApiKey, bool enabled = true,
+                                            bool deferCommit = false);
+    Q_INVOKABLE void removeProviderChannel(const QString &id);
+    Q_INVOKABLE void fetchProviderModels(const QString &channelId, const QString &draftBaseUrl,
+                                         const QString &draftPlainApiKey, bool skipSavedFallback = false);
+    Q_INVOKABLE void selectFastBrain(const QString &providerId, const QString &model);
+    Q_INVOKABLE void selectSlowBrain(const QString &mode, const QString &providerId, const QString &model,
+                                     const QString &reasoningEffort);
+    Q_INVOKABLE void setSlowReasoningEffort(const QString &effort);
+    Q_INVOKABLE void setPlaybookEnabled(bool on);
+    Q_INVOKABLE void clearPlaybook();
+    Q_INVOKABLE void undoPlaybookToast();
+    Q_INVOKABLE void dismissPlaybookToast();
     Q_INVOKABLE void clearSaveNotice();
 
 signals:
@@ -207,6 +265,9 @@ signals:
     void tasksChanged();
     void overlayChanged();
     void settingsChanged();
+    void settingsPersisted();
+    void modelsFetchChanged();
+    void modelsFetched(const QString &channelId, const QStringList &models, bool ok, const QString &message);
     void openSettingsRequested();
 
 private:
@@ -218,6 +279,7 @@ private:
     void speakNative(const QString &text, double rate);
     void stopNativeTts();
 
+    bool m_localMode = false;
     SendLineFn m_sendLine;
     AgentSettings m_settings;
     pf::client::AgentProtocolReducer m_reducer;
@@ -228,5 +290,10 @@ private:
     QVariantList m_remoteDisplays;
 
     QTimer m_expiryTimer;
-    std::atomic<quint64> m_ttsGen{0};
+    std::shared_ptr<std::atomic<quint64>> m_ttsGen = std::make_shared<std::atomic<quint64>>(0);
+    std::shared_ptr<std::atomic<quint64>> m_fetchGen = std::make_shared<std::atomic<quint64>>(0);
+    bool m_fetchingModels = false;
+    bool m_modelsFetchOk = false;
+    QString m_modelsFetchStatus;
+    QVariantList m_fetchedModels;
 };

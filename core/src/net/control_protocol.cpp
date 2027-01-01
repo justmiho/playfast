@@ -151,6 +151,7 @@ public:
     }
 
     bool at_end() const { return pos_ == len_; }
+    size_t remaining() const { return len_ > pos_ ? (len_ - pos_) : 0u; }
 
 private:
     const uint8_t *data_;
@@ -890,7 +891,7 @@ bool decode_set_bitrate(const uint8_t *payload, size_t len, SetBitrateMsg &out)
     out = {};
     Reader r(payload, len);
     uint8_t flags = 0;
-    if (!r.read_u32(out.bitrate_kbps) || !r.read_u8(flags) || !r.at_end()) {
+    if (!r.read_u32(out.bitrate_kbps) || !r.read_u8(flags)) {
         out = {};
         return false;
     }
@@ -958,10 +959,6 @@ bool decode_display_modes(const uint8_t *payload, size_t len, DisplayModesMsg &o
         }
         out.modes.push_back(item);
     }
-    if (!r.at_end()) {
-        out = {};
-        return false;
-    }
     return true;
 }
 
@@ -982,13 +979,143 @@ bool decode_set_display_mode(const uint8_t *payload, size_t len, SetDisplayModeM
 {
     out = {};
     Reader r(payload, len);
-    if (!r.read_u32(out.width) || !r.read_u32(out.height) || !r.read_u32(out.refresh_hz) || !r.at_end()) {
+    if (!r.read_u32(out.width) || !r.read_u32(out.height) || !r.read_u32(out.refresh_hz)) {
         out = {};
         return false;
     }
     if ((out.width == 0) != (out.height == 0)) {
         out = {};
         return false;
+    }
+    return true;
+}
+
+std::vector<uint8_t> encode_lock_state(const LockStateMsg &msg)
+{
+    std::vector<uint8_t> p;
+    p.reserve(2);
+    p.push_back(msg.locked ? 1u : 0u);
+    p.push_back(msg.can_unlock ? 1u : 0u);
+    return wrap_frame(ControlMessageType::lock_state, p);
+}
+
+bool decode_lock_state(const uint8_t *payload, size_t len, LockStateMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t locked = 0;
+    uint8_t can_unlock = 0;
+    if (!r.read_u8(locked) || !r.read_u8(can_unlock) || locked > 1u || can_unlock > 1u) {
+        out = {};
+        return false;
+    }
+    out.locked = (locked != 0);
+    out.can_unlock = (can_unlock != 0);
+    return true;
+}
+
+std::vector<uint8_t> encode_unlock_request(const UnlockRequestMsg &msg)
+{
+    if (msg.kind != PF_UNLOCK_PASSWORD && msg.kind != PF_UNLOCK_PIN) {
+        return {};
+    }
+    if (msg.secret_utf8.size() > PF_MAX_UNLOCK_SECRET_BYTES) {
+        return {};
+    }
+    if (msg.secret_utf8.empty() && !msg.send_sas) {
+        return {};
+    }
+    std::vector<uint8_t> p;
+    p.reserve(8 + msg.secret_utf8.size());
+    p.push_back(static_cast<uint8_t>(msg.kind));
+    p.push_back(msg.send_sas ? 1u : 0u);
+    write_u16(p, static_cast<uint16_t>(msg.secret_utf8.size()));
+    p.insert(p.end(), msg.secret_utf8.begin(), msg.secret_utf8.end());
+    if (msg.request_id != 0) {
+        write_u32(p, msg.request_id);
+    }
+    auto frame = wrap_frame(ControlMessageType::unlock_request, p);
+    if (!p.empty()) {
+        volatile uint8_t *vp = p.data();
+        for (size_t i = 0; i < p.size(); ++i) {
+            vp[i] = 0;
+        }
+    }
+    return frame;
+}
+
+bool decode_unlock_request(const uint8_t *payload, size_t len, UnlockRequestMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t kind = 0;
+    uint8_t send_sas = 0;
+    uint16_t secret_len = 0;
+    if (!r.read_u8(kind) || !r.read_u8(send_sas) || !r.read_u16(secret_len)) {
+        out = {};
+        return false;
+    }
+    if ((kind != PF_UNLOCK_PASSWORD && kind != PF_UNLOCK_PIN) || send_sas > 1u
+        || secret_len > PF_MAX_UNLOCK_SECRET_BYTES) {
+        out = {};
+        return false;
+    }
+    std::string secret(secret_len, '\0');
+    if (secret_len > 0 && !r.read_bytes(reinterpret_cast<uint8_t *>(secret.data()), secret_len)) {
+        if (!secret.empty()) {
+            volatile char *vp = secret.data();
+            for (size_t i = 0; i < secret.size(); ++i) {
+                vp[i] = 0;
+            }
+        }
+        out = {};
+        return false;
+    }
+    if (secret.empty() && send_sas == 0) {
+        out = {};
+        return false;
+    }
+    out.kind = static_cast<pf_unlock_kind>(kind);
+    out.send_sas = (send_sas != 0);
+    out.secret_utf8 = std::move(secret);
+    if (r.remaining() >= 4u) {
+        r.read_u32(out.request_id);
+    }
+    return true;
+}
+
+std::vector<uint8_t> encode_unlock_result(const UnlockResultMsg &msg)
+{
+    const size_t dlen = std::min<size_t>(msg.detail.size(), 255u);
+    std::vector<uint8_t> p;
+    p.reserve(7 + dlen);
+    p.push_back(static_cast<uint8_t>(msg.status));
+    write_u16(p, static_cast<uint16_t>(dlen));
+    p.insert(p.end(), msg.detail.begin(), msg.detail.begin() + static_cast<std::ptrdiff_t>(dlen));
+    if (msg.request_id != 0) {
+        write_u32(p, msg.request_id);
+    }
+    return wrap_frame(ControlMessageType::unlock_result, p);
+}
+
+bool decode_unlock_result(const uint8_t *payload, size_t len, UnlockResultMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t status = 0;
+    uint16_t dlen = 0;
+    if (!r.read_u8(status) || !r.read_u16(dlen) || dlen > 255u || status > PF_UNLOCK_STATUS_BUSY) {
+        out = {};
+        return false;
+    }
+    out.detail.resize(dlen);
+    if (dlen > 0 && !r.read_bytes(reinterpret_cast<uint8_t *>(out.detail.data()), dlen)) {
+        out = {};
+        return false;
+    }
+    out.status = static_cast<pf_unlock_status>(status);
+    if (r.remaining() >= 4u) {
+        r.read_u32(out.request_id);
     }
     return true;
 }

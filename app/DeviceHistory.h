@@ -23,16 +23,25 @@ public:
         QString preferredCodec;
         bool preferredChroma444 = false;
         QString lastDirectAddress;
+        QByteArray protectedUnlockSecret;
+        QString sessionOnlyUnlockSecret;
+        QString unlockKind = QStringLiteral("password");
+        bool autoUnlock = true;
         QString pairingCode() const;
+        bool hasUnlockSecret() const;
+        QString unlockSecret() const;
     };
 
     static bool validId(const QString &id);
     static bool validCode(const QString &code);
     static QString normalizePlatform(const QString &raw);
     static QString normalizeCodec(const QString &raw);
+    static QString normalizeUnlockKind(const QString &raw);
     bool confirm(const QString &expectedId, const QString &code, const QByteArray &event, const QString &expectedFingerprint = {});
     bool setPreferredFormat(const QString &id, const QString &codec, bool chroma444);
     bool setDirectAddress(const QString &id, const QString &directAddress);
+    bool setUnlockCredential(const QString &id, const QString &plainSecret, const QString &kind, bool autoUnlock);
+    bool clearUnlockCredential(const QString &id);
     bool invalidateCode(const QString &id, const QString &fingerprint, const QString &attemptedCode);
     bool remove(const QString &id);
     const Device *find(const QString &id) const;

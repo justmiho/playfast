@@ -13,6 +13,8 @@ import re
 import time
 from typing import Any
 
+from os_backend import HostOSBackend, get_host_os_backend
+
 from . import BridgePlugin, PluginManager
 
 _ROI_BOUNDS_TO_MONITOR: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {}
@@ -183,45 +185,11 @@ def crop_windows_image_roi(
     roi_bounds: tuple[int, int, int, int],
     *,
     max_edge: int,
+    os_backend: HostOSBackend | None = None,
 ) -> tuple[Any, tuple[int, int, int, int]]:
-    """Crop a 1:1 native-pixel `WindowsScreenImage` to `roi_bounds` and return `(cropped_image, monitor_bounds)`."""
-    from PIL import Image
-    from skydive_agent.actions.windows_executor import WindowsScreenImage
-
-    mon_x, mon_y, mon_w, mon_h = (
-        int(raw_image.display_bounds[0]),
-        int(raw_image.display_bounds[1]),
-        max(2, int(raw_image.display_bounds[2])),
-        max(2, int(raw_image.display_bounds[3])),
-    )
-    mon_bounds = (mon_x, mon_y, mon_w, mon_h)
-    crop_x, crop_y, crop_w, crop_h = (
-        int(roi_bounds[0]),
-        int(roi_bounds[1]),
-        max(2, int(roi_bounds[2])),
-        max(2, int(roi_bounds[3])),
-    )
-    crop_w = min(mon_w, crop_w)
-    crop_h = min(mon_h, crop_h)
-    crop_x = max(mon_x, min(crop_x, mon_x + mon_w - crop_w))
-    crop_y = max(mon_y, min(crop_y, mon_y + mon_h - crop_h))
-
-    rel_x = max(0, min(raw_image.rgb.width - 2, crop_x - mon_x))
-    rel_y = max(0, min(raw_image.rgb.height - 2, crop_y - mon_y))
-    rel_x2 = max(rel_x + 2, min(raw_image.rgb.width, rel_x + crop_w))
-    rel_y2 = max(rel_y + 2, min(raw_image.rgb.height, rel_y + crop_h))
-    eff_bounds = (mon_x + rel_x, mon_y + rel_y, rel_x2 - rel_x, rel_y2 - rel_y)
-
-    cropped = raw_image.rgb.crop((rel_x, rel_y, rel_x2, rel_y2))
-    eff_max_edge = max(960, int(max_edge)) if max_edge > 0 else 0
-    longest = max(cropped.width, cropped.height)
-    if eff_max_edge > 0 and longest > eff_max_edge:
-        scale = eff_max_edge / float(longest)
-        cropped = cropped.resize(
-            (max(2, int(round(cropped.width * scale))), max(2, int(round(cropped.height * scale)))),
-            Image.Resampling.LANCZOS,
-        )
-    return WindowsScreenImage(cropped, eff_bounds, raw_image.display_id), mon_bounds
+    """Crop a 1:1 native-pixel monitor image to `roi_bounds` via `HostOSBackend`."""
+    backend = os_backend or get_host_os_backend()
+    return backend.crop_roi_image(raw_image, roi_bounds, max_edge=max_edge)
 
 
 def capture_windows_roi_image(
@@ -229,11 +197,14 @@ def capture_windows_roi_image(
     display_target: str,
     roi_bounds: tuple[int, int, int, int],
     max_edge: int,
+    os_backend: HostOSBackend | None = None,
 ) -> tuple[Any, tuple[int, int, int, int]]:
-    from skydive_agent.actions.windows_executor import capture_windows_image
-
-    raw_image = capture_windows_image(max_edge=0, display_target=display_target)
-    return crop_windows_image_roi(raw_image, roi_bounds, max_edge=max_edge)
+    backend = os_backend or get_host_os_backend()
+    return backend.capture_roi_image(
+        display_target=display_target,
+        roi_bounds=roi_bounds,
+        max_edge=max_edge,
+    )
 
 
 def format_roi_memory_note(text: str, frame: Any, extra_frames: list[Any] | None) -> str:
@@ -551,6 +522,7 @@ class RoiZoomPlugin(BridgePlugin):
                     continue
                 changed = True
                 mapped_cmd = ActionCommand(verb=r.command.verb, args=a, raw=r.command.raw)
+                record_cmd_action_frame(mapped_cmd, act_fr)
                 remapped.append(
                     ActionResult(
                         command=mapped_cmd,
@@ -592,15 +564,19 @@ class RoiZoomPlugin(BridgePlugin):
         item: dict[str, Any],
     ) -> tuple[bool, bool, str | None]:
         if cmd.verb == "zoom":
-            from skydive_agent.actions.windows_executor import resolve_windows_display
-
+            backend = getattr(bridge, "os_backend", None) or get_host_os_backend()
             try:
                 mon = bridge.latest_monitor_bounds
-                if mon is None:
-                    mi = resolve_windows_display(bridge.effective_display_target())
-                    mon = (int(mi["left"]), int(mi["top"]), int(mi["width"]), int(mi["height"]))
-                    bridge.latest_monitor_bounds = mon
+                locked_target = str(getattr(bridge.latest_frame, "display_id", "") or "").strip()
+                if mon is None or not locked_target:
+                    mi = backend.resolve_display(bridge.effective_display_target())
+                    if mon is None:
+                        mon = (int(mi["left"]), int(mi["top"]), int(mi["width"]), int(mi["height"]))
+                        bridge.latest_monitor_bounds = mon
+                    if not locked_target:
+                        locked_target = str(mi.get("id") or "").strip()
                 bridge.active_roi = compute_roi_bounds(cmd.args, bridge.latest_frame, mon)
+                bridge.active_roi_display_target = locked_target
                 bridge._roi_exit_pending_at = 0.0
                 bridge.screen_capture.reset()
                 return True, True, None
@@ -620,8 +596,12 @@ class RoiZoomPlugin(BridgePlugin):
             bridge.screen_capture.reset()
 
 
-def sanitize_roi_exec_frame(frame: Any, display_target: str) -> tuple[Any, str | None]:
-    """Verify parent monitor of a zoomed ROI frame and strip `display_id` for `WindowsExecutor`."""
+def sanitize_roi_exec_frame(
+    frame: Any,
+    display_target: str,
+    os_backend: HostOSBackend | None = None,
+) -> tuple[Any, str | None]:
+    """Verify parent monitor of a zoomed ROI frame and strip `display_id` for host executor."""
     if frame is None or getattr(frame, "display_bounds", None) is None:
         return frame, None
     fb = (
@@ -634,9 +614,8 @@ def sanitize_roi_exec_frame(frame: Any, display_target: str) -> tuple[Any, str |
     if parent_mon is None or parent_mon == fb:
         return frame, None
 
-    from skydive_agent.actions.windows_executor import resolve_windows_display
-
-    cur_mon = resolve_windows_display(display_target)
+    backend = os_backend or get_host_os_backend()
+    cur_mon = backend.resolve_display(display_target)
     cur_bounds = (
         int(cur_mon["left"]),
         int(cur_mon["top"]),

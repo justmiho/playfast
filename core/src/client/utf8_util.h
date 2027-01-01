@@ -141,6 +141,65 @@ inline size_t utf8_codepoint_count(std::string_view s) noexcept
     return count;
 }
 
+inline bool is_valid_utf8(std::string_view s) noexcept
+{
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80u) {
+            ++i;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0u) != 0x80u) return false;
+            i += 2;
+        } else if (b0 == 0xE0u) {
+            if (i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if (b1 < 0xA0u || b1 > 0xBFu || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3;
+        } else if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+            if (i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3;
+        } else if (b0 == 0xEDu) {
+            if (i + 2 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if (b1 < 0x80u || b1 > 0x9Fu || (b2 & 0xC0u) != 0x80u) return false;
+            i += 3;
+        } else if (b0 == 0xF0u) {
+            if (i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if (b1 < 0x90u || b1 > 0xBFu || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            i += 4;
+        } else if (b0 >= 0xF1u && b0 <= 0xF3u) {
+            if (i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            i += 4;
+        } else if (b0 == 0xF4u) {
+            if (i + 3 >= n) return false;
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if (b1 < 0x80u || b1 > 0x8Fu || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline std::string percent_decode(std::string_view raw)
 {
     std::string out;

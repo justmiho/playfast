@@ -29,13 +29,19 @@ import threading
 import time
 from typing import Any
 
-# Ensure sibling `plugins/` package is importable even under Windows Embedded Python (`python313._pth`).
+# Ensure sibling `os_backend/` and `plugins/` packages are importable even under Embedded Python (`._pth`).
 _BRIDGE_DIR = Path(__file__).resolve().parent
 if str(_BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(_BRIDGE_DIR))
 
+from os_backend import HostOSBackend, get_host_os_backend
 from plugins import BridgePlugin, PluginManager
+from plugins.action_guard import ActionGuardPlugin
+from plugins.desktop_perception import DesktopPerceptionPlugin
+from plugins.desktop_shortcuts import DesktopShortcutsPlugin
+from plugins.dual_brain import DualBrainPlugin
 from plugins.goal_supervisor import GoalSupervisorPlugin
+from plugins.playbook import PlaybookPlugin
 from plugins.roi_zoom import (
     RoiZoomPlugin,
     capture_windows_roi_image,
@@ -50,7 +56,6 @@ from plugins.roi_zoom import (
 from plugins.runtime_guards import RuntimeGuardsPlugin, sanitize_no_proxy_env
 from plugins.win_desktop import (
     WinDesktopPlugin,
-    create_playfast_windows_executor,
     rewrite_playfast_uipi_error as _rewrite_playfast_uipi_error,
 )
 
@@ -84,6 +89,11 @@ def build_default_plugin_manager() -> PluginManager:
     mgr.register(RoiZoomPlugin())
     mgr.register(GoalSupervisorPlugin())
     mgr.register(WinDesktopPlugin())
+    mgr.register(DesktopPerceptionPlugin())
+    mgr.register(DesktopShortcutsPlugin())
+    mgr.register(ActionGuardPlugin())
+    mgr.register(DualBrainPlugin())
+    mgr.register(PlaybookPlugin())
     return mgr
 
 
@@ -102,16 +112,9 @@ def _install_upstream_roi_hooks() -> None:
     install_all_plugins(DEFAULT_PLUGIN_MANAGER)
 
 
-def _setup_stdio() -> tuple[Any, Any]:
-    if sys.platform == "win32":
-        import msvcrt
-        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
-        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
-    raw_in = sys.stdin.buffer
-    raw_out = sys.stdout.buffer
-    # Redirect Python stdout prints to stderr so upstream logs never corrupt binary pipe framing.
-    sys.stdout = sys.stderr
-    return raw_in, raw_out
+def _setup_stdio(os_backend: HostOSBackend | None = None) -> tuple[Any, Any]:
+    backend = os_backend or get_host_os_backend()
+    return backend.configure_binary_stdio()
 
 
 def _read_exact(stream: Any, size: int) -> bytes:
@@ -129,17 +132,18 @@ class PipeWriter:
         self._stream = stream
         self._lock = threading.Lock()
 
-    def send(self, kind: int, payload: bytes) -> None:
+    def send(self, kind: int, payload: bytes) -> bool:
         if len(payload) > MAX_PAYLOAD:
-            return
+            return False
         frame = PIPE_HEADER.pack(kind, len(payload)) + payload
         with self._lock:
             self._stream.write(frame)
             self._stream.flush()
+        return True
 
-    def send_json(self, kind: int, obj: Any) -> None:
+    def send_json(self, kind: int, obj: Any) -> bool:
         data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.send(kind, data)
+        return self.send(kind, data)
 
 
 class HostInputProxy:
@@ -225,6 +229,8 @@ class HostInputProxy:
 
         sent, win32_err = slot[0]
         if sent == 0:
+            if win32_err == 19:  # ERROR_WRITE_PROTECT
+                raise RuntimeError("Playfast self-protection blocked input targeting Playfast window")
             if win32_err == 5:  # ERROR_ACCESS_DENIED
                 raise RuntimeError("Playfast host denied input injection (remote mouse/keyboard control disabled)")
             raise RuntimeError(f"Playfast host SendInput proxy returned 0 (win32_err={win32_err})")
@@ -243,7 +249,8 @@ def _compute_masked_screen_diff(prev_gray: Any, gray: Any) -> float:
 
 
 class HostScreenCapture:
-    def __init__(self) -> None:
+    def __init__(self, os_backend: HostOSBackend | None = None) -> None:
+        self._os_backend = os_backend
         self._gray: Any = None
         self._source: Any = None
         self._last_emit = 0.0
@@ -262,17 +269,17 @@ class HostScreenCapture:
         roi_bounds: tuple[int, int, int, int] | None = None,
     ):
         import numpy as np
-        from skydive_agent.actions.windows_executor import capture_windows_image
 
+        backend = self._os_backend or get_host_os_backend()
         if roi_bounds is not None:
-            image, mon_bounds = capture_windows_roi_image(
+            image, mon_bounds = backend.capture_roi_image(
                 display_target=display_target,
                 roi_bounds=roi_bounds,
                 max_edge=max_edge,
             )
             eff_quality = max(int(jpeg_quality), 82)
         else:
-            image = capture_windows_image(max_edge=max_edge, display_target=display_target)
+            image = backend.capture_screen(max_edge=max_edge, display_target=display_target)
             mon_bounds = image.display_bounds
             eff_quality = jpeg_quality
         source = (image.display_id, image.display_bounds, image.rgb.size)
@@ -344,11 +351,17 @@ class HostBridge:
         writer: PipeWriter,
         *,
         host_input_proxy: bool = False,
+        protect_self: bool = False,
         voice_pack_dir: Path | None = None,
         plugin_manager: PluginManager | None = None,
+        os_backend: HostOSBackend | None = None,
     ) -> None:
         self.upstream_src = upstream_src
         self.writer = writer
+        self.os_backend = os_backend or get_host_os_backend()
+        self.protect_self = bool(protect_self)
+        if self.protect_self:
+            self.os_backend.protect_self = True
         self.plugins = plugin_manager or DEFAULT_PLUGIN_MANAGER
         self.host_input_proxy_enabled = bool(host_input_proxy)
         self.voice_pack_dir = voice_pack_dir
@@ -361,6 +374,7 @@ class HostBridge:
         self._recent_frames: deque[Any] = deque(maxlen=32)
         self.latest_monitor_bounds: tuple[int, int, int, int] | None = None
         self.active_roi: tuple[int, int, int, int] | None = None
+        self.active_roi_display_target: str = ""
         self._roi_exit_pending_at = 0.0
         self.live_on = False
         self.live_event = asyncio.Event()
@@ -371,8 +385,8 @@ class HostBridge:
         self.jpeg_quality = 58
         self.virtual_cursor = True
         self.max_steps_per_task = 160
-        self.click_hover_ms = 30
-        self.click_hold_ms = 45
+        self.click_hover_ms = 26
+        self.click_hold_ms = 39
         self.remote_esc_stop = False
 
         self.app: Any = None
@@ -380,7 +394,7 @@ class HostBridge:
         self.ws: BridgeWebSocket | None = None
         self.session: Any = None
         self.executor: Any = None
-        self.screen_capture = HostScreenCapture()
+        self.screen_capture = HostScreenCapture(self.os_backend)
 
         self.plugins.init_bridge(self)
 
@@ -399,8 +413,14 @@ class HostBridge:
             return self.playfast_display
         return "auto"
 
+    def effective_roi_display_target(self) -> str:
+        if self.active_roi is not None and self.active_roi_display_target:
+            return self.active_roi_display_target
+        return self.effective_display_target()
+
     def _reset_roi_state(self) -> None:
         self.active_roi = None
+        self.active_roi_display_target = ""
         self._roi_exit_pending_at = 0.0
         self.screen_capture.reset()
 
@@ -429,11 +449,12 @@ class HostBridge:
         class _BridgeLocalExecutorAdapter:
             async def execute(self, cmd: Any, frame: Any = None) -> Any:
                 target_kind = session._resolved_target()
-                if target_kind != "windows":
+                if target_kind != bridge.os_backend.device_target:
                     return await orig_local_executor().execute(cmd, frame)
 
                 exec_frame = frame
                 verb = cmd.verb.lower()
+                pending_overlay_xy: tuple[float, float] | None = None
                 if (
                     exec_frame is not None
                     and getattr(exec_frame, "display_bounds", None) is not None
@@ -458,17 +479,7 @@ class HostBridge:
                         else:
                             local_nx = max(0.0, min(1.0, float(cmd.args["x"]) / 1000.0))
                             local_ny = max(0.0, min(1.0, float(cmd.args["y"]) / 1000.0))
-                        nx, ny = bridge._frame_norm_to_monitor(local_nx, local_ny, frame)
-                        if bridge.virtual_cursor:
-                            bridge.writer.send_json(MSG_WS_JSON, {
-                                "type": "cursor.move",
-                                "data": {"nx": round(nx, 4), "ny": round(ny, 4), "verb": verb},
-                            })
-                        if verb == "mouse_down":
-                            bridge.writer.send_json(MSG_WS_JSON, {
-                                "type": "touch.ripple",
-                                "data": {"nx": round(nx, 4), "ny": round(ny, 4), "verb": verb},
-                            })
+                        pending_overlay_xy = bridge._frame_norm_to_monitor(local_nx, local_ny, frame)
 
                 ex = bridge.executor
                 prev_cspace = getattr(ex, "coord_space", "pixel")
@@ -479,9 +490,22 @@ class HostBridge:
                 finally:
                     ex.coord_space = prev_cspace
 
+                if res.ok and pending_overlay_xy is not None:
+                    nx, ny = pending_overlay_xy
+                    if bridge.virtual_cursor:
+                        bridge.writer.send_json(MSG_WS_JSON, {
+                            "type": "cursor.move",
+                            "data": {"nx": round(nx, 4), "ny": round(ny, 4), "verb": verb},
+                        })
+                    if verb == "mouse_down":
+                        bridge.writer.send_json(MSG_WS_JSON, {
+                            "type": "touch.ripple",
+                            "data": {"nx": round(nx, 4), "ny": round(ny, 4), "verb": verb},
+                        })
+
                 bridge.plugins.notify_after_pointer_command(bridge, verb, res.ok)
-                if not res.ok and res.error and "Windows UIPI" in str(res.error):
-                    rewritten = _rewrite_playfast_uipi_error(str(res.error))
+                if not res.ok and bridge.os_backend.is_elevation_error(res.error):
+                    rewritten = bridge.os_backend.rewrite_elevation_error(str(res.error))
                     from skydive_agent.types import ActionResult
                     res = ActionResult(
                         command=res.command,
@@ -568,14 +592,12 @@ class HostBridge:
         return None
 
     async def _capture_current_frame(self) -> tuple[Any, tuple[int, int, int, int]]:
-        from skydive_agent.actions.windows_executor import capture_windows_image
-
         roi = self.active_roi
         target = self.effective_display_target()
         if roi is not None:
             image, mon_bounds = await asyncio.to_thread(
-                capture_windows_roi_image,
-                display_target=target,
+                self.os_backend.capture_roi_image,
+                display_target=self.effective_roi_display_target(),
                 roi_bounds=roi,
                 max_edge=self.max_edge,
             )
@@ -583,7 +605,7 @@ class HostBridge:
             return frame, mon_bounds
 
         image = await asyncio.to_thread(
-            capture_windows_image,
+            self.os_backend.capture_screen,
             max_edge=self.max_edge,
             display_target=target,
         )
@@ -736,7 +758,10 @@ class HostBridge:
                     f_ref = self._lookup_frame(frame_seq) if parsed.verb in _POINTER_VERBS else self.latest_frame
                     exec_frame = f_ref
                     precheck_err: str | None = None
-                    if parsed.verb in _POINTER_VERBS:
+                    needs_coords = parsed.verb in _POINTER_VERBS and (
+                        "x" in parsed.args or "x1" in parsed.args or "points" in parsed.args
+                    )
+                    if needs_coords:
                         if f_ref is None or getattr(f_ref, "display_bounds", None) is None or f_ref.width <= 0 or f_ref.height <= 0:
                             precheck_err = "stale_frame"
                         elif tgt is not None and not isinstance(tgt, dict):
@@ -744,33 +769,44 @@ class HostBridge:
                         elif isinstance(tgt, dict) and "display" in tgt and str(tgt["display"]) != str(f_ref.display_id):
                             precheck_err = "display_mismatch"
                         else:
-                            exec_frame, precheck_err = sanitize_roi_exec_frame(f_ref, self.effective_display_target())
+                            exec_frame, precheck_err = sanitize_roi_exec_frame(
+                                f_ref, self.effective_display_target(), self.os_backend
+                            )
                     if precheck_err is not None:
                         ok, err = False, precheck_err
                     else:
-                        if tgt and f_ref and f_ref.width > 0 and f_ref.height > 0:
+                        ripple_xy: tuple[float, float] | None = None
+                        if (
+                            tgt
+                            and f_ref
+                            and f_ref.width > 0
+                            and f_ref.height > 0
+                            and parsed.verb in ("click", "double_click", "right_click", "long_press", "drag")
+                        ):
                             local_nx = max(0.0, min(1.0, float(tgt.get("x", 0)) / float(f_ref.width)))
                             local_ny = max(0.0, min(1.0, float(tgt.get("y", 0)) / float(f_ref.height)))
-                            nx, ny = self._frame_norm_to_monitor(local_nx, local_ny, f_ref)
-                            if parsed.verb in ("click", "double_click", "right_click", "long_press", "drag"):
-                                self.writer.send_json(MSG_WS_JSON, {
-                                    "type": "touch.ripple",
-                                    "data": {"nx": round(nx, 4), "ny": round(ny, 4), "verb": parsed.verb},
-                                })
+                            ripple_xy = self._frame_norm_to_monitor(local_nx, local_ny, f_ref)
                         self.executor.display_target = self.effective_display_target()
                         res = await self.executor.execute(parsed, exec_frame)
                         ok, err = res.ok, res.error
+                        if ok and ripple_xy is not None:
+                            nx, ny = ripple_xy
+                            self.writer.send_json(MSG_WS_JSON, {
+                                "type": "touch.ripple",
+                                "data": {"nx": round(nx, 4), "ny": round(ny, 4), "verb": parsed.verb},
+                            })
                         if ok and parsed.verb == "wait":
                             await self.upload_fresh_baseline()
                         self.plugins.notify_after_pointer_command(self, parsed.verb, ok)
-                        if not ok and err and "Windows UIPI" in str(err):
-                            err = _rewrite_playfast_uipi_error(str(err))
-                            self.writer.send_json(MSG_WS_JSON, {
-                                "type": "error",
-                                "data": {"code": "uipi", "message": err},
-                            })
                     if err in ("stale_frame", "display_mismatch"):
                         need_refresh = True
+
+                if not ok and self.os_backend.is_elevation_error(err):
+                    err = self.os_backend.rewrite_elevation_error(str(err))
+                    self.writer.send_json(MSG_WS_JSON, {
+                        "type": "error",
+                        "data": {"code": "uipi", "message": err},
+                    })
 
             exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
             results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
@@ -815,7 +851,11 @@ class HostBridge:
                         self.screen_capture.capture_if_changed,
                         max_edge=self.max_edge,
                         jpeg_quality=self.jpeg_quality,
-                        display_target=self.effective_display_target(),
+                        display_target=(
+                            self.effective_roi_display_target()
+                            if self.active_roi is not None
+                            else self.effective_display_target()
+                        ),
                         roi_bounds=self.active_roi,
                     )
                     if sample is None or not self._should_stream_screen():
@@ -864,25 +904,34 @@ class HostBridge:
             except Exception:
                 resp_body = {"text": resp.text}
             if path == "/v1/config" and resp.status_code == 200:
-                if isinstance(body, dict) and isinstance(body.get("playfast"), dict):
-                    self._apply_playfast_config(body["playfast"])
+                if method == "POST":
+                    pf_body = body.get("playfast") if (isinstance(body, dict) and isinstance(body.get("playfast"), dict)) else {}
+                    self._apply_playfast_config(pf_body)
+                    if isinstance(resp_body, dict):
+                        cap = resp_body.get("capture") or {}
+                        raw_edge = cap.get("max_edge")
+                        if isinstance(raw_edge, int) and not isinstance(raw_edge, bool):
+                            self.max_edge = max(640, min(3840, raw_edge))
+                        raw_qual = cap.get("jpeg_quality")
+                        if isinstance(raw_qual, int) and not isinstance(raw_qual, bool):
+                            self.jpeg_quality = max(30, min(95, raw_qual))
+                        if isinstance(resp_body.get("virtual_cursor"), bool):
+                            self.virtual_cursor = resp_body["virtual_cursor"]
+                        if isinstance(resp_body.get("display_target"), str):
+                            self.user_display_target = resp_body["display_target"].strip() or "auto"
+                            self._sync_executor_display()
                 if isinstance(resp_body, dict):
-                    cap = resp_body.get("capture") or {}
-                    if isinstance(cap.get("max_edge"), int):
-                        self.max_edge = max(640, min(3840, cap["max_edge"]))
-                    if isinstance(cap.get("jpeg_quality"), int):
-                        self.jpeg_quality = max(30, min(95, cap["jpeg_quality"]))
-                    if isinstance(resp_body.get("virtual_cursor"), bool):
-                        self.virtual_cursor = resp_body["virtual_cursor"]
-                    if isinstance(resp_body.get("display_target"), str):
-                        self.user_display_target = resp_body["display_target"].strip() or "auto"
-                        self._sync_executor_display()
                     resp_body["playfast"] = self.plugins.export_config(self)
-            self.writer.send_json(MSG_RPC_RESPONSE, {
+            if not self.writer.send_json(MSG_RPC_RESPONSE, {
                 "id": req_id,
                 "status": resp.status_code,
                 "body": resp_body,
-            })
+            }):
+                self.writer.send_json(MSG_RPC_RESPONSE, {
+                    "id": req_id,
+                    "status": 502,
+                    "body": {"error": "rpc_response_too_large"},
+                })
         except Exception as exc:
             self.writer.send_json(MSG_RPC_RESPONSE, {
                 "id": req_id,
@@ -938,12 +987,15 @@ class HostBridge:
             await self.ws.push_text(text)
 
     def _clear_secrets(self) -> None:
+        self._slow_llm_api_key = ""
         if self.app is None:
             return
         rt = self.app.state.runtime
         sessions = self.app.state.sessions
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
+            if hasattr(r.llm, "clear_secrets"):
+                r.llm.clear_secrets()
             r.cfg.llm.api_key_value = ""
             r.cfg.llm.api_key_cleared = True
             r.cfg.asr.api_key_value = ""
@@ -954,20 +1006,16 @@ class HostBridge:
     async def run(self, raw_in: Any) -> int:
         install_all_plugins(self.plugins)
         import httpx
-        from skydive_agent.actions.windows_executor import (
-            enable_windows_dpi_awareness,
-            list_windows_displays,
-        )
         from skydive_agent.api.server import create_app
         from skydive_agent.api.skydive_session import SkydiveAppSession
         from skydive_agent.config import load_config
 
-        enable_windows_dpi_awareness()
+        self.os_backend.init_process_environment()
         sanitize_no_proxy_env()
 
         cfg_path = self.upstream_src.parent / "config.toml"
         cfg = load_config(str(cfg_path) if cfg_path.is_file() else None)
-        cfg.agent.device_target = "windows"
+        cfg.agent.device_target = self.os_backend.device_target
         cfg.agent.dry_run = False
         if hasattr(cfg.agent, "max_steps_per_task"):
             cfg.agent.max_steps_per_task = self.max_steps_per_task
@@ -983,7 +1031,7 @@ class HostBridge:
         self.virtual_cursor = bool(cfg.agent.virtual_cursor)
 
         self.app = create_app(cfg)
-        self.executor = create_playfast_windows_executor(
+        self.executor = self.os_backend.create_executor(
             input_proxy=self.input_proxy,
             display_target=self.effective_display_target(),
             click_hover_ms=self.click_hover_ms,
@@ -998,7 +1046,7 @@ class HostBridge:
         transport = httpx.ASGITransport(app=self.app)
         self.rpc_client = httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", timeout=60.0)
 
-        disps = list_windows_displays()
+        disps = self.os_backend.list_displays()
         first_w = int(disps[0]["width"]) if disps else 1920
         first_h = int(disps[0]["height"]) if disps else 1080
         await self.ws.push_text(json.dumps({
@@ -1082,7 +1130,8 @@ class HostBridge:
 
 
 def main() -> int:
-    raw_in, raw_out = _setup_stdio()
+    os_backend = get_host_os_backend()
+    raw_in, raw_out = _setup_stdio(os_backend)
     parser = argparse.ArgumentParser(description="Playfast host bridge for upstream MiniSkydive")
     parser.add_argument("--upstream", required=True, help="Path to unmodified third_party/miniskydive/src")
     parser.add_argument(
@@ -1093,7 +1142,12 @@ def main() -> int:
     parser.add_argument(
         "--host-input-proxy",
         action="store_true",
-        help="Proxy Win32 SendInput batches over the private host pipe (used under PlayfastService SYSTEM worker)",
+        help="Proxy OS input batches over the private host pipe (used under PlayfastService SYSTEM worker)",
+    )
+    parser.add_argument(
+        "--protect-self",
+        action="store_true",
+        help="Enforce OS-level self-protection so local desktop MiniSkydive can never touch Playfast windows",
     )
     args = parser.parse_args()
 
@@ -1110,20 +1164,16 @@ def main() -> int:
             if vp_site.is_dir():
                 if str(vp_site) not in sys.path:
                     sys.path.insert(0, str(vp_site))
-                if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
-                    for dll_dir in (vp_site / "sherpa_onnx" / "lib", vp_site / "sherpa_onnx"):
-                        if dll_dir.is_dir():
-                            try:
-                                os.add_dll_directory(str(dll_dir))
-                            except OSError:
-                                pass
+                os_backend.register_dll_directories([vp_site / "sherpa_onnx" / "lib", vp_site / "sherpa_onnx"])
 
     writer = PipeWriter(raw_out)
     bridge = HostBridge(
         upstream_src,
         writer,
         host_input_proxy=bool(args.host_input_proxy),
+        protect_self=bool(args.protect_self),
         voice_pack_dir=voice_pack_dir,
+        os_backend=os_backend,
     )
     try:
         return asyncio.run(bridge.run(raw_in))

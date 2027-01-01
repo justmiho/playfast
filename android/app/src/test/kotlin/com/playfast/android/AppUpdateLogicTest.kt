@@ -187,4 +187,24 @@ class AppUpdateLogicTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun androidManifestConfiguresNetworkSecurityForCustomHttpMirrors() {
+        val manifestFile = File("src/main/AndroidManifest.xml")
+        val netSecFile = File("src/main/res/xml/network_security_config.xml")
+        assertTrue("AndroidManifest.xml should exist", manifestFile.isFile)
+        assertTrue("network_security_config.xml should exist", netSecFile.isFile)
+
+        val manifestText = manifestFile.readText(Charsets.UTF_8)
+        assertTrue(manifestText.contains("android:networkSecurityConfig=\"@xml/network_security_config\""))
+
+        val netSecText = netSecFile.readText(Charsets.UTF_8)
+        assertTrue(netSecText.contains("cleartextTrafficPermitted=\"true\""))
+        assertTrue(netSecText.contains("<certificates src=\"system\""))
+
+        // Built-in update presets must remain strictly HTTPS.
+        for (id in listOf("github", "ghfast", "ghproxy")) {
+            assertTrue(AppUpdateLogic.resolveBaseUrl(id, "").startsWith("https://"))
+        }
+    }
 }

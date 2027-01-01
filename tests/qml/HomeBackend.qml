@@ -20,6 +20,9 @@ QtObject {
     property bool shareClipboard: true
     property bool localInputPreempt: false
     property bool grabSystemKeysByDefault: true
+    property string defaultResolutionMode: "native"
+    property string defaultBitrateMode: "auto"
+    property int defaultBitrateKbps: 20000
     property string coreVersion: "0.1.0"
     property string qtVersion: "6.12.1"
     property bool updateCheckBusy: false
@@ -37,6 +40,15 @@ QtObject {
     property string serviceInstallState: "not_installed"
     property bool serviceActionBusy: false
     property string serviceActionMessage: ""
+    property bool agentSupported: true
+    property bool agentBarEnabled: false
+    property bool agentInRemoteMode: false
+    property string activeAgentTargetLabel: "本机"
+    property rect localAgentOverlayRect: Qt.rect(0, 0, 1920, 1080)
+    property string agentHotkeyLabel: "Ctrl+Alt+Space"
+    property bool agentBarHasCustomPos: false
+    property int agentBarPosX: 0
+    property int agentBarPosY: 0
     property bool serviceOnboardingDismissed: false
     property bool serviceOnboardingCompleted: false
     readonly property bool serviceOnboardingVisible: serviceSupported && !installedBuild && !serviceManaged
@@ -59,6 +71,34 @@ QtObject {
     signal remoteSessionClosed()
     signal identityError(string message)
     function copyText(value) { copied = value }
+    function saveDeviceUnlockCredential(deviceId, plainSecret, unlockKind, autoUnlock) {
+        const next = []
+        for (let i = 0; i < recentDevices.length; ++i) {
+            const d = Object.assign({}, recentDevices[i])
+            if (d.deviceId === deviceId) {
+                d.hasUnlockSecret = plainSecret.length > 0 || Boolean(d.hasUnlockSecret)
+                d.unlockKind = unlockKind
+                d.autoUnlock = autoUnlock
+            }
+            next.push(d)
+        }
+        recentDevices = next
+        return true
+    }
+    function clearDeviceUnlockCredential(deviceId) {
+        const next = []
+        for (let i = 0; i < recentDevices.length; ++i) {
+            const d = Object.assign({}, recentDevices[i])
+            if (d.deviceId === deviceId) {
+                d.hasUnlockSecret = false
+                d.unlockKind = "password"
+                d.autoUnlock = true
+            }
+            next.push(d)
+        }
+        recentDevices = next
+        return true
+    }
     function refreshLocalAddresses() {}
     function updatePairingCode(value) { localAccessCode = value.toUpperCase(); return true }
     function rotatePairingCode() { return updatePairingCode("3K94W8HF") }
@@ -132,4 +172,14 @@ QtObject {
         serviceManaged = false
         serviceActionMessage = "卸载 SYSTEM 服务完成"
     }
+    function setAgentBarEnabled(enabled) { agentBarEnabled = Boolean(enabled) }
+    function toggleAgentBar() { agentBarEnabled = !agentBarEnabled }
+    function setWindowMinimized(minimized) {}
+    function setWindowCaptureExcluded(windowObj, excluded) {}
+    function rememberPreviousForegroundWindow() {}
+    function restorePreviousForegroundWindow() {}
+    function saveAgentBarPosition(px, py) { agentBarHasCustomPos = true; agentBarPosX = px; agentBarPosY = py }
+    function resetAgentBarPosition() { agentBarHasCustomPos = false; agentBarPosX = 0; agentBarPosY = 0 }
+    function screenBoundsForPoint(x, y) { return localAgentOverlayRect }
+    function clampAgentBarPosition(px, py, w, h) { return Qt.point(px, py) }
 }

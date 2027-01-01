@@ -19,6 +19,8 @@ constexpr int64_t kRelayFallbackForceUs = 600000; // 最迟 600 ms 切入中继�
 constexpr int64_t kLiveUpgradeWindowUs = 2500000; // 会话起播后前 2.5 秒继续后台尝试 P2P 热升级
 constexpr int64_t kConnectGrantTimeoutUs = 5000000;
 constexpr int64_t kConnectReqRetryUs = 900000;    // 信令建连重传间隔 900 ms，避免高 RTT/代理链路误触发重复建连
+constexpr int64_t kPostGrantConnectReqMaxWindowUs = 7500000; // 自发起连接起最多 7.5 秒内补发（严格小于服务端 10s Dedup TTL）
+constexpr uint32_t kPostGrantConnectReqMaxRetries = 4;       // probing/ready 且未认证阶段最多补发 4 次
 constexpr int64_t kRelayBindRetryUs = 50000;
 constexpr int64_t kRelayKeepaliveUs = 15000000;
 constexpr int64_t kPunchIntervalUs = 40000;
@@ -770,6 +772,7 @@ void ClientWanConnector::retire_attempt()
     state_ = State::idle;
     pending_req_id_ = 0;
     authenticated_ = false;
+    host_confirmed_offer_ = false;
     offer_id_ = 0;
     logical_peer_ = {};
     host_cert_fp_hex_.clear();
@@ -781,6 +784,7 @@ void ClientWanConnector::retire_attempt()
     error_result_ = PF_OK;
     error_message_.clear();
     grant_received_us_ = 0;
+    post_grant_req_retries_ = 0;
     relay_bound_ = false;
     have_best_direct_ = false;
     best_direct_ep_ = {};
@@ -920,10 +924,17 @@ void ClientWanConnector::tick(int64_t now_us, UdpSocket &socket)
     }
 
     if (state_ == State::probing) {
+        const int64_t elapsed = now_us - grant_received_us_;
+        const int64_t since_attempt = now_us - attempt_start_us_;
+        if (!authenticated_ && !host_confirmed_offer_ && attempt_start_us_ > 0
+            && post_grant_req_retries_ < kPostGrantConnectReqMaxRetries
+            && since_attempt <= kPostGrantConnectReqMaxWindowUs && now_us >= next_req_us_) {
+            ++post_grant_req_retries_;
+            send_connect_req(now_us, socket);
+        }
         if (now_us >= next_bind_us_) {
             send_relay_bind(now_us, socket);
         }
-        const int64_t elapsed = now_us - grant_received_us_;
         if (!force_relay_ && elapsed >= punch_delay_us_ && now_us >= next_punch_us_) {
             send_punch_probes(now_us, false, socket);
         }
@@ -939,13 +950,23 @@ void ClientWanConnector::tick(int64_t now_us, UdpSocket &socket)
         return;
     }
 
-    if (state_ == State::ready && route_.mode() == PF_CONN_RELAY) {
-        if (now_us >= next_bind_us_) {
-            send_relay_bind(now_us, socket);
-        }
+    if (state_ == State::ready) {
         const int64_t elapsed = now_us - grant_received_us_;
-        if (!force_relay_ && elapsed >= punch_delay_us_ && elapsed <= kLiveUpgradeWindowUs && now_us >= next_punch_us_) {
-            send_punch_probes(now_us, false, socket);
+        const int64_t since_attempt = now_us - attempt_start_us_;
+        if (!authenticated_ && !host_confirmed_offer_ && attempt_start_us_ > 0
+            && post_grant_req_retries_ < kPostGrantConnectReqMaxRetries
+            && since_attempt <= kPostGrantConnectReqMaxWindowUs && now_us >= next_req_us_) {
+            ++post_grant_req_retries_;
+            send_connect_req(now_us, socket);
+        }
+        if (route_.mode() == PF_CONN_RELAY) {
+            if (now_us >= next_bind_us_) {
+                send_relay_bind(now_us, socket);
+            }
+            if (!force_relay_ && elapsed >= punch_delay_us_ && elapsed <= kLiveUpgradeWindowUs
+                && now_us >= next_punch_us_) {
+                send_punch_probes(now_us, false, socket);
+            }
         }
     }
 }
@@ -1030,6 +1051,8 @@ ClientWanConnector::InboundAction ClientWanConnector::on_datagram(const Endpoint
                 push_unique_endpoint(host_candidates_, wire_to_endpoint(w));
             }
             grant_received_us_ = now_us;
+            post_grant_req_retries_ = 0;
+            next_req_us_ = now_us + kConnectReqRetryUs;
             state_ = State::probing;
             log(PF_LOG_INFO, "session: received grant #%llu (relay=%s host_candidates=%s self_stun=%s)",
                 static_cast<unsigned long long>(offer_id_), to_string(relay_ep_).c_str(),
@@ -1068,6 +1091,7 @@ ClientWanConnector::InboundAction ClientWanConnector::on_datagram(const Endpoint
         if (!parse_and_verify_punch_packet(data, size, session_nonce_, pkt)) {
             return InboundAction::consumed;
         }
+        host_confirmed_offer_ = true;
         push_unique_endpoint(host_candidates_, from);
         if (!pkt.is_ack) {
             PunchPacket ack{};
@@ -1095,6 +1119,7 @@ ClientWanConnector::InboundAction ClientWanConnector::on_datagram(const Endpoint
     // 4. 4 字节裸 UDP 中继数据帧（0x09 H2C）：脱去 4 字节头零拷贝交付内层 QUIC / 媒体包！
     if (first == kWireRelayH2C && state_ == State::ready && from == relay_ep_) {
         if (relay_payload(data, size, kWireRelayH2C, slot_token24_, out_inner, out_inner_size)) {
+            host_confirmed_offer_ = true;
             return InboundAction::deliver_inner;
         }
         return InboundAction::consumed;
@@ -1102,6 +1127,7 @@ ClientWanConnector::InboundAction ClientWanConnector::on_datagram(const Endpoint
 
     // 5. 直连 P2P 到达的内层 QUIC / 媒体包
     if (state_ == State::ready && !is_wan_packet_byte(first) && is_known_host_candidate(from)) {
+        host_confirmed_offer_ = true;
         out_inner = data;
         out_inner_size = size;
         return InboundAction::deliver_inner;

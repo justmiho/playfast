@@ -50,6 +50,9 @@
   "stream_resolution_modes": ["native", "adaptive", "cap_2160p", "cap_1440p", "cap_1080p", "cap_720p"],
   "stream_bitrate_modes": ["auto", "fixed"],
   "stream_bitrate_presets_kbps": [4000, 8000, 15000, 20000, 35000, 50000],
+  "unlock_credential_kinds": ["password", "pin"],
+  "agent_dialects": ["deepseek", "openai_realtime", "gemini_live"],
+  "slow_reasoning_efforts": ["low", "medium", "high", "disabled"],
   "settings_tabs": [
     { "id": "display", "requires": null },
     { "id": "control", "requires": null },

@@ -8,10 +8,30 @@ Window {
     objectName: "agentOverlayWindow"
     required property var agent
     required property bool darkMode
+    property bool localDesktopMode: false
+    property bool floatingBarVisible: false
+    property rect floatingBarRect: Qt.rect(0, 0, 0, 0)
+    property rect floatingPillRect: Qt.rect(0, 0, 0, 0)
+    property bool floatingExpandUpward: true
+    signal captureExclusionSyncRequested(var windowObj, bool excluded)
 
-    // Owned by main window via transientParent: floats above embedded SDL WS_CHILD viewport without bleeding onto desktop when minimized/unfocused.
-    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+    // Remote mode: owned by main window via transientParent.
+    // Local mode: full-monitor topmost click-through overlay excluded from capture via WDA_EXCLUDEFROMCAPTURE.
+    flags: localDesktopMode
+        ? (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus | Qt.WindowStaysOnTopHint)
+        : (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
     color: "transparent"
+
+    Component.onCompleted: Qt.callLater(() => captureExclusionSyncRequested(overlay, overlay.localDesktopMode))
+    onVisibleChanged: if (visible) Qt.callLater(() => captureExclusionSyncRequested(overlay, overlay.localDesktopMode))
+    onLocalDesktopModeChanged: {
+        Qt.callLater(() => {
+            captureExclusionSyncRequested(overlay, overlay.localDesktopMode)
+            if (overlay.localDesktopMode && overlay.visible) {
+                overlay.raise()
+            }
+        })
+    }
 
     readonly property bool hasVisuals: Boolean(
         agent && (
@@ -169,19 +189,52 @@ Window {
         }
     }
 
-    // Bottom Frameless Subtitle ("你说：..." vs "✦ AI：...", pure outlined cinema-style text without any outer box)
+    // Auto-positioned Frameless Subtitle ("你说：..." vs "✦ AI：..."), anchored relative to the floating input bar
     Item {
         id: captionPill
         objectName: "agentCaptionPill"
         visible: Boolean(overlay.agent && overlay.agent.captionText.length > 0)
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: (overlay.agent && overlay.agent.goalBarShown) ? 138 : 92
-        Behavior on anchors.bottomMargin {
-            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
-        }
         width: Math.min(720, Math.max(160, overlay.width - 56))
         height: capLabel.implicitHeight + 8
+
+        readonly property int defaultBottomMargin: (overlay.agent && overlay.agent.goalBarShown) ? 138 : 92
+        readonly property bool useAnchorLayout: overlay.floatingBarVisible && overlay.floatingBarRect.width > 0
+        readonly property real barLocalTop: overlay.floatingBarRect.y - overlay.y
+        readonly property real barLocalBottom: barLocalTop + overlay.floatingBarRect.height
+        readonly property real pillLocalCenterX: (overlay.floatingPillRect.width > 0
+            ? (overlay.floatingPillRect.x + overlay.floatingPillRect.width * 0.5)
+            : (overlay.floatingBarRect.x + overlay.floatingBarRect.width * 0.5)) - overlay.x
+
+        readonly property real targetX: {
+            const minX = 24
+            const maxX = Math.max(minX, overlay.width - width - 24)
+            if (!useAnchorLayout) {
+                return Math.round((overlay.width - width) * 0.5)
+            }
+            return Math.max(minX, Math.min(maxX, Math.round(pillLocalCenterX - width * 0.5)))
+        }
+        readonly property real targetY: {
+            const minY = 16
+            const maxY = Math.max(minY, overlay.height - height - 16)
+            if (!useAnchorLayout) {
+                return Math.max(minY, Math.round(overlay.height - height - defaultBottomMargin))
+            }
+            const aboveY = Math.round(barLocalTop - height - 14)
+            const belowY = Math.round(barLocalBottom + 14)
+            if (overlay.floatingExpandUpward) {
+                if (aboveY >= minY) return Math.min(maxY, aboveY)
+                return Math.max(minY, Math.min(maxY, belowY))
+            } else {
+                if (belowY + height <= overlay.height - 16) return Math.max(minY, belowY)
+                return Math.max(minY, Math.min(maxY, aboveY))
+            }
+        }
+
+        x: targetX
+        y: targetY
+        Behavior on y {
+            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+        }
 
         readonly property string capRole: (overlay.agent && overlay.agent.captionRole !== undefined && String(overlay.agent.captionRole).length > 0)
                                           ? String(overlay.agent.captionRole)

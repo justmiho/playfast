@@ -247,6 +247,8 @@ public:
     bool ready() const { return state_ == State::ready; }
     bool failed() const { return state_ == State::failed; }
     bool permanent_rejection() const { return permanent_rejection_; }
+    bool relay_bound() const { return relay_bound_; }
+    bool has_direct_candidate() const { return have_best_direct_; }
     pf_result error_result() const { return error_result_; }
     const std::string &error_message() const { return error_message_; }
 
@@ -280,6 +282,7 @@ private:
 
     State state_ = State::idle;
     bool authenticated_ = false;
+    bool host_confirmed_offer_ = false;
     bool permanent_rejection_ = false;
     pf_result error_result_ = PF_OK;
     std::string error_message_;
@@ -301,6 +304,7 @@ private:
     std::vector<Endpoint> host_candidates_;
 
     int64_t grant_received_us_ = 0;
+    uint32_t post_grant_req_retries_ = 0;
     int64_t next_bind_us_ = 0;
     int64_t next_punch_us_ = 0;
     uint16_t bind_seq_ = 1;

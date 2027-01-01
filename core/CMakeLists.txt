@@ -50,6 +50,7 @@ add_library(playfast_client_common STATIC
     src/client/device_history_core.cpp
     src/client/json_lite.cpp
     src/client/json_lite.h
+    src/client/session_error_core.cpp
     src/client/sha256.cpp
     src/client/sha256.h
     src/client/stream_prefs_core.cpp
@@ -256,8 +257,8 @@ if(WIN32)
     target_include_directories(playfast_host_core PRIVATE ${_pf_core_shader_dir})
     target_include_directories(playfast_host_core SYSTEM PRIVATE ${FFNVCODEC_INCLUDE_DIR} ${AMF_INCLUDE_DIR})
     # ole32：WASAPI Loopback COM 接口（CoInitializeEx / CoCreateInstance / CoTaskMemFree）；
-    # user32 + advapi32：桌面切换、前台窗口完整性级别（UIPI）检测与输入注入。
-    target_link_libraries(playfast_host_core PRIVATE VPL::dispatcher d3d11 dxgi ole32 user32 advapi32)
+    # user32 + advapi32 + wtsapi32：桌面切换、锁屏状态检测（WTSSessionInfoEx）、UIPI 检测与输入注入。
+    target_link_libraries(playfast_host_core PRIVATE VPL::dispatcher d3d11 dxgi ole32 user32 advapi32 wtsapi32)
 
     target_sources(playfast_session_core PRIVATE
         src/win/amf_decoder.cpp

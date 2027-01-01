@@ -437,6 +437,23 @@ pf_result pf_session_set_display_mode(pf_session *session, uint32_t width, uint3
     }
 }
 
+pf_result pf_session_unlock_remote(pf_session *session, pf_unlock_kind kind, const char *secret_utf8, size_t byte_len,
+                                   uint32_t send_sas)
+{
+    if (session == nullptr || (kind != PF_UNLOCK_PASSWORD && kind != PF_UNLOCK_PIN)
+        || byte_len > PF_MAX_UNLOCK_SECRET_BYTES || (byte_len > 0 && secret_utf8 == nullptr)
+        || (byte_len == 0 && send_sas == 0)) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        return session->impl->unlock_remote(kind, secret_utf8 != nullptr ? secret_utf8 : "", byte_len, send_sas != 0);
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
 pf_result pf_session_send_clipboard_text(pf_session *session, const char *utf8_text, size_t byte_len)
 {
     if (session == nullptr || (byte_len > 0 && utf8_text == nullptr) || byte_len > PF_MAX_CLIPBOARD_BYTES) {

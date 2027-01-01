@@ -1,5 +1,13 @@
 package com.playfast.android.nativebridge
 
+import org.json.JSONObject
+
+data class SessionFailureInfo(
+    val category: String,
+    val userMessage: String,
+    val shouldInvalidateSavedCode: Boolean,
+)
+
 /**
  * Pure JVM + Android JNI bridge to C++20 playfast::client_common (zero android.* imports).
  * All arbitrary UTF-8 strings and JSON payloads cross JNI as ByteArray (standard UTF-8)
@@ -24,6 +32,32 @@ object PlayfastClientNative {
     @JvmStatic external fun formatDeviceId(raw: ByteArray): ByteArray
     @JvmStatic external fun isValidAccessCode(raw: ByteArray): Boolean
     @JvmStatic external fun isValidFingerprint(raw: ByteArray): Boolean
+
+    // Item 4: Stream Resolution Mode & Bitrate Preferences
+    @JvmStatic external fun normalizeResolutionMode(raw: ByteArray): ByteArray
+    @JvmStatic external fun normalizeBitrateMode(raw: ByteArray): ByteArray
+    @JvmStatic external fun clampStreamBitrateKbps(bitrateKbps: Int): Int
+    @JvmStatic external fun computeEffectiveViewSize(
+        modeUtf8: ByteArray,
+        viewportW: Int,
+        viewportH: Int,
+        remotePhysW: Int,
+        remotePhysH: Int,
+    ): IntArray?
+
+    fun normalizeResolutionModeStr(raw: String): String = fromUtf8Bytes(normalizeResolutionMode(utf8Bytes(raw)))
+    fun normalizeBitrateModeStr(raw: String): String = fromUtf8Bytes(normalizeBitrateMode(utf8Bytes(raw)))
+    fun computeEffectiveViewPair(
+        mode: String,
+        viewportW: Int,
+        viewportH: Int,
+        remotePhysW: Int = 0,
+        remotePhysH: Int = 0,
+    ): Pair<Int, Int> {
+        val arr = computeEffectiveViewSize(utf8Bytes(mode), viewportW, viewportH, remotePhysW, remotePhysH)
+            ?: return 0 to 0
+        return (arr.getOrElse(0) { 0 }) to (arr.getOrElse(1) { 0 })
+    }
     @JvmStatic external fun normalizePlatform(raw: ByteArray, fallback: ByteArray): ByteArray
     @JvmStatic external fun splitServerKeyAndAddress(raw: ByteArray): Array<ByteArray>
     @JvmStatic external fun isValidServerKey(raw: ByteArray): Boolean
@@ -43,6 +77,16 @@ object PlayfastClientNative {
     @JvmStatic external fun deviceHistoryInvalidateCodeJson(listJson: ByteArray, deviceId: ByteArray): ByteArray
     @JvmStatic external fun deviceHistoryRemoveJson(listJson: ByteArray, deviceId: ByteArray): ByteArray
     @JvmStatic external fun deviceHistoryNormalizeJson(listJson: ByteArray): ByteArray
+    @JvmStatic external fun isValidUnlockSecret(raw: ByteArray): Boolean
+    @JvmStatic external fun normalizeUnlockKind(raw: ByteArray): ByteArray
+    @JvmStatic external fun deviceHistorySetUnlockJson(
+        listJson: ByteArray,
+        deviceId: ByteArray,
+        encryptedUnlockSecret: ByteArray,
+        unlockKind: ByteArray,
+        autoUnlock: Boolean,
+    ): ByteArray
+    @JvmStatic external fun deviceHistoryClearUnlockJson(listJson: ByteArray, deviceId: ByteArray): ByteArray
 
     // Item 3: Update URLs, SemVer, manifest.json & SHA-256
     @JvmStatic external fun normalizeBaseUrl(raw: ByteArray): ByteArray
@@ -62,6 +106,11 @@ object PlayfastClientNative {
     // Item 1: Agent Settings & Protocol Reducer
     @JvmStatic external fun cleanAsciiField(raw: ByteArray): ByteArray
     @JvmStatic external fun normalizeDialect(raw: ByteArray): ByteArray
+    @JvmStatic external fun normalizeSlowReasoningEffort(raw: ByteArray): ByteArray
+    @JvmStatic external fun buildOpenAiModelsUrl(baseUrl: ByteArray): ByteArray
+    @JvmStatic external fun isInsecurePublicCleartextEndpoint(endpointUrl: ByteArray, hasApiKey: Boolean): Boolean
+    @JvmStatic external fun parseOpenAiModelsResponseJson(bodyUtf8: ByteArray): ByteArray
+    @JvmStatic external fun normalizeAgentSettingsJson(inputJsonUtf8: ByteArray): ByteArray
     @JvmStatic external fun normalizeAsrMode(raw: ByteArray): ByteArray
     @JvmStatic external fun normalizeAsrProfile(raw: ByteArray): ByteArray
     @JvmStatic external fun selectDialectPresets(
@@ -75,6 +124,39 @@ object PlayfastClientNative {
         url: ByteArray,
         model: ByteArray,
         plainApiKey: ByteArray,
+        asrMode: ByteArray,
+        asrProfile: ByteArray,
+        asrEndpoint: ByteArray,
+        asrModel: ByteArray,
+        plainAsrApiKey: ByteArray,
+        captureMaxEdge: Int,
+        captureJpegQuality: Int,
+        deviceTarget: ByteArray,
+        displayTarget: ByteArray,
+        virtualCursor: Boolean,
+        routeRepliesToCaptions: Boolean,
+        ttsEnabled: Boolean,
+        maxStepsPerTask: Int,
+        clickHoverMs: Int,
+        clickHoldMs: Int,
+        remoteEscStop: Boolean,
+        includeSecrets: Boolean,
+    ): ByteArray
+
+    @JvmStatic external fun buildRemoteConfigPayloadV2Json(
+        dialect: ByteArray,
+        url: ByteArray,
+        model: ByteArray,
+        channelsJson: ByteArray,
+        fastProviderId: ByteArray,
+        fastModel: ByteArray,
+        slowMode: ByteArray,
+        slowProviderId: ByteArray,
+        slowModel: ByteArray,
+        slowReasoningEffort: ByteArray,
+        playbookEnabled: Boolean,
+        plainFastApiKey: ByteArray,
+        plainSlowApiKey: ByteArray,
         asrMode: ByteArray,
         asrProfile: ByteArray,
         asrEndpoint: ByteArray,
@@ -153,5 +235,49 @@ object PlayfastClientNative {
     @JvmStatic external fun agentReducerStopTask(handle: Long, pauseLive: Boolean, nowMs: Long): ByteArray
     @JvmStatic external fun agentReducerTickExpiry(handle: Long, nowMs: Long): ByteArray?
     @JvmStatic external fun agentReducerReset(handle: Long): ByteArray
+    @JvmStatic external fun agentReducerUndoPlaybookEntry(handle: Long, entryIdUtf8: ByteArray): ByteArray
+    @JvmStatic external fun agentReducerClearPlaybook(handle: Long): ByteArray
+    @JvmStatic external fun agentReducerDismissPlaybookToast(handle: Long): ByteArray
     @JvmStatic external fun agentReducerGetStateJson(handle: Long): ByteArray
+
+    // Item 5: Session failure classification & user-facing reason formatting
+    @JvmStatic external fun classifySessionFailureJson(
+        errorCode: Int,
+        rawDetail: ByteArray,
+        directIp: Boolean,
+        authenticated: Boolean,
+        pathSwitching: Boolean,
+        switchingToRelay: Boolean,
+    ): ByteArray
+
+    internal fun parseSessionFailureJson(raw: String, errorCode: Int): SessionFailureInfo {
+        val fallbackMsg = "连接失败（错误码 $errorCode）"
+        val obj = runCatching { JSONObject(raw) }.getOrNull()
+        return SessionFailureInfo(
+            category = obj?.optString("category", "internal").orEmpty().ifEmpty { "internal" },
+            userMessage = obj?.optString("userMessage", fallbackMsg).orEmpty().ifEmpty { fallbackMsg },
+            shouldInvalidateSavedCode = obj?.optBoolean("shouldInvalidateSavedCode", false) ?: false,
+        )
+    }
+
+    fun classifySessionFailure(
+        errorCode: Int,
+        rawDetail: String = "",
+        directIp: Boolean = false,
+        authenticated: Boolean = false,
+        pathSwitching: Boolean = false,
+        switchingToRelay: Boolean = false,
+    ): SessionFailureInfo {
+        val raw = fromUtf8Bytes(
+            classifySessionFailureJson(
+                errorCode = errorCode,
+                rawDetail = utf8Bytes(rawDetail),
+                directIp = directIp,
+                authenticated = authenticated,
+                pathSwitching = pathSwitching,
+                switchingToRelay = switchingToRelay,
+            ),
+        )
+        return parseSessionFailureJson(raw, errorCode)
+    }
 }

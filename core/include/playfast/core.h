@@ -111,6 +111,23 @@ typedef enum pf_connection_mode {
 #define PF_MAX_BITRATE_KBPS 100000u
 #define PF_DEFAULT_BITRATE_KBPS 20000u
 
+/* 远程锁屏解锁凭据最大 UTF-8 字节数（仅在内存中加密传输，被控端零落盘）。 */
+#define PF_MAX_UNLOCK_SECRET_BYTES 128u
+
+typedef enum pf_unlock_kind {
+    PF_UNLOCK_PASSWORD = 0, /* Windows 系统密码（输入完毕自动补发 Enter） */
+    PF_UNLOCK_PIN = 1       /* Windows Hello PIN 码（输入最后一位自动提交，不额外补 Enter） */
+} pf_unlock_kind;
+
+typedef enum pf_unlock_status {
+    PF_UNLOCK_STATUS_NONE = 0,
+    PF_UNLOCK_STATUS_OK = 1,
+    PF_UNLOCK_STATUS_NOT_LOCKED = 2,
+    PF_UNLOCK_STATUS_UNSUPPORTED = 3,
+    PF_UNLOCK_STATUS_FAILED = 4,
+    PF_UNLOCK_STATUS_BUSY = 5
+} pf_unlock_status;
+
 typedef enum pf_codec {
     PF_CODEC_H264 = 1,
     PF_CODEC_HEVC = 2,
@@ -449,6 +466,10 @@ typedef struct pf_session_stats {
     uint32_t rx_bitrate_kbps;                 /* 控制端最近 500 ms 实测视频+FEC 接收码率（kbps） */
     uint32_t abr_disabled;                    /* 非 0：当前会话已切换为固定码率（关闭 ABR） */
     uint32_t display_modes_serial;            /* 被控端下发当前显示器可用物理分辨率列表时的递增版本号 */
+    uint32_t remote_locked;                   /* 非 0：被控端当前处于 Windows 锁屏态（WTS_SESSIONSTATE_LOCK） */
+    uint32_t remote_can_unlock;               /* 非 0：被控端具备 SYSTEM 服务锁屏解锁能力 */
+    uint32_t unlock_result_serial;            /* 最近一次远程解锁结果递增序号 */
+    uint32_t unlock_result_status;            /* pf_unlock_status */
 } pf_session_stats;
 
 /* 被控端：采集这台机器的一块屏幕，编码后发给连上来的控制端。不透明类型。 */
@@ -707,6 +728,15 @@ PF_API pf_result pf_session_get_display_modes(pf_session *session, pf_display_mo
  *   - refresh_hz 为 0 时由被控端挑选该分辨率下支持的最高刷新率。
  */
 PF_API pf_result pf_session_set_display_mode(pf_session *session, uint32_t width, uint32_t height, uint32_t refresh_hz);
+
+/*
+ * 向处于锁屏状态的被控端发起一次性远程解锁请求（走 TLS 1.3 QUIC 加密控制流，被控端仅在内存中使用并立刻擦除，绝不落盘）：
+ *   - kind：PF_UNLOCK_PASSWORD（输完按回车）或 PF_UNLOCK_PIN（不额外按回车）；
+ *   - secret_utf8 / byte_len：UTF-8 解锁凭据（1..PF_MAX_UNLOCK_SECRET_BYTES；当 send_sas 非 0 时允许为空以仅发 Ctrl+Alt+Del）；
+ *   - send_sas：非 0 时先触发系统 SAS（Ctrl+Alt+Del）再注入凭据。
+ */
+PF_API pf_result pf_session_unlock_remote(pf_session *session, pf_unlock_kind kind, const char *secret_utf8,
+                                          size_t byte_len, uint32_t send_sas);
 
 /*
  * 主动向远端发送一条 UTF-8 文本剪贴板消息（长度上限 PF_MAX_CLIPBOARD_BYTES）。

@@ -17,6 +17,17 @@ Rectangle {
     property int remotePhysicalWidth: 0
     property int remotePhysicalHeight: 0
     property string resolutionText: "--"
+    property string resolutionMode: "native"
+    property string bitrateMode: "auto"
+    property int bitrateKbps: 20000
+    property int targetBitrateKbps: 0
+    property int rxBitrateKbps: 0
+    property var displayModes: []
+    property bool displayModeModified: false
+    property int originalPhysicalWidth: 0
+    property int originalPhysicalHeight: 0
+    property int localScreenWidth: 0
+    property int localScreenHeight: 0
     property double latencyMs: -1
     property double rttMs: -1
     property string latencyText: "--"
@@ -48,11 +59,15 @@ Rectangle {
     property bool audioMuted: false
     property bool systemKeysGrabbed: true
     property bool mouseLocked: false
-    readonly property bool compactAgent: agentReady && width < 1060
+    readonly property bool compactAgent: agentReady && width < 1180
 
     signal agentRequested()
     signal displaySelected(int displayIndex)
     signal formatSelected(int codec, bool chroma444)
+    signal resolutionModeSelected(string mode)
+    signal displayModeSelected(int width, int height, int refreshHz)
+    signal restoreDisplayModeRequested()
+    signal bitrateChanged(int bitrateKbps, bool fixedMode)
     signal forceRelayRequested()
     signal restoreDirectRequested()
     signal audioMuteToggleRequested()
@@ -76,8 +91,27 @@ Rectangle {
         return "--"
     }
     readonly property bool canOneToOne: (remotePhysicalWidth > 0 && remotePhysicalHeight > 0) || (remoteWidth > 0 && remoteHeight > 0)
-    readonly property bool popupOpen: displayPopup.visible || codecPopup.visible || connectionPopup.visible || shortcutsPopup.visible
-    readonly property bool hovered: barHover.hovered || displayButton.hovered || codecButton.hovered
+    readonly property bool hasDisplayModes: displayModes !== null && displayModes !== undefined && displayModes.length > 0
+    readonly property var matchedLocalMode: {
+        if (!hasDisplayModes || localScreenWidth <= 0 || localScreenHeight <= 0)
+            return null
+        for (let i = 0; i < displayModes.length; ++i) {
+            const m = displayModes[i]
+            if (Number(m.width) === localScreenWidth && Number(m.height) === localScreenHeight)
+                return m
+        }
+        return null
+    }
+    readonly property bool showMatchLocalMode: matchedLocalMode !== null
+        && (localScreenWidth !== remotePhysicalWidth || localScreenHeight !== remotePhysicalHeight)
+    readonly property string bitrateButtonLabel: {
+        const mbps = Math.max(2, Math.round((bitrateKbps > 0 ? bitrateKbps : 20000) / 1000))
+        return bitrateMode === "fixed" ? (qsTr("固定") + " " + mbps + "M") : (mbps + "M")
+    }
+    readonly property bool popupOpen: resolutionPopup.visible || bitratePopup.visible
+        || displayPopup.visible || codecPopup.visible || connectionPopup.visible || shortcutsPopup.visible
+    readonly property bool hovered: barHover.hovered || resolutionMetric.hovered || bitrateButton.hovered
+        || displayButton.hovered || codecButton.hovered
         || chroma444Button.hovered || connectionButton.hovered || oneToOneButton.hovered || fullscreenButton.hovered
         || agentButton.hovered || muteButton.hovered || sysKeysButton.hovered || shortcutsButton.hovered
 
@@ -106,6 +140,8 @@ Rectangle {
     }
 
     function closePopups() {
+        resolutionPopup.close()
+        bitratePopup.close()
         displayPopup.close()
         codecPopup.close()
         connectionPopup.close()
@@ -149,8 +185,8 @@ Rectangle {
 
     component ToolbarDivider: Rectangle {
         Layout.alignment: Qt.AlignVCenter
-        Layout.leftMargin: 2
-        Layout.rightMargin: 2
+        Layout.leftMargin: bar.compactAgent ? 1 : 2
+        Layout.rightMargin: bar.compactAgent ? 1 : 2
         implicitWidth: 1
         implicitHeight: 14
         color: bar.dividerColor
@@ -160,28 +196,43 @@ Rectangle {
         anchors.fill: parent
         anchors.leftMargin: bar.compactAgent ? 6 : 12
         anchors.rightMargin: bar.compactAgent ? 6 : 10
-        spacing: bar.compactAgent ? 3 : 6
+        spacing: bar.compactAgent ? 2 : 6
 
-        // 1. 当前远程分辨率
-        Item {
+        // 1. 当前远程分辨率（点击下拉切换推流分辨率模式与远端系统物理分辨率）
+        AbstractButton {
             id: resolutionMetric
             objectName: "toolbarResolution"
-            visible: !bar.agentReady || bar.width >= 1060
+            visible: !bar.agentReady || bar.width >= 1080
             Layout.alignment: Qt.AlignVCenter
-            implicitWidth: resolutionRow.implicitWidth + 10
+            implicitWidth: resolutionRow.implicitWidth + leftPadding + rightPadding
             implicitHeight: 24
+            leftPadding: 6
+            rightPadding: 6
+            topPadding: 0
+            bottomPadding: 0
+            hoverEnabled: true
+            focusPolicy: Qt.NoFocus
 
-            RowLayout {
+            background: Rectangle {
+                radius: 6
+                color: (resolutionMetric.down || resolutionPopup.visible)
+                    ? bar.pressBg
+                    : (resolutionMetric.hovered ? bar.hoverBg : "transparent")
+                border.width: resolutionPopup.visible ? 1 : 0
+                border.color: bar.pillBorder
+                Behavior on color { ColorAnimation { duration: 90 } }
+            }
+
+            contentItem: RowLayout {
                 id: resolutionRow
-                anchors.centerIn: parent
-                spacing: 5
+                spacing: 4
 
                 HomeIcon {
                     Layout.alignment: Qt.AlignVCenter
                     width: 13
                     height: 13
                     glyph: "resolution"
-                    ink: bar.mutedInk
+                    ink: bar.displayModeModified ? bar.accent : bar.mutedInk
                 }
 
                 Text {
@@ -193,14 +244,23 @@ Rectangle {
                     font.pixelSize: 12
                     font.weight: Font.Medium
                 }
+
+                HomeIcon {
+                    Layout.alignment: Qt.AlignVCenter
+                    width: 10
+                    height: 10
+                    glyph: "chevron-down"
+                    ink: bar.mutedInk
+                }
             }
 
-            HoverHandler { id: resolutionHover }
+            HoverHandler { cursorShape: Qt.PointingHandCursor }
+
             AppToolTip {
                 objectName: "toolbarResolutionToolTip"
                 darkMode: bar.darkMode
                 useWindowPopup: bar.useWindowPopup
-                visible: resolutionHover.hovered
+                visible: resolutionMetric.hovered && !resolutionPopup.visible
                 delay: 400
                 text: (bar.remotePhysicalWidth > 0 && bar.remotePhysicalHeight > 0
                        && bar.remoteWidth > 0 && bar.remoteHeight > 0
@@ -210,6 +270,290 @@ Rectangle {
                         .arg(bar.remotePhysicalWidth).arg(bar.remotePhysicalHeight)
                     : qsTr("当前远程分辨率")
                 y: parent.height + 6
+            }
+
+            onClicked: {
+                bitratePopup.close()
+                displayPopup.close()
+                codecPopup.close()
+                connectionPopup.close()
+                shortcutsPopup.close()
+                if (resolutionPopup.visible)
+                    resolutionPopup.close()
+                else
+                    resolutionPopup.open()
+            }
+
+            Popup {
+                id: resolutionPopup
+                objectName: "toolbarResolutionPopup"
+                parent: resolutionMetric
+                popupType: bar.useWindowPopup ? Popup.Window : Popup.Item
+                x: 0
+                y: resolutionMetric.height + 4
+                width: 248
+                padding: 6
+                margins: 4
+                modal: false
+                focus: true
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+
+                background: Rectangle {
+                    radius: 8
+                    color: bar.popupBg
+                    border.width: 1
+                    border.color: bar.popupBorder
+                }
+
+                contentItem: ColumnLayout {
+                    spacing: 2
+
+                    Text {
+                        Layout.leftMargin: 8
+                        Layout.rightMargin: 8
+                        Layout.topMargin: 2
+                        Layout.bottomMargin: 3
+                        text: qsTr("画面分辨率模式")
+                        color: bar.mutedInk
+                        font.pixelSize: 11
+                    }
+
+                    Repeater {
+                        model: [
+                            { id: "native", label: qsTr("原生物理分辨率"), hint: qsTr("不降采样") },
+                            { id: "adaptive", label: qsTr("自适应窗口"), hint: qsTr("省带宽") },
+                            { id: "cap_2160p", label: qsTr("上限 4K"), hint: "3840×2160" },
+                            { id: "cap_1440p", label: qsTr("上限 2K"), hint: "2560×1440" },
+                            { id: "cap_1080p", label: qsTr("上限 1080p"), hint: "1920×1080" },
+                            { id: "cap_720p", label: qsTr("上限 720p"), hint: "1280×720" }
+                        ]
+                        delegate: AbstractButton {
+                            id: resModeOpt
+                            required property var modelData
+                            readonly property bool selected: bar.resolutionMode === modelData.id
+
+                            objectName: "toolbarResModeOption-" + modelData.id
+                            Layout.fillWidth: true
+                            implicitHeight: 24
+                            leftPadding: 8
+                            rightPadding: 8
+                            hoverEnabled: true
+                            focusPolicy: Qt.NoFocus
+
+                            background: Rectangle {
+                                radius: 6
+                                color: resModeOpt.down ? bar.pressBg : (resModeOpt.hovered ? bar.hoverBg : "transparent")
+                            }
+
+                            contentItem: RowLayout {
+                                spacing: 7
+                                Item {
+                                    Layout.alignment: Qt.AlignVCenter
+                                    implicitWidth: 13
+                                    implicitHeight: 13
+                                    HomeIcon {
+                                        visible: resModeOpt.selected
+                                        anchors.centerIn: parent
+                                        width: 13
+                                        height: 13
+                                        glyph: "check"
+                                        ink: bar.accent
+                                    }
+                                }
+                                Text {
+                                    Layout.alignment: Qt.AlignVCenter
+                                    text: resModeOpt.modelData.label
+                                    color: bar.primaryInk
+                                    font.pixelSize: 12
+                                    font.weight: resModeOpt.selected ? Font.DemiBold : Font.Normal
+                                }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    Layout.alignment: Qt.AlignVCenter
+                                    text: resModeOpt.modelData.hint
+                                    color: bar.mutedInk
+                                    font.pixelSize: 11
+                                }
+                            }
+
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            onClicked: {
+                                resolutionPopup.close()
+                                bar.resolutionModeSelected(resModeOpt.modelData.id)
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        visible: bar.hasDisplayModes
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        Layout.bottomMargin: 4
+                        Layout.leftMargin: 6
+                        Layout.rightMargin: 6
+                        height: 1
+                        color: bar.hairlineColor
+                    }
+
+                    RowLayout {
+                        visible: bar.hasDisplayModes
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 8
+                        Layout.rightMargin: 8
+                        Layout.bottomMargin: 2
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("远端系统分辨率（断连自动恢复）")
+                            color: bar.mutedInk
+                            font.pixelSize: 11
+                        }
+                    }
+
+                    AbstractButton {
+                        id: matchLocalBtn
+                        objectName: "toolbarMatchLocalModeOption"
+                        visible: bar.showMatchLocalMode
+                        Layout.fillWidth: true
+                        implicitHeight: 24
+                        leftPadding: 8
+                        rightPadding: 8
+                        hoverEnabled: true
+                        focusPolicy: Qt.NoFocus
+                        background: Rectangle {
+                            radius: 6
+                            color: matchLocalBtn.down ? bar.pressBg : (matchLocalBtn.hovered ? bar.hoverBg : Qt.alpha(bar.accent, 0.10))
+                        }
+                        contentItem: RowLayout {
+                            spacing: 6
+                            Text {
+                                Layout.fillWidth: true
+                                text: qsTr("适配本机分辨率 (%1×%2)").arg(bar.localScreenWidth).arg(bar.localScreenHeight)
+                                color: bar.accent
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                            }
+                        }
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        onClicked: {
+                            resolutionPopup.close()
+                            bar.displayModeSelected(bar.localScreenWidth, bar.localScreenHeight,
+                                                    bar.matchedLocalMode ? Number(bar.matchedLocalMode.refreshHz) : 0)
+                        }
+                    }
+
+                    AbstractButton {
+                        id: restoreModeBtn
+                        objectName: "toolbarRestoreDisplayModeOption"
+                        visible: bar.displayModeModified
+                        Layout.fillWidth: true
+                        implicitHeight: 24
+                        leftPadding: 8
+                        rightPadding: 8
+                        hoverEnabled: true
+                        focusPolicy: Qt.NoFocus
+                        background: Rectangle {
+                            radius: 6
+                            color: restoreModeBtn.down ? bar.pressBg : (restoreModeBtn.hovered ? bar.hoverBg : "transparent")
+                        }
+                        contentItem: RowLayout {
+                            spacing: 6
+                            Text {
+                                Layout.fillWidth: true
+                                text: (bar.originalPhysicalWidth > 0 && bar.originalPhysicalHeight > 0)
+                                    ? qsTr("恢复远端原分辨率 (%1×%2)").arg(bar.originalPhysicalWidth).arg(bar.originalPhysicalHeight)
+                                    : qsTr("恢复远端原分辨率")
+                                color: bar.darkMode ? "#f5c542" : "#9a6700"
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                            }
+                        }
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        onClicked: {
+                            resolutionPopup.close()
+                            bar.restoreDisplayModeRequested()
+                        }
+                    }
+
+                    Flickable {
+                        visible: bar.hasDisplayModes
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Math.min(130, displayModesCol.implicitHeight)
+                        contentWidth: width
+                        contentHeight: displayModesCol.implicitHeight
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                        ColumnLayout {
+                            id: displayModesCol
+                            width: parent.width
+                            spacing: 2
+
+                            Repeater {
+                                model: bar.displayModes
+                                delegate: AbstractButton {
+                                    id: dmOpt
+                                    required property var modelData
+                                    readonly property int mw: Number(modelData.width)
+                                    readonly property int mh: Number(modelData.height)
+                                    readonly property int mhz: Number(modelData.refreshHz || 0)
+                                    readonly property bool selected: mw === bar.remotePhysicalWidth && mh === bar.remotePhysicalHeight
+
+                                    objectName: "toolbarDisplayModeOption-" + mw + "x" + mh
+                                    Layout.fillWidth: true
+                                    implicitHeight: 28
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    hoverEnabled: true
+                                    focusPolicy: Qt.NoFocus
+
+                                    background: Rectangle {
+                                        radius: 6
+                                        color: dmOpt.down ? bar.pressBg : (dmOpt.hovered ? bar.hoverBg : "transparent")
+                                    }
+
+                                    contentItem: RowLayout {
+                                        spacing: 7
+                                        Item {
+                                            Layout.alignment: Qt.AlignVCenter
+                                            implicitWidth: 13
+                                            implicitHeight: 13
+                                            HomeIcon {
+                                                visible: dmOpt.selected
+                                                anchors.centerIn: parent
+                                                width: 13
+                                                height: 13
+                                                glyph: "check"
+                                                ink: bar.accent
+                                            }
+                                        }
+                                        Text {
+                                            Layout.alignment: Qt.AlignVCenter
+                                            text: dmOpt.mw + "×" + dmOpt.mh
+                                            color: bar.primaryInk
+                                            font.pixelSize: 12
+                                            font.weight: dmOpt.selected ? Font.DemiBold : Font.Normal
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                        Text {
+                                            visible: dmOpt.mhz > 0
+                                            Layout.alignment: Qt.AlignVCenter
+                                            text: dmOpt.mhz + " Hz"
+                                            color: bar.mutedInk
+                                            font.pixelSize: 11
+                                        }
+                                    }
+
+                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    onClicked: {
+                                        resolutionPopup.close()
+                                        bar.displayModeSelected(dmOpt.mw, dmOpt.mh, dmOpt.mhz)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -350,8 +694,11 @@ Rectangle {
             onClicked: {
                 if (!bar.hasMultipleDisplays)
                     return
+                resolutionPopup.close()
+                bitratePopup.close()
                 codecPopup.close()
                 connectionPopup.close()
+                shortcutsPopup.close()
                 if (displayPopup.visible)
                     displayPopup.close()
                 else
@@ -574,8 +921,11 @@ Rectangle {
             onClicked: {
                 if (!bar.hasMultipleFormats)
                     return
+                resolutionPopup.close()
+                bitratePopup.close()
                 displayPopup.close()
                 connectionPopup.close()
+                shortcutsPopup.close()
                 if (codecPopup.visible)
                     codecPopup.close()
                 else
@@ -769,9 +1119,308 @@ Rectangle {
             }
         }
 
-        ToolbarDivider {}
+        // 4c. 码率与画质控制按钮（支持 ABR 自适应上限 / 固定码率切换、画质预设与 2~100 Mbps 自定义滑块）
+        AbstractButton {
+            id: bitrateButton
+            objectName: "toolbarBitrateButton"
+            visible: bar.agentReady ? bar.width >= 1040 : bar.width >= 740
+            Layout.alignment: Qt.AlignVCenter
+            implicitWidth: bitrateRow.implicitWidth + leftPadding + rightPadding
+            implicitHeight: 24
+            leftPadding: 6
+            rightPadding: 6
+            topPadding: 0
+            bottomPadding: 0
+            hoverEnabled: true
+            focusPolicy: Qt.NoFocus
 
-        // 5. 当前连接方式（P2P直连 / UDP Relay；P2P直连可下拉强制中继，从P2P切到中继后可下拉切回直连）
+            background: Rectangle {
+                radius: 6
+                color: (bitrateButton.down || bitratePopup.visible)
+                    ? bar.pressBg
+                    : (bitrateButton.hovered ? bar.hoverBg : "transparent")
+                border.width: bitratePopup.visible ? 1 : 0
+                border.color: bar.pillBorder
+                Behavior on color { ColorAnimation { duration: 90 } }
+            }
+
+            contentItem: RowLayout {
+                id: bitrateRow
+                spacing: 4
+
+                HomeIcon {
+                    Layout.alignment: Qt.AlignVCenter
+                    width: 13
+                    height: 13
+                    glyph: "bitrate"
+                    ink: bar.bitrateMode === "fixed" ? bar.accent : bar.mutedInk
+                }
+
+                Text {
+                    id: bitrateLabel
+                    objectName: "toolbarBitrateText"
+                    Layout.alignment: Qt.AlignVCenter
+                    text: bar.bitrateButtonLabel
+                    color: bar.primaryInk
+                    font.pixelSize: 12
+                    font.weight: Font.Medium
+                }
+
+                HomeIcon {
+                    Layout.alignment: Qt.AlignVCenter
+                    width: 10
+                    height: 10
+                    glyph: "chevron-down"
+                    ink: bar.mutedInk
+                }
+            }
+
+            HoverHandler { cursorShape: Qt.PointingHandCursor }
+
+            AppToolTip {
+                darkMode: bar.darkMode
+                useWindowPopup: bar.useWindowPopup
+                visible: bitrateButton.hovered && !bitratePopup.visible
+                delay: 400
+                y: parent.height + 6
+                text: {
+                    const setMbps = Math.max(2, Math.round((bar.bitrateKbps > 0 ? bar.bitrateKbps : 20000) / 1000))
+                    const modeStr = bar.bitrateMode === "fixed" ? qsTr("固定码率") : qsTr("自适应上限")
+                    if (bar.rxBitrateKbps > 0) {
+                        const rxMbps = (bar.rxBitrateKbps / 1000.0).toFixed(1)
+                        return qsTr("视频码率：%1 %2 Mbps · 实时 %3 Mbps（点击热切换）").arg(modeStr).arg(setMbps).arg(rxMbps)
+                    }
+                    return qsTr("视频码率：%1 %2 Mbps（点击热切换）").arg(modeStr).arg(setMbps)
+                }
+            }
+
+            onClicked: {
+                resolutionPopup.close()
+                displayPopup.close()
+                codecPopup.close()
+                connectionPopup.close()
+                shortcutsPopup.close()
+                if (bitratePopup.visible)
+                    bitratePopup.close()
+                else
+                    bitratePopup.open()
+            }
+
+            Popup {
+                id: bitratePopup
+                objectName: "toolbarBitratePopup"
+                parent: bitrateButton
+                popupType: bar.useWindowPopup ? Popup.Window : Popup.Item
+                x: 0
+                y: bitrateButton.height + 4
+                width: 268
+                padding: 10
+                margins: 4
+                modal: false
+                focus: true
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+
+                background: Rectangle {
+                    radius: 8
+                    color: bar.popupBg
+                    border.width: 1
+                    border.color: bar.popupBorder
+                }
+
+                contentItem: ColumnLayout {
+                    spacing: 10
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("视频码率控制")
+                            color: bar.primaryInk
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            visible: bar.rxBitrateKbps > 0
+                            text: qsTr("实时 %1 Mbps").arg((bar.rxBitrateKbps / 1000.0).toFixed(1))
+                            color: bar.mutedInk
+                            font.pixelSize: 11
+                        }
+                    }
+
+                    // 自适应 ABR / 固定码率切换
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Repeater {
+                            model: [
+                                { id: "auto", label: qsTr("自适应 (ABR)") },
+                                { id: "fixed", label: qsTr("固定码率") }
+                            ]
+                            delegate: AbstractButton {
+                                id: brModeBtn
+                                required property var modelData
+                                readonly property bool selected: bar.bitrateMode === modelData.id
+                                objectName: "toolbarBitrateMode-" + modelData.id
+                                Layout.fillWidth: true
+                                implicitHeight: 28
+                                hoverEnabled: true
+                                focusPolicy: Qt.NoFocus
+
+                                background: Rectangle {
+                                    radius: 6
+                                    color: brModeBtn.selected
+                                        ? Qt.alpha(bar.accent, bar.darkMode ? 0.24 : 0.14)
+                                        : (brModeBtn.hovered ? bar.hoverBg : "transparent")
+                                    border.width: 1
+                                    border.color: brModeBtn.selected ? bar.accent : bar.pillBorder
+                                }
+                                contentItem: Text {
+                                    text: brModeBtn.modelData.label
+                                    color: brModeBtn.selected ? bar.accent : bar.primaryInk
+                                    font.pixelSize: 12
+                                    font.weight: brModeBtn.selected ? Font.DemiBold : Font.Normal
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                onClicked: {
+                                    if (!brModeBtn.selected)
+                                        bar.bitrateChanged(bar.bitrateKbps > 0 ? bar.bitrateKbps : 20000,
+                                                           brModeBtn.modelData.id === "fixed")
+                                }
+                            }
+                        }
+                    }
+
+                    // 快捷画质预设档位
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: 3
+                        columnSpacing: 6
+                        rowSpacing: 6
+
+                        Repeater {
+                            model: [
+                                { kbps: 4000, label: qsTr("流畅"), sub: "4M" },
+                                { kbps: 8000, label: qsTr("标清"), sub: "8M" },
+                                { kbps: 15000, label: qsTr("高清"), sub: "15M" },
+                                { kbps: 20000, label: qsTr("超清"), sub: "20M" },
+                                { kbps: 35000, label: qsTr("原画"), sub: "35M" },
+                                { kbps: 50000, label: qsTr("极清"), sub: "50M" }
+                            ]
+                            delegate: AbstractButton {
+                                id: brPresetBtn
+                                required property var modelData
+                                readonly property bool selected: Math.round(bar.bitrateKbps / 1000) === Math.round(modelData.kbps / 1000)
+                                objectName: "toolbarBitratePreset-" + modelData.kbps
+                                Layout.fillWidth: true
+                                implicitHeight: 34
+                                hoverEnabled: true
+                                focusPolicy: Qt.NoFocus
+
+                                background: Rectangle {
+                                    radius: 6
+                                    color: brPresetBtn.selected
+                                        ? Qt.alpha(bar.accent, bar.darkMode ? 0.24 : 0.14)
+                                        : (brPresetBtn.hovered ? bar.hoverBg : "transparent")
+                                    border.width: 1
+                                    border.color: brPresetBtn.selected ? bar.accent : bar.pillBorder
+                                }
+                                contentItem: Column {
+                                    anchors.centerIn: parent
+                                    spacing: 1
+                                    Text {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        text: brPresetBtn.modelData.label
+                                        color: brPresetBtn.selected ? bar.accent : bar.primaryInk
+                                        font.pixelSize: 11
+                                        font.weight: brPresetBtn.selected ? Font.DemiBold : Font.Normal
+                                    }
+                                    Text {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        text: brPresetBtn.modelData.sub
+                                        color: bar.mutedInk
+                                        font.pixelSize: 10
+                                    }
+                                }
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                onClicked: {
+                                    bar.bitrateChanged(brPresetBtn.modelData.kbps, bar.bitrateMode === "fixed")
+                                }
+                            }
+                        }
+                    }
+
+                    // 2 ~ 100 Mbps 自定义码率滑块
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text {
+                                Layout.fillWidth: true
+                                text: bar.bitrateMode === "fixed" ? qsTr("目标固定码率") : qsTr("最高码率上限")
+                                color: bar.mutedInk
+                                font.pixelSize: 11
+                            }
+                            Text {
+                                objectName: "toolbarBitrateSliderValue"
+                                text: Math.round(bitrateSlider.value) + " Mbps"
+                                color: bar.primaryInk
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                        }
+
+                        Slider {
+                            id: bitrateSlider
+                            objectName: "toolbarBitrateSlider"
+                            Layout.fillWidth: true
+                            from: 2
+                            to: 100
+                            stepSize: 1
+                            live: true
+                            property bool dragging: false
+                            property int pendingMbps: 20
+                            Binding {
+                                target: bitrateSlider
+                                property: "value"
+                                value: Math.max(2, Math.min(100, Math.round((bar.bitrateKbps > 0 ? bar.bitrateKbps : 20000) / 1000)))
+                                when: !bitrateSlider.pressed && !bitrateSlider.dragging
+                                restoreMode: Binding.RestoreBindingOrValue
+                            }
+                            onPressedChanged: {
+                                if (pressed) {
+                                    dragging = true
+                                    pendingMbps = Math.round(value)
+                                } else if (dragging) {
+                                    const commitMbps = pendingMbps
+                                    bar.bitrateChanged(commitMbps * 1000, bar.bitrateMode === "fixed")
+                                    dragging = false
+                                }
+                            }
+                            onMoved: {
+                                pendingMbps = Math.round(value)
+                                if (!pressed) {
+                                    bar.bitrateChanged(pendingMbps * 1000, bar.bitrateMode === "fixed")
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text { text: "2 Mbps"; color: bar.mutedInk; font.pixelSize: 10 }
+                            Item { Layout.fillWidth: true }
+                            Text { text: "100 Mbps"; color: bar.mutedInk; font.pixelSize: 10 }
+                        }
+                    }
+                }
+            }
+        }
+
+        ToolbarDivider {}
         AbstractButton {
             id: connectionButton
             objectName: "toolbarConnectionButton"
@@ -873,8 +1522,11 @@ Rectangle {
             onClicked: {
                 if (!bar.hasConnectionDropdown)
                     return
+                resolutionPopup.close()
+                bitratePopup.close()
                 displayPopup.close()
                 codecPopup.close()
+                shortcutsPopup.close()
                 if (connectionPopup.visible)
                     connectionPopup.close()
                 else
@@ -1233,6 +1885,8 @@ Rectangle {
             }
 
             onClicked: {
+                resolutionPopup.close()
+                bitratePopup.close()
                 displayPopup.close()
                 codecPopup.close()
                 connectionPopup.close()

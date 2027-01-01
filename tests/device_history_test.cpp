@@ -58,7 +58,9 @@ int main(int argc, char **argv)
         || firstRow.value("platform") != QStringLiteral("windows")
         || secondRow.value("hostName").toString().size() != 0
         || secondRow.value("platform") != QStringLiteral("macos")
-        || firstRow.size() != 4 || history.find(first)->pairingCode() != changed
+        || firstRow.size() != 7 || firstRow.value("hasUnlockSecret").toBool()
+        || firstRow.contains("unlockSecret") || firstRow.contains("credential")
+        || history.find(first)->pairingCode() != changed
         || history.find(first)->preferredCodec != QStringLiteral("hevc")
         || !history.find(first)->preferredChroma444
         || history.find(second)->preferredCodec != QStringLiteral("h264")
@@ -89,6 +91,21 @@ int main(int argc, char **argv)
         || restored.find(first)->preferredCodec != QStringLiteral("hevc")
         || !restored.find(first)->preferredChroma444
         || restored.model().size() != 2) return 10;
+    // Local DPAPI unlock credential must round-trip without leaking plaintext to disk.
+    const QString unlockPass = QStringLiteral("MySecret!Unlock#2026");
+    if (!restored.setUnlockCredential(first, unlockPass, QStringLiteral("password"), true)) return 32;
+    restored.save(settings);
+    settings.sync();
+    {
+        QFile unlockFile(settings.fileName());
+        if (!unlockFile.open(QIODevice::ReadOnly) || unlockFile.readAll().contains(unlockPass.toUtf8())) return 33;
+    }
+    DeviceHistory unlockRestored;
+    unlockRestored.load(settings);
+    const auto *uDev = unlockRestored.find(first);
+    if (!uDev || !uDev->hasUnlockSecret() || uDev->unlockSecret() != unlockPass
+        || uDev->unlockKind != QStringLiteral("password") || !uDev->autoUnlock) return 34;
+    if (!unlockRestored.clearUnlockCredential(first) || unlockRestored.find(first)->hasUnlockSecret()) return 35;
 #else
     if (!device->pairingCode().isEmpty()) return 8;
 #endif

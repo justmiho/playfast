@@ -2,9 +2,11 @@
 
 #include "playfast/agent.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QSettings>
 #include <QStringList>
 #include <QVariantMap>
@@ -22,6 +24,12 @@
 #include <windows.h>
 #include <objbase.h>
 #include <sapi.h>
+#include <winhttp.h>
+#else
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QUrl>
 #endif
 
 namespace {
@@ -44,7 +52,7 @@ void wipeQByteArray(QByteArray &buf)
     buf.clear();
 }
 
-pf::client::AgentReducerOptions makeDesktopReducerOptions()
+pf::client::AgentReducerOptions makeDesktopReducerOptions(bool localMode)
 {
     pf::client::AgentReducerOptions opts;
     opts.msg_ws_json = PF_AGENT_MSG_WS_JSON;
@@ -54,16 +62,24 @@ pf::client::AgentReducerOptions makeDesktopReducerOptions()
     opts.require_local_config = false;
     opts.hydrate_on_bar_visible = true;
     opts.initial_bar_visible = false;
-    opts.messages.host_unavailable = "当前未连接到被控端 MiniSkydive 服务，请连接后再试。";
+    if (localMode) {
+        opts.messages.host_unavailable = "本机 MiniSkydive 未就绪，请先在「设置 → AI 助手」安装 AI Core 运行时。";
+        opts.messages.uipi_error =
+            "目标窗口为管理员权限（Windows UIPI 拦截）。请在「设置 → 系统服务」安装并启用 SYSTEM 后台服务，即可支持本机管理员窗口操作。";
+        opts.messages.goal_staged_offline = "本机 MiniSkydive 尚未就绪，目标已暂存。";
+        opts.messages.goal_resume_offline = "本机 MiniSkydive 未就绪，请检查 AI Core 运行时安装状态。";
+    } else {
+        opts.messages.host_unavailable = "当前未连接到被控端 MiniSkydive 服务，请连接后再试。";
+        opts.messages.uipi_error =
+            "目标窗口为管理员权限（Windows UIPI 拦截）。请在被控端 Playfast「设置 → 后台被控与管理员权限控制」安装并启用 SYSTEM 后台服务，或以管理员权限运行被控端。";
+        opts.messages.goal_staged_offline = "当前未连接到被控端 MiniSkydive 服务，目标已暂存。";
+        opts.messages.goal_resume_offline = "当前未连接到被控端 MiniSkydive 服务，请连接后再试。";
+    }
     opts.messages.mic_error = "无法打开本机麦克风，请检查 Windows 隐私 → 麦克风设置。";
-    opts.messages.uipi_error =
-        "目标窗口为管理员权限（Windows UIPI 拦截）。请在被控端 Playfast「设置 → 后台被控与管理员权限控制」安装并启用 SYSTEM 后台服务，或以管理员权限运行被控端。";
     opts.messages.config_saved_offline = "已保存到本机，连接后自动生效";
     opts.messages.config_applying = "正在应用…";
     opts.messages.config_applied = "设置已生效";
     opts.messages.stale_task_note = "连接已断开，任务已中断。";
-    opts.messages.goal_staged_offline = "当前未连接到被控端 MiniSkydive 服务，目标已暂存。";
-    opts.messages.goal_resume_offline = "当前未连接到被控端 MiniSkydive 服务，请连接后再试。";
     return opts;
 }
 
@@ -150,9 +166,10 @@ QVariantList buildDisplaysModel(const std::vector<pf::client::AgentRemoteDisplay
 
 } // namespace
 
-AgentController::AgentController(QObject *parent)
+AgentController::AgentController(QObject *parent, bool localMode)
     : QObject(parent),
-      m_reducer(makeDesktopReducerOptions(), [this]() -> std::pair<std::string, std::string> {
+      m_localMode(localMode),
+      m_reducer(makeDesktopReducerOptions(localMode), [this]() -> std::pair<std::string, std::string> {
           const QJsonObject cfg = m_settings.buildRemoteConfigPayload(true);
           QByteArray compact = QJsonDocument(cfg).toJson(QJsonDocument::Compact);
           std::string json(compact.constData(), static_cast<size_t>(compact.size()));
@@ -161,7 +178,7 @@ AgentController::AgentController(QObject *parent)
       })
 {
     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.load(settings);
+    m_settings.load(settings, m_localMode);
     syncReducerSettingsMeta();
     syncCachesFromState(true);
 
@@ -173,6 +190,7 @@ AgentController::AgentController(QObject *parent)
 AgentController::~AgentController()
 {
     stopNativeTts();
+    ++(*m_fetchGen);
 }
 
 void AgentController::setSendCallback(SendLineFn fn)
@@ -180,11 +198,107 @@ void AgentController::setSendCallback(SendLineFn fn)
     m_sendLine = std::move(fn);
 }
 
+void AgentController::reloadSettingsFromDisk()
+{
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.load(settings, m_localMode);
+    syncReducerSettingsMeta();
+    if (m_reducer.state().session_connected) {
+        applyEffects(m_reducer.sync_updated_config());
+    }
+    emit settingsChanged();
+    emit overlayChanged();
+}
+
 void AgentController::syncReducerSettingsMeta()
 {
-    const bool configured = !m_settings.url.isEmpty() || m_settings.hasApiKey();
+    const bool configured = m_settings.isConfigured();
     m_reducer.update_settings_meta(configured, m_settings.virtualCursor, m_settings.routeRepliesToCaptions,
                                    m_settings.ttsEnabled, m_settings.displayTarget.toStdString());
+}
+
+bool AgentController::fastIsRealtime() const
+{
+    return pf::client::is_realtime_dialect(m_settings.dialect.toStdString());
+}
+
+QVariantList AgentController::fastModelPool() const
+{
+    QVariantList out;
+    for (const auto &ch : m_settings.channels) {
+        if (!ch.enabled) continue;
+        const QString pid = QString::fromStdString(ch.id);
+        const QString pname = QString::fromStdString(ch.name);
+        const QString pdialect = QString::fromStdString(ch.dialect);
+        const bool isRt = pf::client::is_realtime_dialect(ch.dialect);
+        const QString badge = (ch.dialect == "openai_realtime") ? QStringLiteral("Realtime")
+                            : (ch.dialect == "gemini_live")     ? QStringLiteral("Live")
+                                                                : QStringLiteral("VLM");
+        if (ch.models.empty() && isRt) {
+            const QString pm = QString::fromStdString(pf::client::dialect_preset_model(ch.dialect));
+            if (!pm.isEmpty()) {
+                QVariantMap row;
+                row.insert(QStringLiteral("key"), pid + QLatin1Char('/') + pm);
+                row.insert(QStringLiteral("providerId"), pid);
+                row.insert(QStringLiteral("providerName"), pname);
+                row.insert(QStringLiteral("dialect"), pdialect);
+                row.insert(QStringLiteral("badge"), badge);
+                row.insert(QStringLiteral("model"), pm);
+                row.insert(QStringLiteral("label"), pname + QStringLiteral(" / ") + pm);
+                row.insert(QStringLiteral("isRealtime"), isRt);
+                out.append(row);
+            }
+            continue;
+        }
+        for (const auto &m : ch.models) {
+            const QString mid = QString::fromStdString(m);
+            if (mid.isEmpty()) continue;
+            QVariantMap row;
+            row.insert(QStringLiteral("key"), pid + QLatin1Char('/') + mid);
+            row.insert(QStringLiteral("providerId"), pid);
+            row.insert(QStringLiteral("providerName"), pname);
+            row.insert(QStringLiteral("dialect"), pdialect);
+            row.insert(QStringLiteral("badge"), badge);
+            row.insert(QStringLiteral("model"), mid);
+            row.insert(QStringLiteral("label"), pname + QStringLiteral(" / ") + mid);
+            row.insert(QStringLiteral("isRealtime"), isRt);
+            out.append(row);
+        }
+    }
+    return out;
+}
+
+QVariantList AgentController::slowModelPool() const
+{
+    QVariantList out;
+    {
+        QVariantMap follow;
+        follow.insert(QStringLiteral("key"), QStringLiteral("follow_fast"));
+        follow.insert(QStringLiteral("mode"), QStringLiteral("follow_fast"));
+        follow.insert(QStringLiteral("providerId"), QString());
+        follow.insert(QStringLiteral("providerName"), QString());
+        follow.insert(QStringLiteral("model"), QString());
+        follow.insert(QStringLiteral("label"), QStringLiteral("跟随快脑（同模型共享缓存）"));
+        out.append(follow);
+    }
+    for (const auto &ch : m_settings.channels) {
+        if (!ch.enabled || pf::client::is_realtime_dialect(ch.dialect)) continue;
+        const QString pid = QString::fromStdString(ch.id);
+        const QString pname = QString::fromStdString(ch.name);
+        for (const auto &m : ch.models) {
+            const QString mid = QString::fromStdString(m);
+            if (mid.isEmpty()) continue;
+            QVariantMap row;
+            row.insert(QStringLiteral("key"), pid + QLatin1Char('/') + mid);
+            row.insert(QStringLiteral("mode"), QStringLiteral("custom"));
+            row.insert(QStringLiteral("providerId"), pid);
+            row.insert(QStringLiteral("providerName"), pname);
+            row.insert(QStringLiteral("model"), mid);
+            row.insert(QStringLiteral("label"), pname + QStringLiteral(" / ") + mid);
+            out.append(row);
+        }
+    }
+    return out;
 }
 
 void AgentController::syncCachesFromState(bool forceAll)
@@ -278,7 +392,9 @@ void AgentController::onTunnelMessage(quint32 kind, const QByteArray &jsonUtf8)
         emit settingsChanged();
     }
     if (before.reply_seq != after.reply_seq || before.caption_seq != after.caption_seq ||
-        before.reply_text != after.reply_text || before.caption_text != after.caption_text) {
+        before.reply_text != after.reply_text || before.caption_text != after.caption_text ||
+        before.playbook_toast_id != after.playbook_toast_id ||
+        before.playbook_toast_rule != after.playbook_toast_rule) {
         emit replyChanged();
     }
     if (before.goal_text != after.goal_text || before.goal_state != after.goal_state ||
@@ -310,6 +426,7 @@ void AgentController::tickExpiry()
     const auto beforeCaption = m_reducer.state().caption_text;
     const auto beforeReplySeq = m_reducer.state().reply_seq;
     const auto beforeCaptionSeq = m_reducer.state().caption_seq;
+    const auto beforePbToast = m_reducer.state().playbook_toast_id;
     const bool beforeCursor = m_reducer.state().cursor_visible;
     const size_t beforeInk = m_reducer.state().ink_items.size();
     const size_t beforeRipples = m_reducer.state().ripples.size();
@@ -322,7 +439,8 @@ void AgentController::tickExpiry()
     const auto &after = m_reducer.state();
     syncCachesFromState();
     if (beforeReply != after.reply_text || beforeCaption != after.caption_text ||
-        beforeReplySeq != after.reply_seq || beforeCaptionSeq != after.caption_seq) {
+        beforeReplySeq != after.reply_seq || beforeCaptionSeq != after.caption_seq ||
+        beforePbToast != after.playbook_toast_id) {
         emit replyChanged();
     }
     if (beforeCursor != after.cursor_visible || beforeInk != after.ink_items.size() ||
@@ -468,7 +586,8 @@ void AgentController::clearGoal()
 void AgentController::syncPlayfastConfigPatch()
 {
     const std::string patch = pf::client::build_playfast_patch_json(
-        m_settings.maxStepsPerTask, m_settings.clickHoverMs, m_settings.clickHoldMs, m_settings.remoteEscStop);
+        m_settings.maxStepsPerTask, m_settings.clickHoverMs, m_settings.clickHoldMs,
+        m_settings.remoteEscStop, m_settings.playbookEnabled);
     applyEffects(m_reducer.push_partial_config(patch));
 }
 
@@ -478,9 +597,10 @@ void AgentController::setMaxStepsPerTask(int steps)
     if (m_settings.maxStepsPerTask == clamped) return;
     m_settings.maxStepsPerTask = clamped;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.save(s);
+    m_settings.save(s, m_localMode);
     syncPlayfastConfigPatch();
     emit settingsChanged();
+    emit settingsPersisted();
 }
 
 void AgentController::setClickTiming(int hoverMs, int holdMs)
@@ -491,9 +611,10 @@ void AgentController::setClickTiming(int hoverMs, int holdMs)
     m_settings.clickHoverMs = normHover;
     m_settings.clickHoldMs = normHold;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.save(s);
+    m_settings.save(s, m_localMode);
     syncPlayfastConfigPatch();
     emit settingsChanged();
+    emit settingsPersisted();
 }
 
 void AgentController::setGameClickMode(bool gameCompatible)
@@ -510,9 +631,10 @@ void AgentController::setRemoteEscStop(bool on)
     if (m_settings.remoteEscStop == on) return;
     m_settings.remoteEscStop = on;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.save(s);
+    m_settings.save(s, m_localMode);
     syncPlayfastConfigPatch();
     emit settingsChanged();
+    emit settingsPersisted();
 }
 
 void AgentController::setVirtualCursor(bool on)
@@ -520,10 +642,11 @@ void AgentController::setVirtualCursor(bool on)
     if (m_settings.virtualCursor == on) return;
     m_settings.virtualCursor = on;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.save(s);
+    m_settings.save(s, m_localMode);
     syncReducerSettingsMeta();
     applyEffects(m_reducer.push_partial_config(on ? R"({"virtual_cursor":true})" : R"({"virtual_cursor":false})"));
     emit settingsChanged();
+    emit settingsPersisted();
     emit overlayChanged();
 }
 
@@ -532,9 +655,10 @@ void AgentController::setRouteRepliesToCaptions(bool on)
     if (m_settings.routeRepliesToCaptions == on) return;
     m_settings.routeRepliesToCaptions = on;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.save(s);
+    m_settings.save(s, m_localMode);
     syncReducerSettingsMeta();
     emit settingsChanged();
+    emit settingsPersisted();
 }
 
 void AgentController::setTtsEnabled(bool on)
@@ -543,10 +667,11 @@ void AgentController::setTtsEnabled(bool on)
     m_settings.ttsEnabled = on;
     if (!on) stopNativeTts();
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.save(s);
+    m_settings.save(s, m_localMode);
     syncReducerSettingsMeta();
     applyEffects(m_reducer.push_partial_config(on ? R"({"tts":{"enabled":true}})" : R"({"tts":{"enabled":false}})"));
     emit settingsChanged();
+    emit settingsPersisted();
 }
 
 void AgentController::setDeviceTarget(const QString &target)
@@ -555,9 +680,10 @@ void AgentController::setDeviceTarget(const QString &target)
     if (m_settings.deviceTarget == norm) return;
     m_settings.deviceTarget = norm;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.save(s);
+    m_settings.save(s, m_localMode);
     applyEffects(m_reducer.push_device_target(norm.toStdString()));
     emit settingsChanged();
+    emit settingsPersisted();
 }
 
 void AgentController::setDisplayTarget(const QString &target)
@@ -566,12 +692,13 @@ void AgentController::setDisplayTarget(const QString &target)
     if (m_settings.displayTarget == norm) return;
     m_settings.displayTarget = norm;
     QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.save(s);
+    m_settings.save(s, m_localMode);
     syncReducerSettingsMeta();
     const QJsonObject payload{{QStringLiteral("display_target"), norm}};
     const QByteArray json = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     applyEffects(m_reducer.push_partial_config(std::string_view(json.constData(), static_cast<size_t>(json.size()))));
     emit settingsChanged();
+    emit settingsPersisted();
 }
 
 void AgentController::refreshRemoteDisplays()
@@ -593,18 +720,91 @@ void AgentController::saveConfig(const QString &dialect, const QString &url, con
         return;
     }
 
-    m_settings.dialect = QString::fromStdString(pf::client::normalize_dialect(dialect.toStdString()));
-    m_settings.url = AgentSettings::cleanAsciiField(url);
-    m_settings.model = AgentSettings::cleanAsciiField(model);
-    if (clearApiKey) {
-        m_settings.clearApiKey();
-    } else if (!apiKey.trimmed().isEmpty()) {
-        m_settings.setApiKey(apiKey);
+    const QString normDialect = QString::fromStdString(pf::client::normalize_dialect(dialect.toStdString()));
+    const QString cleanUrl = AgentSettings::cleanAsciiField(url);
+    const QString cleanModel = AgentSettings::cleanAsciiField(model);
+    const QString normAsrMode = QString::fromStdString(pf::client::normalize_asr_mode(asrMode.toStdString()));
+    const QString cleanAsrEndpoint = AgentSettings::cleanAsciiField(asrEndpoint);
+
+    const bool effAsrHasKey = !clearAsrApiKey && (!asrApiKey.trimmed().isEmpty() || m_settings.hasAsrApiKey());
+    if (normAsrMode == QStringLiteral("http") &&
+        pf::client::is_insecure_public_cleartext_endpoint(cleanAsrEndpoint.toStdString(), effAsrHasKey)) {
+        m_reducer.set_save_notice("安全拦截：公网 ASR 接口携带语音密钥时须使用 HTTPS（仅本机或内网支持明文 HTTP）。", false);
+        emit settingsChanged();
+        return;
     }
 
-    m_settings.asrMode = QString::fromStdString(pf::client::normalize_asr_mode(asrMode.toStdString()));
+    if (!cleanUrl.isEmpty() || !cleanModel.isEmpty() || !apiKey.trimmed().isEmpty() || clearApiKey ||
+        !m_settings.channels.empty()) {
+        QString targetChId = m_settings.fastProviderId.isEmpty() ? QStringLiteral("ch_default")
+                                                                 : m_settings.fastProviderId;
+        const pf::client::AgentProviderChannel *curFastCh = nullptr;
+        for (const auto &ch : m_settings.channels) {
+            if (QString::fromStdString(ch.id) == targetChId) {
+                curFastCh = &ch;
+                break;
+            }
+        }
+
+        // In Floating Bar quick-save mode, never overwrite an existing channel of a different protocol/URL!
+        if (quick && curFastCh != nullptr) {
+            const QString curChDialect = QString::fromStdString(curFastCh->dialect);
+            const QString curChUrl = QString::fromStdString(curFastCh->base_url);
+            const bool incompatible = (curChDialect != normDialect) ||
+                                      (!curChUrl.isEmpty() && !cleanUrl.isEmpty() && curChUrl != cleanUrl);
+            if (incompatible) {
+                QString matchedId;
+                for (const auto &ch : m_settings.channels) {
+                    const QString cd = QString::fromStdString(ch.dialect);
+                    const QString cu = QString::fromStdString(ch.base_url);
+                    if (cd == normDialect && (cu == cleanUrl || (cu.isEmpty() && cleanUrl.isEmpty()))) {
+                        matchedId = QString::fromStdString(ch.id);
+                        break;
+                    }
+                }
+                targetChId = matchedId; // empty string allocates a fresh channel without clobbering `curFastCh`
+            }
+        }
+
+        bool existingChHasKey = false;
+        QString existingName;
+        QStringList mergedModels;
+        if (!targetChId.isEmpty()) {
+            for (const auto &ch : m_settings.channels) {
+                if (QString::fromStdString(ch.id) == targetChId) {
+                    existingChHasKey = ch.has_api_key();
+                    existingName = QString::fromStdString(ch.name);
+                    for (const auto &m : ch.models) mergedModels.append(QString::fromStdString(m));
+                    break;
+                }
+            }
+        }
+        const bool effFastHasKey = !clearApiKey && (!apiKey.trimmed().isEmpty() || existingChHasKey);
+        if (pf::client::is_insecure_public_cleartext_endpoint(cleanUrl.toStdString(), effFastHasKey)) {
+            m_reducer.set_save_notice("安全拦截：公网接口携带 API 密钥时须使用 HTTPS / WSS（仅本机或局域网支持明文 HTTP）。", false);
+            emit settingsChanged();
+            return;
+        }
+
+        if (!cleanModel.isEmpty() && !mergedModels.contains(cleanModel)) {
+            mergedModels.prepend(cleanModel);
+        }
+        const QString assignedId = m_settings.upsertChannel(
+            targetChId, existingName, normDialect, cleanUrl, mergedModels, apiKey, clearApiKey, true);
+        m_settings.fastProviderId = assignedId;
+        if (!cleanModel.isEmpty()) {
+            m_settings.fastModel = cleanModel;
+        }
+        m_settings.normalizeAndSync();
+    } else {
+        m_settings.dialect = normDialect;
+        m_settings.url = cleanUrl;
+        m_settings.model = cleanModel;
+    }
+
+    m_settings.asrMode = normAsrMode;
     m_settings.asrProfile = QString::fromStdString(pf::client::normalize_asr_profile(asrProfile.toStdString()));
-    m_settings.asrEndpoint = AgentSettings::cleanAsciiField(asrEndpoint);
+    m_settings.asrEndpoint = cleanAsrEndpoint;
     m_settings.asrModel = AgentSettings::cleanAsciiField(asrModel);
     if (clearAsrApiKey) {
         m_settings.clearAsrApiKey();
@@ -618,11 +818,330 @@ void AgentController::saveConfig(const QString &dialect, const QString &url, con
     }
 
     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    m_settings.save(settings);
+    m_settings.save(settings, m_localMode);
     syncReducerSettingsMeta();
     const auto fx = m_reducer.sync_updated_config();
     applyEffects(fx);
     emit settingsChanged();
+    emit settingsPersisted();
+}
+
+QString AgentController::saveProviderChannel(const QString &id, const QString &name, const QString &dialect,
+                                             const QString &baseUrl, const QStringList &models,
+                                             const QString &plainApiKey, bool clearApiKey, bool enabled,
+                                             bool deferCommit)
+{
+    bool existingHasKey = false;
+    for (const auto &ch : m_settings.channels) {
+        if (QString::fromStdString(ch.id) == id.trimmed()) {
+            existingHasKey = ch.has_api_key();
+            break;
+        }
+    }
+    const bool effHasKey = !clearApiKey && (!plainApiKey.trimmed().isEmpty() || existingHasKey);
+    if (pf::client::is_insecure_public_cleartext_endpoint(baseUrl.toStdString(), effHasKey)) {
+        m_reducer.set_save_notice("安全拦截：公网接口携带 API 密钥时须使用 HTTPS / WSS（仅本机或局域网支持明文 HTTP）。", false);
+        emit settingsChanged();
+        return {};
+    }
+
+    const QString assignedId =
+        m_settings.upsertChannel(id, name, dialect, baseUrl, models, plainApiKey, clearApiKey, enabled);
+    if (!deferCommit) {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        m_settings.save(settings, m_localMode);
+        syncReducerSettingsMeta();
+        applyEffects(m_reducer.sync_updated_config());
+        emit settingsChanged();
+        emit settingsPersisted();
+    }
+    return assignedId;
+}
+
+void AgentController::removeProviderChannel(const QString &id)
+{
+    if (!m_settings.removeChannel(id)) return;
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(settings, m_localMode);
+    syncReducerSettingsMeta();
+    applyEffects(m_reducer.sync_updated_config());
+    emit settingsChanged();
+    emit settingsPersisted();
+}
+
+void AgentController::selectFastBrain(const QString &providerId, const QString &model)
+{
+    m_settings.fastProviderId = providerId.trimmed();
+    m_settings.fastModel = AgentSettings::cleanAsciiField(model);
+    m_settings.normalizeAndSync();
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(settings, m_localMode);
+    syncReducerSettingsMeta();
+    applyEffects(m_reducer.sync_updated_config());
+    emit settingsChanged();
+    emit settingsPersisted();
+}
+
+void AgentController::selectSlowBrain(const QString &mode, const QString &providerId, const QString &model,
+                                      const QString &reasoningEffort)
+{
+    m_settings.slowMode = QString::fromStdString(pf::client::normalize_slow_mode(mode.toStdString()));
+    m_settings.slowProviderId = providerId.trimmed();
+    m_settings.slowModel = AgentSettings::cleanAsciiField(model);
+    m_settings.slowReasoningEffort =
+        QString::fromStdString(pf::client::normalize_slow_reasoning_effort(reasoningEffort.toStdString()));
+    m_settings.normalizeAndSync();
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(settings, m_localMode);
+    syncReducerSettingsMeta();
+    applyEffects(m_reducer.sync_updated_config());
+    emit settingsChanged();
+    emit settingsPersisted();
+}
+
+void AgentController::setSlowReasoningEffort(const QString &effort)
+{
+    const QString norm = QString::fromStdString(pf::client::normalize_slow_reasoning_effort(effort.toStdString()));
+    if (m_settings.slowReasoningEffort == norm) return;
+    m_settings.slowReasoningEffort = norm;
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(settings, m_localMode);
+    applyEffects(m_reducer.sync_updated_config());
+    emit settingsChanged();
+    emit settingsPersisted();
+}
+
+void AgentController::setPlaybookEnabled(bool on)
+{
+    if (m_settings.playbookEnabled == on) return;
+    m_settings.playbookEnabled = on;
+    QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(s, m_localMode);
+    syncPlayfastConfigPatch();
+    emit settingsChanged();
+    emit settingsPersisted();
+}
+
+void AgentController::clearPlaybook()
+{
+    applyEffects(m_reducer.clear_playbook());
+    emit replyChanged();
+    emit settingsChanged();
+    emit stateChanged();
+}
+
+void AgentController::undoPlaybookToast()
+{
+    applyEffects(m_reducer.undo_playbook_entry());
+    emit replyChanged();
+    emit stateChanged();
+}
+
+void AgentController::dismissPlaybookToast()
+{
+    if (!m_reducer.state().has_playbook_toast()) return;
+    m_reducer.dismiss_playbook_toast();
+    emit replyChanged();
+}
+
+void AgentController::fetchProviderModels(const QString &channelId, const QString &draftBaseUrl,
+                                          const QString &draftPlainApiKey, bool skipSavedFallback)
+{
+    const std::string modelsUrl = pf::client::build_openai_models_url(draftBaseUrl.toStdString());
+    if (modelsUrl.empty()) {
+        m_fetchingModels = false;
+        m_modelsFetchOk = false;
+        m_modelsFetchStatus = QStringLiteral("请先填写有效的 HTTP(S) 接口地址（Realtime WebSocket 无需拉取列表）");
+        emit modelsFetchChanged();
+        emit modelsFetched(channelId, {}, false, m_modelsFetchStatus);
+        return;
+    }
+
+    QByteArray tokenUtf8 = AgentSettings::cleanAsciiField(draftPlainApiKey).toUtf8();
+    if (tokenUtf8.isEmpty() && !skipSavedFallback && !channelId.trimmed().isEmpty()) {
+        tokenUtf8 = m_settings.decryptChannelApiKeyUtf8(channelId);
+    }
+    if (pf::client::is_insecure_public_cleartext_endpoint(draftBaseUrl.toStdString(), !tokenUtf8.isEmpty())) {
+        wipeQByteArray(tokenUtf8);
+        m_fetchingModels = false;
+        m_modelsFetchOk = false;
+        m_modelsFetchStatus = QStringLiteral("安全拦截：公网接口携带 API 密钥时须使用 HTTPS（仅本机或局域网支持明文 HTTP）");
+        emit modelsFetchChanged();
+        emit modelsFetched(channelId, {}, false, m_modelsFetchStatus);
+        return;
+    }
+
+    auto fetchGen = m_fetchGen;
+    const quint64 gen = ++(*fetchGen);
+    m_fetchingModels = true;
+    m_modelsFetchOk = false;
+    m_modelsFetchStatus = QStringLiteral("正在从渠道拉取模型列表…");
+    m_fetchedModels.clear();
+    emit modelsFetchChanged();
+
+#ifdef Q_OS_WIN
+    QPointer<AgentController> weakThis(this);
+    std::thread([weakThis, fetchGen, gen, channelId, modelsUrl, tokenUtf8]() mutable {
+        bool ok = false;
+        QString statusMsg;
+        std::string respBody;
+
+        const std::wstring wurl = QString::fromStdString(modelsUrl).toStdWString();
+        URL_COMPONENTS uc{};
+        uc.dwStructSize = sizeof(uc);
+        wchar_t hostBuf[256]{};
+        wchar_t pathBuf[1024]{};
+        wchar_t extraBuf[1024]{};
+        uc.lpszHostName = hostBuf;
+        uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+        uc.lpszUrlPath = pathBuf;
+        uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+        uc.lpszExtraInfo = extraBuf;
+        uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extraBuf));
+
+        if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+            statusMsg = QStringLiteral("接口地址格式无效");
+        } else {
+            HINTERNET hSession = WinHttpOpen(L"Playfast-ModelFetcher/1.0",
+                                             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            if (!hSession) {
+                statusMsg = QStringLiteral("无法初始化网络请求");
+            } else {
+                WinHttpSetTimeouts(hSession, 6000, 8000, 10000, 12000);
+                HINTERNET hConnect = WinHttpConnect(hSession, hostBuf, uc.nPort, 0);
+                if (!hConnect) {
+                    statusMsg = QStringLiteral("无法连接到该接口主机");
+                } else {
+                    const DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+                    std::wstring reqTarget = pathBuf[0] ? std::wstring(pathBuf) : std::wstring(L"/v1/models");
+                    if (extraBuf[0]) {
+                        reqTarget += extraBuf;
+                    }
+                    HINTERNET hReq = WinHttpOpenRequest(
+                        hConnect, L"GET", reqTarget.c_str(), nullptr,
+                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+                    if (!hReq) {
+                        statusMsg = QStringLiteral("无法创建 HTTP 请求");
+                    } else {
+                        const QString hostLower = QString::fromWCharArray(hostBuf).toLower();
+                        const bool isGoogleHost = hostLower.contains(QStringLiteral("googleapis.com"))
+                            || hostLower.contains(QStringLiteral("generativelanguage"));
+                        std::wstring hdrs = L"Accept: application/json\r\n";
+                        if (!tokenUtf8.isEmpty()) {
+                            std::wstring tokW = QString::fromUtf8(tokenUtf8).toStdWString();
+                            hdrs += L"Authorization: Bearer " + tokW + L"\r\n";
+                            if (isGoogleHost) {
+                                hdrs += L"x-goog-api-key: " + tokW + L"\r\n";
+                            }
+                            if (!tokW.empty()) {
+                                SecureZeroMemory(tokW.data(), tokW.size() * sizeof(wchar_t));
+                            }
+                        }
+                        wipeQByteArray(tokenUtf8);
+                        BOOL sent = WinHttpSendRequest(
+                            hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+                        if (!hdrs.empty()) {
+                            SecureZeroMemory(hdrs.data(), hdrs.size() * sizeof(wchar_t));
+                        }
+                        if (sent && WinHttpReceiveResponse(hReq, nullptr)) {
+                            DWORD statusCode = 0;
+                            DWORD scSize = sizeof(statusCode);
+                            WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                                WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize,
+                                                WINHTTP_NO_HEADER_INDEX);
+                            constexpr size_t kMaxRespBytes = 2097152;
+                            DWORD avail = 0;
+                            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && respBody.size() < kMaxRespBytes) {
+                                const size_t cur = respBody.size();
+                                const DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(kMaxRespBytes - cur));
+                                if (toRead == 0) break;
+                                respBody.resize(cur + toRead);
+                                DWORD readBytes = 0;
+                                if (!WinHttpReadData(hReq, respBody.data() + cur, toRead, &readBytes)) {
+                                    respBody.resize(cur);
+                                    break;
+                                }
+                                respBody.resize(cur + readBytes);
+                                if (readBytes == 0) break;
+                            }
+                            if (statusCode >= 200 && statusCode < 300) {
+                                ok = true;
+                            } else {
+                                statusMsg = QStringLiteral("拉取失败 (HTTP %1)").arg(statusCode);
+                            }
+                        } else {
+                            statusMsg = QStringLiteral("无法连接渠道接口，请检查地址或代理");
+                        }
+                        WinHttpCloseHandle(hReq);
+                    }
+                    WinHttpCloseHandle(hConnect);
+                }
+                WinHttpCloseHandle(hSession);
+            }
+        }
+        wipeQByteArray(tokenUtf8);
+
+        QStringList parsedList;
+        if (ok) {
+            const auto vec = pf::client::parse_openai_models_response(respBody);
+            for (const auto &m : vec) {
+                parsedList.append(QString::fromStdString(m));
+            }
+            if (parsedList.isEmpty()) {
+                ok = false;
+                statusMsg = QStringLiteral("接口返回为空，可直接在下方手动输入模型 ID 添加");
+            } else {
+                statusMsg = QStringLiteral("已拉取 %1 个模型，点击即可勾选启用").arg(parsedList.size());
+            }
+        }
+
+        if (fetchGen->load() != gen) return;
+        QCoreApplication *app = QCoreApplication::instance();
+        if (!app || QCoreApplication::closingDown()) return;
+        QMetaObject::invokeMethod(app, [weakThis, fetchGen, gen, channelId, parsedList, ok, statusMsg]() {
+            AgentController *self = weakThis.data();
+            if (!self || fetchGen->load() != gen) return;
+            self->m_fetchingModels = false;
+            self->m_modelsFetchOk = ok;
+            self->m_modelsFetchStatus = statusMsg;
+            self->m_fetchedModels.clear();
+            for (const QString &m : parsedList) self->m_fetchedModels.append(m);
+            emit self->modelsFetchChanged();
+            emit self->modelsFetched(channelId, parsedList, ok, statusMsg);
+        }, Qt::QueuedConnection);
+    }).detach();
+#else
+    auto *nam = new QNetworkAccessManager(this);
+    QNetworkRequest req(QUrl(QString::fromStdString(modelsUrl)));
+    if (!tokenUtf8.isEmpty()) {
+        req.setRawHeader("Authorization", QByteArrayLiteral("Bearer ") + tokenUtf8);
+    }
+    wipeQByteArray(tokenUtf8);
+    QNetworkReply *reply = nam->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, nam, reply, fetchGen, gen, channelId]() {
+        reply->deleteLater();
+        nam->deleteLater();
+        if (fetchGen->load() != gen) return;
+        m_fetchingModels = false;
+        const QByteArray raw = reply->readAll();
+        QStringList parsedList;
+        if (reply->error() == QNetworkReply::NoError) {
+            const auto vec = pf::client::parse_openai_models_response(
+                std::string_view(raw.constData(), static_cast<size_t>(raw.size())));
+            for (const auto &m : vec) parsedList.append(QString::fromStdString(m));
+        }
+        m_modelsFetchOk = !parsedList.isEmpty();
+        m_modelsFetchStatus = m_modelsFetchOk
+            ? QStringLiteral("已拉取 %1 个模型，点击即可勾选启用").arg(parsedList.size())
+            : QStringLiteral("未能拉取模型列表，请手动输入模型 ID");
+        m_fetchedModels.clear();
+        for (const QString &m : parsedList) m_fetchedModels.append(m);
+        emit modelsFetchChanged();
+        emit modelsFetched(channelId, parsedList, m_modelsFetchOk, m_modelsFetchStatus);
+    });
+#endif
 }
 
 void AgentController::clearSaveNotice()
@@ -634,31 +1153,35 @@ void AgentController::clearSaveNotice()
 
 void AgentController::speakNative(const QString &text, double rate)
 {
-    const quint64 gen = ++m_ttsGen;
+    auto ttsGen = m_ttsGen;
+    const quint64 gen = ++(*ttsGen);
 #ifdef Q_OS_WIN
     const std::wstring wtext = text.toStdWString();
     const long sapiRate = std::clamp<long>(static_cast<long>((rate - 1.0) * 10.0), -10, 10);
-    QObject *guard = this;
+    QPointer<AgentController> weakThis(this);
     applyEffects(m_reducer.on_tts_speaking_changed(true));
 
-    std::thread([this, guard, gen, wtext, sapiRate]() {
+    std::thread([weakThis, ttsGen, gen, wtext, sapiRate]() {
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return;
         ISpVoice *voice = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice,
                                        reinterpret_cast<void **>(&voice))) && voice) {
             voice->SetRate(sapiRate);
-            if (m_ttsGen.load() == gen) {
+            if (ttsGen->load() == gen) {
                 voice->Speak(wtext.c_str(), SPF_DEFAULT, nullptr);
             }
             voice->Release();
         }
         CoUninitialize();
-        if (m_ttsGen.load() == gen) {
-            QMetaObject::invokeMethod(guard, [this, gen]() {
-                if (m_ttsGen.load() == gen) {
-                    applyEffects(m_reducer.on_tts_speaking_changed(false));
-                }
-            }, Qt::QueuedConnection);
+        if (ttsGen->load() == gen) {
+            if (QCoreApplication *app = QCoreApplication::instance(); app && !QCoreApplication::closingDown()) {
+                QMetaObject::invokeMethod(app, [weakThis, ttsGen, gen]() {
+                    AgentController *self = weakThis.data();
+                    if (self && ttsGen->load() == gen) {
+                        self->applyEffects(self->m_reducer.on_tts_speaking_changed(false));
+                    }
+                }, Qt::QueuedConnection);
+            }
         }
     }).detach();
 #else
@@ -670,5 +1193,5 @@ void AgentController::speakNative(const QString &text, double rate)
 
 void AgentController::stopNativeTts()
 {
-    ++m_ttsGen;
+    ++(*m_ttsGen);
 }

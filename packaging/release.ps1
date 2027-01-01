@@ -32,6 +32,7 @@ param(
     [switch]$SkipAiCore,
     [switch]$SkipVoicePack,
     [switch]$NoAutoPrepare,
+    [switch]$AllowVersionMismatch,
     [switch]$SkipAndroidTests,
     [switch]$IncludeAndroidDebug,
     [switch]$CleanManifest,
@@ -93,6 +94,7 @@ if (-not $SkipWindows) {
     if ($SkipAiCore) { $winParams["SkipAiCore"] = $true }
     if ($SkipVoicePack) { $winParams["SkipVoicePack"] = $true }
     if ($NoAutoPrepare) { $winParams["NoAutoPrepare"] = $true }
+    if ($AllowVersionMismatch) { $winParams["AllowVersionMismatch"] = $true }
 
     Write-Host "`n==> [1/3] Running Windows packaging..." -ForegroundColor Cyan
     $global:LASTEXITCODE = 0

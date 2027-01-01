@@ -34,6 +34,7 @@ bool sha256_file_hex(const std::string &utf8_path, std::string &out_hex, std::st
 // Item 2: Device history, identity/server validation & direct/relay routing
 // ---------------------------------------------------------------------------
 inline constexpr size_t kMaxSavedDevices = 32;
+inline constexpr size_t kMaxUnlockSecretBytes = 128;
 
 struct AuthenticatedPeer {
     std::string device_id;
@@ -51,7 +52,10 @@ struct SavedDeviceRecord {
     std::string encrypted_access_code; // Android Keystore or opaque base64 blob
     std::string preferred_codec;       // "", "h264", "hevc", "av1"
     bool preferred_chroma_444 = false;
-    std::string last_direct_address;   // e.g. "10.0.2.2:36880"
+    std::string last_direct_address;     // e.g. "10.0.2.2:36880"
+    std::string encrypted_unlock_secret; // 本地加密保存的远端锁屏密码/PIN（严禁上传或落远端）
+    std::string unlock_kind = "password"; // "password" | "pin"
+    bool auto_unlock = true;              // 已存解锁密码时默认连上锁屏自动解锁（单次防锁死保护）
 };
 
 enum class ReconnectRouteKind {
@@ -71,6 +75,8 @@ bool is_valid_device_id_input(std::string_view raw);
 std::string normalize_device_id(std::string_view raw);
 std::string format_device_id(std::string_view raw);
 bool is_valid_access_code(std::string_view raw);
+bool is_valid_unlock_secret(std::string_view raw);
+std::string normalize_unlock_kind(std::string_view raw);
 bool is_valid_cert_fingerprint(std::string_view raw, bool allow_uppercase = true);
 std::string normalize_cert_fingerprint(std::string_view raw);
 bool is_valid_direct_ip_target(std::string_view target);
@@ -96,6 +102,9 @@ public:
     bool upsert_confirmed(const SavedDeviceRecord &entry, bool preserve_existing_fields = true);
     bool set_preferred_format(std::string_view device_id, std::string_view codec_name, bool chroma_444);
     bool set_direct_address(std::string_view device_id, std::string_view direct_address);
+    bool set_unlock_credential(std::string_view device_id, std::string_view encrypted_unlock_secret,
+                               std::string_view unlock_kind, bool auto_unlock);
+    bool clear_unlock_credential(std::string_view device_id);
     bool clear_credential(std::string_view device_id, std::string_view expected_fingerprint = "");
     bool remove(std::string_view device_id);
 
@@ -171,11 +180,52 @@ inline constexpr int kMinMaxStepsPerTask = 10;
 inline constexpr int kMaxMaxStepsPerTask = 1000;
 inline constexpr int kMinClickMs = 0;
 inline constexpr int kMaxClickMs = 300;
+inline constexpr size_t kMaxProviderChannels = 24;
+inline constexpr size_t kMaxModelsPerChannel = 128;
+
+struct AgentProviderChannel {
+    std::string id;                   // stable ASCII identifier, e.g. "ch_default", "ch_1"
+    std::string name;                 // UTF-8 display name, e.g. "OpenRouter", "硅基流动"
+    std::string dialect = "deepseek"; // deepseek (HTTP VLM) | openai_realtime | gemini_live
+    std::string base_url;             // cleaned ASCII URL
+    std::vector<std::string> models;  // enabled model IDs under this channel
+    std::string encrypted_api_key;    // opaque local encrypted blob (DPAPI base64 / Android Keystore)
+    bool enabled = true;
+
+    bool has_api_key() const { return !encrypted_api_key.empty(); }
+};
+
+struct AgentResolvedBrainEndpoints {
+    std::string fast_provider_id;
+    std::string fast_dialect = "deepseek";
+    std::string fast_url;
+    std::string fast_model;
+    std::string fast_encrypted_api_key;
+    bool fast_is_realtime = false;
+
+    bool slow_enabled = false;
+    std::string slow_provider_id;
+    std::string slow_url;
+    std::string slow_model;
+    std::string slow_encrypted_api_key;
+    bool slow_inherit_key = true;
+    std::string slow_reasoning_effort = "low"; // low | medium | high | disabled
+};
 
 struct AgentSettingsData {
-    std::string dialect = "deepseek"; // deepseek | openai_realtime | gemini_live
+    std::string dialect = "deepseek"; // deepseek | openai_realtime | gemini_live (mirrored from active Fast Brain)
     std::string url;
     std::string model;
+
+    // Multi-channel provider pool & heterogeneous Fast/Slow brain role bindings (DSH paradigm)
+    std::vector<AgentProviderChannel> channels;
+    std::string fast_provider_id;
+    std::string fast_model;
+    std::string slow_mode = "follow_fast"; // follow_fast | custom
+    std::string slow_provider_id;
+    std::string slow_model;
+    std::string slow_reasoning_effort = "low"; // low | medium | high | disabled
+    bool playbook_enabled = true;
 
     std::string asr_mode = "local";              // local | http
     std::string asr_profile = "sensevoice-small"; // sensevoice-small | paraformer-zh | whisper-small
@@ -200,6 +250,24 @@ struct AgentSettingsData {
 
 std::string clean_ascii_field(std::string_view raw);
 std::string normalize_dialect(std::string_view raw);
+bool is_realtime_dialect(std::string_view dialect);
+std::string normalize_slow_mode(std::string_view raw);
+std::string normalize_slow_reasoning_effort(std::string_view raw);
+std::string sanitize_channel_id(std::string_view raw, size_t fallback_index = 1);
+std::string default_channel_name_for_dialect(std::string_view dialect);
+std::string agent_channels_to_json(const std::vector<AgentProviderChannel> &channels,
+                                   bool redact_encrypted_blobs = false);
+std::vector<AgentProviderChannel> agent_channels_from_json(std::string_view json_utf8);
+void normalize_and_migrate_agent_settings(AgentSettingsData &settings,
+                                          std::string_view legacy_encrypted_api_key = "");
+AgentResolvedBrainEndpoints resolve_agent_brain_endpoints(const AgentSettingsData &settings,
+                                                          std::string_view legacy_encrypted_api_key = "");
+std::string build_openai_models_url(std::string_view base_url);
+bool is_insecure_public_cleartext_endpoint(std::string_view endpoint_url, bool has_api_key);
+std::vector<std::string> parse_openai_models_response(std::string_view json_utf8);
+std::string parse_openai_models_response_json(std::string_view json_utf8);
+std::string normalize_agent_settings_envelope_json(std::string_view input_json_utf8);
+
 std::string normalize_asr_mode(std::string_view raw);
 std::string normalize_asr_profile(std::string_view raw);
 std::string normalize_device_target(std::string_view raw);
@@ -212,8 +280,11 @@ std::pair<std::string, std::string> select_dialect_presets(std::string_view curr
 
 std::string build_remote_config_payload_json(const AgentSettingsData &settings, std::string_view plain_api_key,
                                              std::string_view plain_asr_api_key, bool include_secrets = true);
+std::string build_remote_config_payload_json(const AgentSettingsData &settings, std::string_view plain_fast_api_key,
+                                             std::string_view plain_slow_api_key, std::string_view plain_asr_api_key,
+                                             bool include_secrets);
 std::string build_playfast_patch_json(int max_steps_per_task, int click_hover_ms, int click_hold_ms,
-                                      bool remote_esc_stop);
+                                      bool remote_esc_stop, bool playbook_enabled = true);
 
 std::string sanitize_model_display_text(std::string_view raw);
 std::string ink_color_hex(std::string_view name);
@@ -303,6 +374,14 @@ struct AgentUiStateData {
     std::string save_notice;
     bool save_notice_ok = true;
 
+    // Self-evolving Playbook undo toast & entry counter
+    std::string playbook_toast_id;
+    std::string playbook_toast_label;
+    std::string playbook_toast_rule;
+    int64_t playbook_toast_expiry_ms = 0;
+    int playbook_count = 0;
+
+    bool has_playbook_toast() const { return !playbook_toast_id.empty() && !playbook_toast_rule.empty(); }
     bool has_goal() const { return !goal_text.empty(); }
     bool goal_running() const { return !goal_text.empty() && goal_state == "running"; }
     bool has_active_task() const;
@@ -401,6 +480,10 @@ public:
     void clear_save_notice();
     void set_save_notice(std::string_view message, bool ok);
 
+    std::vector<AgentSideEffect> undo_playbook_entry(std::string_view entry_id = "");
+    std::vector<AgentSideEffect> clear_playbook();
+    void dismiss_playbook_toast();
+
     std::vector<AgentSideEffect> on_tts_speaking_changed(bool speaking);
     std::vector<AgentSideEffect> stop_task(bool pause_live, int64_t now_ms = 0);
     std::vector<AgentSideEffect> handle_escape_key(int64_t now_ms);
@@ -463,5 +546,38 @@ uint32_t clamp_stream_bitrate_kbps(uint32_t bitrate_kbps);
 StreamViewTarget compute_effective_view_size(std::string_view resolution_mode, uint32_t viewport_w,
                                              uint32_t viewport_h, uint32_t remote_phys_w = 0,
                                              uint32_t remote_phys_h = 0);
+
+// ---------------------------------------------------------------------------
+// Item 5: Session failure classification & user-facing reason formatting
+//         (shared by Windows desktop & Android controller)
+// ---------------------------------------------------------------------------
+// Error code constants mirror playfast/core.h pf_result values (zero header coupling).
+inline constexpr int kSessionErrInvalidArgument = -1;
+inline constexpr int kSessionErrOutOfMemory = -2;
+inline constexpr int kSessionErrInternal = -3;
+inline constexpr int kSessionErrUnsupported = -4;
+inline constexpr int kSessionErrNotFound = -5;
+inline constexpr int kSessionErrDevice = -6;
+inline constexpr int kSessionErrConnection = -7;
+inline constexpr int kSessionErrAuth = -8;
+inline constexpr int kSessionErrBusy = -9;
+
+struct SessionFailureContext {
+    int error_code = 0;            // pf_result negative code (0 if unavailable)
+    std::string raw_detail;        // pf_session_last_error() UTF-8 string (may be empty)
+    bool direct_ip = false;        // true = LAN/Direct IP; false = signaling server control-code
+    bool authenticated = false;    // true = dropped after authentication succeeded
+    bool path_switching = false;   // true = switching P2P <-> UDP relay
+    bool switching_to_relay = false;
+};
+
+struct SessionFailureInfo {
+    std::string category;          // e.g. "busy", "offline", "signaling_timeout", "handshake_timeout", "auth_failed"
+    std::string user_message;      // clear, actionable Chinese explanation for UI display
+    bool should_invalidate_saved_code = false;
+};
+
+SessionFailureInfo classify_session_failure(const SessionFailureContext &ctx);
+std::string dump_session_failure_json(const SessionFailureInfo &info);
 
 } // namespace pf::client

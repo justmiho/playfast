@@ -5,7 +5,7 @@
 ## 架构红线
 
 1. **动态角色与 Qt LGPLv3**：唯一入口 `playfast.exe` 动态加载 `playfast_{ui,host,session,service,service_worker}`；`host`/`service` 禁 Qt/SDL，`session` 禁 Qt；`playfast_ui` 仅动态链接 `Qt6::Quick` / `Qt6::QuickControls2`，禁 `Qt6::Widgets` 与静态 Qt。
-2. **`third_party/miniskydive` 只读（严格跟踪官方上游，改子模块须审批）**：默认只读且直接跟踪官方 `MiG-NJU/MiniSkydive`，桥接、代理与 Agent 拓展一律在主仓库 `integrations/miniskydive/` 与 `agent/` 无侵入实现；**未经用户明确批准，严禁修改子模块内任何文件或提交**。
+2. **`third_party/miniskydive` 只读（严格跟踪官方上游，改子模块须审批）**：默认只读且直接跟踪官方 `MiG-NJU/MiniSkydive`，桥接、代理与 Agent 拓展一律在主仓库 `integrations/miniskydive/`（平台操作须经 OS 级接口抽象，细则见 [miniskydive-upstream-sync.md](docs/miniskydive-upstream-sync.md)）与 `agent/` 无侵入实现；**未经用户明确批准，严禁修改子模块内任何文件或提交**。
 3. **安全与权限边界**：`PlayfastService`（`SYSTEM`）拉起 MiniSkydive 须 `WTSQueryUserToken` 降权，**严禁以 `SYSTEM` 运行 Python/`bash`**；管理员窗口 UIPI 走 `agent/miniskydive_host_win.cpp` 私有帧 `7`/`8` 代理 `SendInput`，严禁入 QUIC。
 4. **Windows 双形态与数据包**：安装版默认启 `PlayfastService` 并写 `.playfast_manifest`；携带版首次引导授权并持久化；AI Core 与离线语音包为独立纯数据包，主包仅内嵌轻量 `bridge/` 热加载。
 5. **跨平台 `core` 与 Android 边界**：`core/src/` 与 `core/src/net/` 保持纯跨平台 C++20（禁 Win32/D3D11/JNI）；Android 仅用 NDK `AMediaCodec` 纯硬解零拷贝直出 `SurfaceView`（禁软解），仅静态链 `OpenSSL`/`ngtcp2`/`Opus`（禁 Qt/SDL3/FFmpeg）；`android/` 独立构建，禁干扰桌面根 CMake。

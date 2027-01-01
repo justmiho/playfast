@@ -83,9 +83,15 @@ data class AgentUiState(
     val savingConfig: Boolean = false,
     val saveNotice: String = "",
     val saveNoticeOk: Boolean = true,
+    val playbookToastId: String = "",
+    val playbookToastLabel: String = "",
+    val playbookToastRule: String = "",
+    val playbookToastExpiryMs: Long = 0L,
+    val playbookCount: Int = 0,
     private val nativeBusy: Boolean? = null,
     private val nativeStatusBadge: String? = null,
 ) {
+    val hasPlaybookToast: Boolean get() = playbookToastId.isNotEmpty() && playbookToastRule.isNotEmpty()
     val hasGoal: Boolean get() = goalText.isNotEmpty()
     val goalRunning: Boolean get() = goalText.isNotEmpty() && goalState == "running"
 
@@ -356,6 +362,11 @@ class AgentProtocolReducer(
             savingConfig = o.optBoolean("savingConfig", false),
             saveNotice = o.optString("saveNotice"),
             saveNoticeOk = o.optBoolean("saveNoticeOk", true),
+            playbookToastId = o.optString("playbookToastId"),
+            playbookToastLabel = o.optString("playbookToastLabel"),
+            playbookToastRule = o.optString("playbookToastRule"),
+            playbookToastExpiryMs = o.optLong("playbookToastExpiryMs", 0L),
+            playbookCount = o.optInt("playbookCount", 0),
             nativeBusy = o.optBoolean("busy", false),
             nativeStatusBadge = o.optString("statusBadge"),
         )
@@ -543,5 +554,25 @@ class AgentProtocolReducer(
         val h = handleOrZero()
         if (h == 0L) return
         consumeEnvelope(PlayfastClientNative.agentReducerReset(h))
+    }
+
+    fun undoPlaybookEntry(entryId: String = ""): List<AgentSideEffect> {
+        val h = handleOrZero()
+        if (h == 0L) return emptyList()
+        return consumeEnvelope(
+            PlayfastClientNative.agentReducerUndoPlaybookEntry(h, PlayfastClientNative.utf8Bytes(entryId)),
+        )
+    }
+
+    fun clearPlaybook(): List<AgentSideEffect> {
+        val h = handleOrZero()
+        if (h == 0L) return emptyList()
+        return consumeEnvelope(PlayfastClientNative.agentReducerClearPlaybook(h))
+    }
+
+    fun dismissPlaybookToast() {
+        val h = handleOrZero()
+        if (h == 0L) return
+        consumeEnvelope(PlayfastClientNative.agentReducerDismissPlaybookToast(h))
     }
 }

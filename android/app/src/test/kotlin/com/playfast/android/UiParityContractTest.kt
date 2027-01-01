@@ -1,6 +1,9 @@
 package com.playfast.android
 
 import com.playfast.android.data.DeviceHistoryLogic
+import com.playfast.android.nativebridge.DisplayModeItem
+import com.playfast.android.nativebridge.DisplayModesSnapshot
+import com.playfast.android.nativebridge.PlayfastClientNative
 import com.playfast.android.ui.PlatformCapabilities
 import com.playfast.android.ui.components.normalizePlatformKey
 import com.playfast.android.ui.session.TouchInputEngine
@@ -154,5 +157,129 @@ class UiParityContractTest {
         engine.resetZoom()
         assertEquals(1.0f, engine.viewport.scale, 0.01f)
         assertFalse(engine.isNearOneToOne())
+    }
+
+    @Test
+    fun streamResolutionAndBitrateContractMatchesSharedClientCore() {
+        val repoRoot = resolveRepoRoot()
+        val contract = JSONObject(File(repoRoot, "docs/ui-contract.json").readText(Charsets.UTF_8))
+        val thresholds = contract.getJSONObject("thresholds")
+        val minKbps = thresholds.getInt("stream_min_bitrate_kbps")
+        val maxKbps = thresholds.getInt("stream_max_bitrate_kbps")
+        val defaultKbps = thresholds.getInt("stream_default_bitrate_kbps")
+
+        assertEquals(defaultKbps, PlayfastClientNative.clampStreamBitrateKbps(0))
+        assertEquals(minKbps, PlayfastClientNative.clampStreamBitrateKbps(100))
+        assertEquals(maxKbps, PlayfastClientNative.clampStreamBitrateKbps(500000))
+        assertEquals(35000, PlayfastClientNative.clampStreamBitrateKbps(35000))
+
+        val settingsSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/settings/SettingsScreen.kt",
+        ).readText(Charsets.UTF_8)
+        val sessionSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/session/SessionScreen.kt",
+        ).readText(Charsets.UTF_8)
+
+        val resModes = contract.getJSONArray("stream_resolution_modes")
+        for (i in 0 until resModes.length()) {
+            val mode = resModes.getString(i)
+            assertEquals(mode, PlayfastClientNative.normalizeResolutionModeStr(mode))
+            assertTrue("SettingsScreen.kt missing resolution mode '$mode'", settingsSrc.contains("\"$mode\""))
+            assertTrue("SessionScreen.kt missing resolution mode '$mode'", sessionSrc.contains("\"$mode\""))
+        }
+
+        val brModes = contract.getJSONArray("stream_bitrate_modes")
+        for (i in 0 until brModes.length()) {
+            val mode = brModes.getString(i)
+            assertEquals(mode, PlayfastClientNative.normalizeBitrateModeStr(mode))
+        }
+
+        assertEquals(0 to 0, PlayfastClientNative.computeEffectiveViewPair("native", 1280, 720, 2560, 1440))
+        assertEquals(1280 to 720, PlayfastClientNative.computeEffectiveViewPair("adaptive", 1280, 720, 2560, 1440))
+        assertEquals(1920 to 1080, PlayfastClientNative.computeEffectiveViewPair("cap_1080p", 1280, 720, 2560, 1440))
+        assertEquals(1080 to 1920, PlayfastClientNative.computeEffectiveViewPair("cap_1080p", 1280, 720, 1440, 2560))
+
+        // Agent dialects & slow reasoning efforts contract parity
+        val agentDialects = contract.getJSONArray("agent_dialects")
+        for (i in 0 until agentDialects.length()) {
+            val d = agentDialects.getString(i)
+            assertEquals(d, com.playfast.android.data.AgentSettingsLogic.normalizeDialect(d))
+        }
+        val slowEfforts = contract.getJSONArray("slow_reasoning_efforts")
+        for (i in 0 until slowEfforts.length()) {
+            val ef = slowEfforts.getString(i)
+            assertEquals(ef, com.playfast.android.data.AgentSettingsLogic.normalizeSlowReasoningEffort(ef))
+        }
+
+        // Unlock credential kinds contract + local-only unlock history preservation
+        val unlockKinds = contract.getJSONArray("unlock_credential_kinds")
+        for (i in 0 until unlockKinds.length()) {
+            val k = unlockKinds.getString(i)
+            assertEquals(k, DeviceHistoryLogic.normalizeUnlockKind(k))
+        }
+        assertTrue(DeviceHistoryLogic.isValidUnlockSecret("MyPass!123"))
+        assertFalse(DeviceHistoryLogic.isValidUnlockSecret(""))
+        val fpA = "a".repeat(64)
+        val fpB = "b".repeat(64)
+        val base = DeviceHistoryLogic.upsertConfirmed(
+            existing = emptyList(),
+            deviceId = "123456789",
+            hostName = "PC",
+            platform = "windows",
+            certFingerprint = fpA,
+            encryptedAccessCode = "ENC_PAIR",
+            nowMs = 1000L,
+        )
+        val withUnlock = DeviceHistoryLogic.setUnlockCredential(base, "123456789", "ENC_UNLOCK", "pin", true)
+        assertTrue(withUnlock.first().hasUnlockSecret)
+        assertEquals("pin", withUnlock.first().unlockKind)
+        assertTrue(withUnlock.first().autoUnlock)
+        val changedFp = DeviceHistoryLogic.upsertConfirmed(
+            existing = withUnlock,
+            deviceId = "123456789",
+            hostName = "PC",
+            platform = "windows",
+            certFingerprint = fpB,
+            encryptedAccessCode = "ENC_PAIR2",
+            nowMs = 2000L,
+        )
+        assertFalse(changedFp.first().hasUnlockSecret)
+    }
+
+    @Test
+    fun displayModesFlatIntArrayParsingAndUnlockSecretGuards() {
+        val snap = DisplayModesSnapshot.fromFlatIntArray(
+            flat = intArrayOf(1920, 1080, 60, 2560, 1440, 144, 0, 1080, 60, 1280),
+            meta = intArrayOf(1, 3840, 2160),
+        )
+        assertTrue(snap.modified)
+        assertEquals(3840, snap.originalWidth)
+        assertEquals(2160, snap.originalHeight)
+        assertEquals(
+            listOf(DisplayModeItem(1920, 1080, 60), DisplayModeItem(2560, 1440, 144)),
+            snap.modes,
+        )
+        assertTrue(DisplayModesSnapshot.fromFlatIntArray(null, intArrayOf(0, 0, 0)).modes.isEmpty())
+
+        // UTF-8 128-byte unlock secret boundary (CJK char = 3 bytes in UTF-8)
+        assertTrue(DeviceHistoryLogic.isValidUnlockSecret("密".repeat(42))) // 126 bytes
+        assertFalse(DeviceHistoryLogic.isValidUnlockSecret("密".repeat(43))) // 129 bytes
+        assertFalse(DeviceHistoryLogic.isValidUnlockSecret("abc\ndef"))
+        assertFalse(DeviceHistoryLogic.isValidUnlockSecret("abc\rdef"))
+
+        val repoRoot = resolveRepoRoot()
+        val sessionSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/session/SessionScreen.kt",
+        ).readText(Charsets.UTF_8)
+        val homeSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/home/HomeScreen.kt",
+        ).readText(Charsets.UTF_8)
+        assertTrue(sessionSrc.contains("sendRemoteCtrlAltDel"))
+        assertTrue(sessionSrc.contains("DeviceHistoryLogic.isValidUnlockSecret"))
+        assertTrue(homeSrc.contains("DeviceHistoryLogic.isValidUnlockSecret"))
     }
 }

@@ -759,6 +759,24 @@ struct QuicControlClient::Impl {
             }
             break;
         }
+        case ControlMessageType::lock_state: {
+            if (state == State::authenticated && config.on_lock_state) {
+                LockStateMsg msg;
+                if (decode_lock_state(frame.payload.data(), frame.payload.size(), msg)) {
+                    config.on_lock_state(msg);
+                }
+            }
+            break;
+        }
+        case ControlMessageType::unlock_result: {
+            if (state == State::authenticated && config.on_unlock_result) {
+                UnlockResultMsg msg;
+                if (decode_unlock_result(frame.payload.data(), frame.payload.size(), msg)) {
+                    config.on_unlock_result(msg);
+                }
+            }
+            break;
+        }
         case ControlMessageType::agent_session: {
             if (state == State::authenticated && config.on_agent_message) {
                 config.on_agent_message(std::move(frame.payload));
@@ -1101,6 +1119,24 @@ bool QuicControlClient::send_set_display_mode(const SetDisplayModeMsg &msg, uint
     return true;
 }
 
+bool QuicControlClient::send_unlock_request(const UnlockRequestMsg &msg, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (impl_->conn == nullptr || impl_->state != State::authenticated || impl_->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_unlock_request(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    const bool ok = impl_->tx.enqueue(std::move(encoded));
+    if (!ok && !encoded.empty()) {
+        OPENSSL_cleanse(encoded.data(), encoded.size());
+        return false;
+    }
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    return true;
+}
+
 bool QuicControlClient::send_agent_message(const uint8_t *payload, size_t len, uint64_t now_ns,
                                            const SendDatagramFn &send)
 {
@@ -1358,7 +1394,7 @@ struct QuicControlHost::Impl {
             }
         }
 
-        void handle_frame(const DecodedControlFrame &frame)
+        void handle_frame(DecodedControlFrame &frame)
         {
             const uint64_t now_ns = host->current_now_ns;
             switch (frame.type) {
@@ -1580,6 +1616,24 @@ struct QuicControlHost::Impl {
                     if (decode_set_display_mode(frame.payload.data(), frame.payload.size(), msg)) {
                         host->callbacks.on_set_display_mode(msg);
                     }
+                }
+                break;
+            }
+            case ControlMessageType::unlock_request: {
+                if (phase == Phase::authenticated && is_active && host->callbacks.on_unlock_request) {
+                    UnlockRequestMsg msg;
+                    if (decode_unlock_request(frame.payload.data(), frame.payload.size(), msg)) {
+                        if (!frame.payload.empty()) {
+                            OPENSSL_cleanse(frame.payload.data(), frame.payload.size());
+                        }
+                        host->callbacks.on_unlock_request(std::move(msg));
+                        if (!msg.secret_utf8.empty()) {
+                            OPENSSL_cleanse(msg.secret_utf8.data(), msg.secret_utf8.size());
+                        }
+                    }
+                }
+                if (!frame.payload.empty()) {
+                    OPENSSL_cleanse(frame.payload.data(), frame.payload.size());
                 }
                 break;
             }
@@ -2000,6 +2054,42 @@ bool QuicControlHost::send_display_modes(const DisplayModesMsg &msg, uint64_t no
         return false;
     }
     std::vector<uint8_t> encoded = encode_display_modes(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    if (!sc->tx.enqueue(std::move(encoded), true)) {
+        return false;
+    }
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    return true;
+}
+
+bool QuicControlHost::send_lock_state(const LockStateMsg &msg, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (impl_->active_conn == nullptr || impl_->active_conn->phase != Impl::ServerConn::Phase::authenticated
+        || impl_->active_conn->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_lock_state(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    if (!sc->tx.enqueue(std::move(encoded), true)) {
+        return false;
+    }
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    return true;
+}
+
+bool QuicControlHost::send_unlock_result(const UnlockResultMsg &msg, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (impl_->active_conn == nullptr || impl_->active_conn->phase != Impl::ServerConn::Phase::authenticated
+        || impl_->active_conn->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_unlock_result(msg);
     if (encoded.empty()) {
         return false;
     }

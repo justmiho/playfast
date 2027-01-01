@@ -108,6 +108,9 @@ enum class ControlMessageType : uint8_t {
     set_bitrate = 16,
     display_modes = 17,
     set_display_mode = 18,
+    lock_state = 19,
+    unlock_request = 20,
+    unlock_result = 21,
 };
 
 enum class ClipboardFormat : uint8_t {
@@ -269,6 +272,24 @@ struct SetDisplayModeMsg {
     uint32_t refresh_hz = 0; // 0 表示由被控端挑选该分辨率下最高刷新率
 };
 
+struct LockStateMsg {
+    bool locked = false;
+    bool can_unlock = false;
+};
+
+struct UnlockRequestMsg {
+    pf_unlock_kind kind = PF_UNLOCK_PASSWORD;
+    bool send_sas = false;
+    std::string secret_utf8; // 使用后由调用方立刻 OPENSSL_cleanse 擦除
+    uint32_t request_id = 0; // 可选 trailing u32（旧对端忽略）
+};
+
+struct UnlockResultMsg {
+    pf_unlock_status status = PF_UNLOCK_STATUS_FAILED;
+    std::string detail;
+    uint32_t request_id = 0; // 可选 trailing u32，用于过滤过期回包
+};
+
 std::vector<uint8_t> encode_auth_init(const AuthInitMsg &msg);
 bool decode_auth_init(const uint8_t *payload, size_t len, AuthInitMsg &out);
 
@@ -316,6 +337,12 @@ std::vector<uint8_t> encode_display_modes(const DisplayModesMsg &msg);
 bool decode_display_modes(const uint8_t *payload, size_t len, DisplayModesMsg &out);
 std::vector<uint8_t> encode_set_display_mode(const SetDisplayModeMsg &msg);
 bool decode_set_display_mode(const uint8_t *payload, size_t len, SetDisplayModeMsg &out);
+std::vector<uint8_t> encode_lock_state(const LockStateMsg &msg);
+bool decode_lock_state(const uint8_t *payload, size_t len, LockStateMsg &out);
+std::vector<uint8_t> encode_unlock_request(const UnlockRequestMsg &msg);
+bool decode_unlock_request(const uint8_t *payload, size_t len, UnlockRequestMsg &out);
+std::vector<uint8_t> encode_unlock_result(const UnlockResultMsg &msg);
+bool decode_unlock_result(const uint8_t *payload, size_t len, UnlockResultMsg &out);
 std::vector<uint8_t> encode_agent_session(const uint8_t *payload, size_t len);
 
 // 流式帧解码器：应对 QUIC stream 任意拆包/粘包。

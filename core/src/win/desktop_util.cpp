@@ -1,5 +1,7 @@
 #include "desktop_util.h"
 
+#include <wtsapi32.h>
+
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -390,6 +392,331 @@ void wake_display_for_remote_session()
     if (_stricmp(current_input_desktop_name().c_str(), "Screen-saver") == 0) {
         dismiss_unsecured_screensaver_desktop();
     }
+}
+
+bool is_current_session_locked()
+{
+    LPWSTR buffer = nullptr;
+    DWORD bytes = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &buffer, &bytes)
+        || buffer == nullptr) {
+        return false;
+    }
+    bool locked = false;
+    if (bytes >= sizeof(WTSINFOEXW)) {
+        const auto *info = reinterpret_cast<const WTSINFOEXW *>(buffer);
+        if (info->Level == 1) {
+            locked = (info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK);
+        }
+    }
+    WTSFreeMemory(buffer);
+    return locked;
+}
+
+bool send_sas_to_session()
+{
+    using SendSASFn = VOID(WINAPI *)(BOOL);
+    HMODULE sas_mod = LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (sas_mod == nullptr) {
+        return false;
+    }
+    const auto fn = reinterpret_cast<SendSASFn>(GetProcAddress(sas_mod, "SendSAS"));
+    bool ok = false;
+    if (fn != nullptr) {
+        fn(FALSE);
+        ok = true;
+    }
+    FreeLibrary(sas_mod);
+    return ok;
+}
+
+namespace {
+
+constexpr ULONG_PTR kUnlockInjectedTag = 0x5046494Eul; // 与 WinInputInjector::kInjectedInputTag 保持一致
+
+bool is_thread_on_winlogon_desktop()
+{
+    return _stricmp(current_thread_desktop_name().c_str(), "Winlogon") == 0;
+}
+
+bool send_vk_tap(WORD vk, bool extended = false)
+{
+    INPUT seq[2]{};
+    seq[0].type = INPUT_KEYBOARD;
+    seq[0].ki.wVk = vk;
+    seq[0].ki.dwFlags = extended ? KEYEVENTF_EXTENDEDKEY : 0u;
+    seq[0].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    seq[1].type = INPUT_KEYBOARD;
+    seq[1].ki.wVk = vk;
+    seq[1].ki.dwFlags = KEYEVENTF_KEYUP | (extended ? KEYEVENTF_EXTENDEDKEY : 0u);
+    seq[1].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    return SendInput(2, seq, sizeof(INPUT)) == 2;
+}
+
+bool send_ctrl_a_backspace()
+{
+    INPUT seq[6]{};
+    seq[0].type = INPUT_KEYBOARD;
+    seq[0].ki.wVk = VK_CONTROL;
+    seq[0].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    seq[1].type = INPUT_KEYBOARD;
+    seq[1].ki.wVk = 'A';
+    seq[1].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    seq[2].type = INPUT_KEYBOARD;
+    seq[2].ki.wVk = 'A';
+    seq[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    seq[2].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    seq[3].type = INPUT_KEYBOARD;
+    seq[3].ki.wVk = VK_CONTROL;
+    seq[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    seq[3].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    seq[4].type = INPUT_KEYBOARD;
+    seq[4].ki.wVk = VK_BACK;
+    seq[4].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    seq[5].type = INPUT_KEYBOARD;
+    seq[5].ki.wVk = VK_BACK;
+    seq[5].ki.dwFlags = KEYEVENTF_KEYUP;
+    seq[5].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    return SendInput(6, seq, sizeof(INPUT)) == 6;
+}
+
+bool send_unicode_char(wchar_t ch)
+{
+    INPUT seq[2]{};
+    seq[0].type = INPUT_KEYBOARD;
+    seq[0].ki.wScan = static_cast<WORD>(ch);
+    seq[0].ki.dwFlags = KEYEVENTF_UNICODE;
+    seq[0].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    seq[1].type = INPUT_KEYBOARD;
+    seq[1].ki.wScan = static_cast<WORD>(ch);
+    seq[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    seq[1].ki.dwExtraInfo = kUnlockInjectedTag;
+
+    return SendInput(2, seq, sizeof(INPUT)) == 2;
+}
+
+void wipe_std_string(std::string &s)
+{
+    if (!s.empty()) {
+        SecureZeroMemory(s.data(), s.size());
+        s.clear();
+    }
+}
+
+void wipe_std_wstring(std::wstring &s)
+{
+    if (!s.empty()) {
+        SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
+        s.clear();
+    }
+}
+
+} // namespace
+
+LockScreenUnlockOutcome perform_lock_screen_unlock(pf_unlock_kind kind, std::string &secret_utf8, bool send_sas,
+                                                   const std::function<bool()> &should_cancel)
+{
+    struct StringWipeGuard {
+        std::string &str;
+        ~StringWipeGuard() { wipe_std_string(str); }
+    } utf8_guard{secret_utf8};
+
+    auto is_cancelled = [&]() -> bool {
+        return should_cancel && should_cancel();
+    };
+    auto sleep_cancelable = [&](DWORD total_ms) -> bool {
+        DWORD elapsed = 0;
+        while (elapsed < total_ms) {
+            if (is_cancelled()) {
+                return false;
+            }
+            const DWORD remain = total_ms - elapsed;
+            const DWORD step = remain < 50u ? remain : 50u;
+            Sleep(step);
+            elapsed += step;
+        }
+        return !is_cancelled();
+    };
+
+    if (is_cancelled()) {
+        return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+    }
+
+    if (!is_current_session_locked()) {
+        return {PF_UNLOCK_STATUS_NOT_LOCKED, "session is not locked"};
+    }
+
+    for (unsigned char c : secret_utf8) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return {PF_UNLOCK_STATUS_FAILED, "unlock credential contains control characters"};
+        }
+    }
+
+    std::wstring wide;
+    struct WStringWipeGuard {
+        std::wstring &str;
+        ~WStringWipeGuard() { wipe_std_wstring(str); }
+    } wide_guard{wide};
+
+    if (!secret_utf8.empty()) {
+        const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, secret_utf8.data(),
+                                               static_cast<int>(secret_utf8.size()), nullptr, 0);
+        if (needed <= 0) {
+            return {PF_UNLOCK_STATUS_FAILED, "invalid UTF-8 unlock credential"};
+        }
+        wide.resize(static_cast<size_t>(needed), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, secret_utf8.data(),
+                                static_cast<int>(secret_utf8.size()), wide.data(), needed)
+            <= 0) {
+            return {PF_UNLOCK_STATUS_FAILED, "invalid UTF-8 unlock credential"};
+        }
+    }
+    wipe_std_string(secret_utf8);
+
+    if (is_cancelled()) {
+        return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+    }
+
+    // 先切到当前输入桌面再唤醒息屏，唤醒后再次同步。
+    sync_thread_to_input_desktop();
+    wake_display_for_remote_session();
+    sync_thread_to_input_desktop();
+
+    if (send_sas) {
+        if (!send_sas_to_session()) {
+            return {PF_UNLOCK_STATUS_FAILED, "failed to send SAS"};
+        }
+        if (!sleep_cancelable(400)) {
+            return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+        }
+        sync_thread_to_input_desktop();
+    }
+
+    if (wide.empty()) {
+        return send_sas ? LockScreenUnlockOutcome{PF_UNLOCK_STATUS_OK, "SAS sent"}
+                        : LockScreenUnlockOutcome{PF_UNLOCK_STATUS_FAILED, "empty unlock credential"};
+    }
+
+    if (is_cancelled()) {
+        return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+    }
+    if (!is_current_session_locked()) {
+        return {PF_UNLOCK_STATUS_OK, "unlocked"};
+    }
+    if (!is_thread_on_winlogon_desktop()) {
+        sync_thread_to_input_desktop();
+        if (!is_thread_on_winlogon_desktop()) {
+            return {PF_UNLOCK_STATUS_FAILED, "thread desktop is not Winlogon"};
+        }
+    }
+
+    // 轻触无字符修饰键（Left Ctrl）+ 滚轮上划以收起 Win10/11 锁屏壁纸幕布；
+    // 若输入框已聚焦，这两个输入均不会向密码框写入任何字符。
+    if (!send_vk_tap(VK_LCONTROL)) {
+        return {PF_UNLOCK_STATUS_FAILED, "SendInput failed on Winlogon"};
+    }
+    INPUT wheel{};
+    wheel.type = INPUT_MOUSE;
+    wheel.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    wheel.mi.mouseData = static_cast<DWORD>(WHEEL_DELTA);
+    wheel.mi.dwExtraInfo = kUnlockInjectedTag;
+    SendInput(1, &wheel, sizeof(INPUT));
+
+    if (!sleep_cancelable(480)) {
+        return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+    }
+    if (!is_current_session_locked()) {
+        return {PF_UNLOCK_STATUS_OK, "unlocked"};
+    }
+    sync_thread_to_input_desktop();
+    if (!is_thread_on_winlogon_desktop()) {
+        return {PF_UNLOCK_STATUS_FAILED, "thread desktop left Winlogon before credential input"};
+    }
+
+    // 清空输入框可能残留的误触字符后，以 KEYEVENTF_UNICODE 逐字注入（免疫 CapsLock / 输入法 / 键盘布局）。
+    if (!send_ctrl_a_backspace()) {
+        return {PF_UNLOCK_STATUS_FAILED, "SendInput failed clearing unlock field"};
+    }
+    if (!sleep_cancelable(80)) {
+        return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+    }
+
+    for (const wchar_t ch : wide) {
+        if (is_cancelled()) {
+            return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+        }
+        if (!is_current_session_locked()) {
+            break;
+        }
+        if (!is_thread_on_winlogon_desktop()) {
+            sync_thread_to_input_desktop();
+            if (!is_thread_on_winlogon_desktop()) {
+                return {PF_UNLOCK_STATUS_FAILED, "thread desktop left Winlogon during credential input"};
+            }
+        }
+        if (!send_unicode_char(ch)) {
+            return {PF_UNLOCK_STATUS_FAILED, "SendInput failed typing unlock credential"};
+        }
+        if (!sleep_cancelable(18)) {
+            return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+        }
+    }
+    wipe_std_wstring(wide);
+
+    if (kind == PF_UNLOCK_PASSWORD && is_current_session_locked()) {
+        if (!sleep_cancelable(60)) {
+            return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+        }
+        if (is_current_session_locked()) {
+            if (!is_thread_on_winlogon_desktop()) {
+                sync_thread_to_input_desktop();
+            }
+            if (!is_thread_on_winlogon_desktop()) {
+                return {PF_UNLOCK_STATUS_FAILED, "thread desktop left Winlogon before submit"};
+            }
+            if (!send_vk_tap(VK_RETURN)) {
+                return {PF_UNLOCK_STATUS_FAILED, "SendInput failed submitting unlock credential"};
+            }
+        }
+    } else if (kind == PF_UNLOCK_PIN && is_current_session_locked()) {
+        // Windows Hello numeric PINs normally auto-submit; give it 450 ms first, then tap Enter once if still locked
+        // (covers alphanumeric PINs, enterprise policies, or non-matching PIN lengths).
+        for (int i = 0; i < 3; ++i) {
+            if (!sleep_cancelable(150)) {
+                return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+            }
+            if (!is_current_session_locked()) {
+                return {PF_UNLOCK_STATUS_OK, "unlocked"};
+            }
+        }
+        sync_thread_to_input_desktop();
+        if (!is_thread_on_winlogon_desktop()) {
+            return {PF_UNLOCK_STATUS_FAILED, "thread desktop left Winlogon before PIN submit"};
+        }
+        if (!send_vk_tap(VK_RETURN)) {
+            return {PF_UNLOCK_STATUS_FAILED, "SendInput failed submitting PIN credential"};
+        }
+    }
+
+    // 等待最多 3.6 秒观察会话是否切回解锁状态（WTS_SESSIONSTATE_UNLOCK）。
+    for (int i = 0; i < 24; ++i) {
+        if (!sleep_cancelable(150)) {
+            return {PF_UNLOCK_STATUS_FAILED, "cancelled"};
+        }
+        if (!is_current_session_locked()) {
+            return {PF_UNLOCK_STATUS_OK, "unlocked"};
+        }
+    }
+    return {PF_UNLOCK_STATUS_FAILED, "session remained locked"};
 }
 
 } // namespace pf::win

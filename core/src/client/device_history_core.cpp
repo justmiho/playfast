@@ -123,6 +123,28 @@ bool is_valid_access_code(std::string_view raw)
     return true;
 }
 
+bool is_valid_unlock_secret(std::string_view raw)
+{
+    if (raw.empty() || raw.size() > kMaxUnlockSecretBytes) {
+        return false;
+    }
+    for (unsigned char c : raw) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return false;
+        }
+    }
+    return is_valid_utf8(raw);
+}
+
+std::string normalize_unlock_kind(std::string_view raw)
+{
+    const std::string lower = to_lower_ascii(trim_ascii(raw));
+    if (lower == "pin") {
+        return "pin";
+    }
+    return "password";
+}
+
 bool is_valid_cert_fingerprint(std::string_view raw, bool allow_uppercase)
 {
     if (raw.size() != 64) {
@@ -352,6 +374,9 @@ bool DeviceHistoryStore::upsert_confirmed(const SavedDeviceRecord &entry, bool p
     updated.preferred_codec = normalize_codec_name(entry.preferred_codec);
     updated.preferred_chroma_444 = !updated.preferred_codec.empty() && entry.preferred_chroma_444;
     updated.last_direct_address = std::string(trim_ascii(entry.last_direct_address));
+    updated.encrypted_unlock_secret = entry.encrypted_unlock_secret;
+    updated.unlock_kind = normalize_unlock_kind(entry.unlock_kind);
+    updated.auto_unlock = entry.auto_unlock;
 
     auto it = std::find_if(devices_.begin(), devices_.end(), [&](const SavedDeviceRecord &d) {
         return d.device_id == id;
@@ -369,6 +394,14 @@ bool DeviceHistoryStore::upsert_confirmed(const SavedDeviceRecord &entry, bool p
                 updated.preferred_chroma_444 = prev.preferred_chroma_444;
             }
             if (updated.last_direct_address.empty()) updated.last_direct_address = prev.last_direct_address;
+            if (updated.encrypted_unlock_secret.empty() && !prev.encrypted_unlock_secret.empty()) {
+                updated.encrypted_unlock_secret = prev.encrypted_unlock_secret;
+                updated.unlock_kind = normalize_unlock_kind(prev.unlock_kind);
+                updated.auto_unlock = prev.auto_unlock;
+            }
+        } else if (!same_fp) {
+            // 证书指纹变更时强制清空旧解锁凭据，杜绝向冒充/重装主机重放本地密码。
+            updated.encrypted_unlock_secret.clear();
         }
         devices_.erase(it);
     }
@@ -412,6 +445,42 @@ bool DeviceHistoryStore::set_direct_address(std::string_view device_id, std::str
             }
             d.last_direct_address = clean;
             return true;
+        }
+    }
+    return false;
+}
+
+bool DeviceHistoryStore::set_unlock_credential(std::string_view device_id, std::string_view encrypted_unlock_secret,
+                                               std::string_view unlock_kind, bool auto_unlock)
+{
+    const std::string id = normalize_device_id(device_id);
+    const std::string norm_kind = normalize_unlock_kind(unlock_kind);
+    for (auto &d : devices_) {
+        if (d.device_id == id) {
+            if (!encrypted_unlock_secret.empty()) {
+                d.encrypted_unlock_secret.assign(encrypted_unlock_secret);
+            }
+            if (d.encrypted_unlock_secret.empty()) {
+                return false;
+            }
+            d.unlock_kind = norm_kind;
+            d.auto_unlock = auto_unlock;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DeviceHistoryStore::clear_unlock_credential(std::string_view device_id)
+{
+    const std::string id = normalize_device_id(device_id);
+    for (auto &d : devices_) {
+        if (d.device_id == id) {
+            const bool had = !d.encrypted_unlock_secret.empty();
+            d.encrypted_unlock_secret.clear();
+            d.unlock_kind = "password";
+            d.auto_unlock = true;
+            return had;
         }
     }
     return false;
@@ -472,6 +541,9 @@ std::string DeviceHistoryStore::to_json(std::string_view default_platform) const
         o.set("preferredCodec", codec_name_to_id(d.preferred_codec));
         o.set("preferredChroma444", d.preferred_chroma_444);
         o.set("directAddr", d.last_direct_address);
+        o.set("encUnlock", d.encrypted_unlock_secret);
+        o.set("unlockKind", normalize_unlock_kind(d.unlock_kind));
+        o.set("autoUnlock", d.auto_unlock);
         arr.push_back(std::move(o));
     }
     return json::dump(json::Value(std::move(arr)));
@@ -508,6 +580,9 @@ void DeviceHistoryStore::from_json(std::string_view json_utf8, std::string_view 
         }
         rec.preferred_chroma_444 = !rec.preferred_codec.empty() && item.get_bool("preferredChroma444", false);
         rec.last_direct_address = std::string(trim_ascii(item.get_string("directAddr")));
+        rec.encrypted_unlock_secret = item.get_string("encUnlock");
+        rec.unlock_kind = normalize_unlock_kind(item.get_string("unlockKind"));
+        rec.auto_unlock = item.get_bool("autoUnlock", true);
         devices_.push_back(std::move(rec));
     }
     sort_and_trim();

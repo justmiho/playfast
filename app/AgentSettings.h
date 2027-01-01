@@ -1,18 +1,34 @@
 #pragma once
 
+#include "playfast/client_common.h"
+
 #include <QByteArray>
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
+#include <QVariantList>
+
+#include <vector>
 
 class QSettings;
 
-// Controller-side MiniSkydive settings matching upstream config.toml / settings.json.
+// Controller-side MiniSkydive settings matching upstream config.toml / settings.json,
+// extended with DSH-style multi-channel model pool, Fast/Slow dual-brain bindings, and Playbook toggle.
 // API keys are protected at rest with Windows DPAPI and never exposed in plaintext to QML.
 class AgentSettings {
 public:
-    QString dialect = QStringLiteral("deepseek"); // deepseek | openai_realtime | gemini_live
+    QString dialect = QStringLiteral("deepseek"); // deepseek | openai_realtime | gemini_live (mirrored from Fast Brain)
     QString url;
     QString model;
+
+    std::vector<pf::client::AgentProviderChannel> channels;
+    QString fastProviderId;
+    QString fastModel;
+    QString slowMode = QStringLiteral("follow_fast"); // follow_fast | custom
+    QString slowProviderId;
+    QString slowModel;
+    QString slowReasoningEffort = QStringLiteral("low"); // low | medium | high | disabled
+    bool playbookEnabled = true;
 
     QString asrMode = QStringLiteral("local"); // local | http
     QString asrProfile = QStringLiteral("sensevoice-small"); // sensevoice-small | paraformer-zh | whisper-small
@@ -34,11 +50,22 @@ public:
     int clickHoldMs = 45;
     bool remoteEscStop = false;
 
-    void load(QSettings &settings);
-    void save(QSettings &settings) const;
+    void load(QSettings &settings, bool localMode = false);
+    void save(QSettings &settings, bool localMode = false) const;
 
-    bool hasApiKey() const { return !m_protectedApiKey.isEmpty(); }
+    pf::client::AgentSettingsData toClientData() const;
+    void applyClientData(const pf::client::AgentSettingsData &data);
+    void normalizeAndSync();
+
+    bool hasApiKey() const;
     bool hasAsrApiKey() const { return !m_protectedAsrApiKey.isEmpty(); }
+    bool isConfigured() const;
+
+    QVariantList channelsForUi() const;
+    QString upsertChannel(const QString &id, const QString &name, const QString &dialect, const QString &baseUrl,
+                          const QStringList &models, const QString &plainApiKey, bool clearApiKey, bool enabled = true);
+    bool removeChannel(const QString &id);
+    QByteArray decryptChannelApiKeyUtf8(const QString &channelId) const;
 
     bool setApiKey(const QString &plainKey);
     void clearApiKey();
@@ -46,7 +73,7 @@ public:
     void clearAsrApiKey();
 
     // Builds upstream POST /v1/config JSON payload, decrypting DPAPI keys in memory only
-    // for immediate transmission over Playfast's authenticated encrypted QUIC stream.
+    // for the active Fast & Slow channels over Playfast's authenticated encrypted QUIC stream.
     QJsonObject buildRemoteConfigPayload(bool includeSecrets = true) const;
 
     static QString cleanAsciiField(const QString &raw);

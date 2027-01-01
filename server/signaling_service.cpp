@@ -566,7 +566,21 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
         if (dit != recent_connect_grants_.end()) {
             const CachedConnectGrant &cached = dit->second;
             const bool current = live(cached.created_ms) && cached.registration == host.registration;
-            if (current && hdr.request_id == cached.request_id) {
+            if (hdr.request_id == cached.request_id) {
+                if (!current) {
+                    // v2 clients never reuse request_id for a new dial. A late retransmission whose dedup
+                    // window expired or crossed a host re-registration must NOT allocate a ghost offer_id.
+                    if (cached.busy) {
+                        auto response = hdr;
+                        response.op = pf::net::SignalOp::connect_grant;
+                        response.status = pf::net::SignalStatus::busy;
+                        const auto busy_body = (cached.notify_busy && cached.offer_id != 0)
+                            ? pf::net::encode_busy_offer(cached.offer_id)
+                            : std::vector<uint8_t>{};
+                        send_reply(src, response, busy_body, send);
+                    }
+                    return;
+                }
                 if (cached.force_relay != req.force_relay || cached.notify_busy != req.notify_busy) return;
                 if (cached.busy) {
                     // The previous slot was released. Never send its old
@@ -574,7 +588,10 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
                     auto response = hdr;
                     response.op = pf::net::SignalOp::connect_grant;
                     response.status = pf::net::SignalStatus::busy;
-                    send_reply(src, response, {}, send);
+                    const auto busy_body = (cached.notify_busy && cached.offer_id != 0)
+                        ? pf::net::encode_busy_offer(cached.offer_id)
+                        : std::vector<uint8_t>{};
+                    send_reply(src, response, busy_body, send);
                     return;
                 }
                 if (auto it_pending = pending_offers_.find(cached.offer.offer_id); it_pending != pending_offers_.end()) {
@@ -592,11 +609,14 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
                 send_reply(src, gh, pf::net::encode_connect_grant(cached.grant), send);
                 return;
             }
+            for (const auto &[id, created] : cached.retired) {
+                (void)created;
+                if (id == hdr.request_id) return;
+            }
             if (current) {
                 size_t live_ids = 0;
                 for (const auto &[id, created] : cached.retired) {
                     if (!live(created)) continue;
-                    if (id == hdr.request_id) return;
                     ++live_ids;
                 }
                 // Hard bound even if the per-IP rate table is reset. Never
@@ -684,6 +704,7 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
             cached.created_ms = now_ms;
             cached.registration = host.registration;
             cached.request_id = hdr.request_id;
+            cached.offer_id = offer_id;
             cached.notify_busy = req.notify_busy;
             cached.force_relay = req.force_relay;
             cached.offer = offer;
@@ -720,7 +741,7 @@ void SignalingService::on_datagram(const pf::net::WireEndpoint &src, const uint8
                 const auto &pending = oit->second;
                 const ConnectDedupKey key{pending.client.addr_be, pending.client.port_be, pending.host_device_id};
                 auto cached = recent_connect_grants_.find(key);
-                if (cached != recent_connect_grants_.end() && cached->second.offer.offer_id == ack.offer_id) {
+                if (cached != recent_connect_grants_.end() && cached->second.offer_id == ack.offer_id) {
                     cached->second.busy = true;
                     cached->second.offer = {};
                     cached->second.grant = {};

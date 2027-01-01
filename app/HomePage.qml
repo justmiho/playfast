@@ -60,6 +60,13 @@ FocusScope {
     property string pendingDeleteDeviceId: ""
     property string pendingDeleteHostName: ""
     property string pendingDeletePlatform: ""
+    property string unlockEditDeviceId: ""
+    property string unlockEditHostName: ""
+    property bool unlockEditHasSecret: false
+    property string unlockEditKind: "password"
+    property bool unlockEditAutoUnlock: true
+    property bool unlockEditShowSecret: false
+    property string unlockEditFeedback: ""
 
     onVisibleChanged: {
         if (!visible)
@@ -70,6 +77,8 @@ FocusScope {
             deviceContextMenu.close()
         if (deleteConfirmDialog.visible && !hasHistoryDevice(pendingDeleteDeviceId))
             deleteConfirmDialog.close()
+        if (unlockConfigDialog.visible && !hasHistoryDevice(unlockEditDeviceId))
+            unlockConfigDialog.close()
     }
 
     onRelayOnlineChanged: {
@@ -210,8 +219,26 @@ FocusScope {
     function closeDevicePopups() {
         deviceContextMenu.close()
         deleteConfirmDialog.close()
+        unlockConfigDialog.close()
         if (editorContextMenu.visible)
             editorContextMenu.close()
+    }
+
+    function openUnlockConfigDialog(deviceId, hostName, hasSecret, unlockKind, autoUnlock) {
+        if (!deviceId || !deviceId.length)
+            return
+        deviceContextMenu.close()
+        deleteConfirmDialog.close()
+        unlockEditDeviceId = deviceId
+        unlockEditHostName = hostName && hostName.length ? hostName : qsTr("远程设备")
+        unlockEditHasSecret = Boolean(hasSecret)
+        unlockEditKind = (unlockKind === "pin") ? "pin" : "password"
+        unlockEditAutoUnlock = (autoUnlock !== undefined) ? Boolean(autoUnlock) : true
+        unlockEditShowSecret = false
+        unlockEditFeedback = ""
+        unlockSecretInput.text = ""
+        unlockConfigDialog.open()
+        Qt.callLater(() => unlockSecretInput.forceActiveFocus())
     }
 
     function openDeviceContextMenu(deviceId, hostName, platform, sourceItem, localPos) {
@@ -261,6 +288,8 @@ FocusScope {
             page.pendingDevice = ""
             connectionNote.color = page.warning
             connectionNote.text = message
+            if (scroll.contentY > 0)
+                scroll.contentY = 0
         }
         function onSessionAuthenticated(deviceId) {
             if (page.pendingDevice.length && deviceId !== page.pendingDevice)
@@ -403,7 +432,8 @@ FocusScope {
                 rowSpacing: 14
 
                 Card {
-                    Layout.preferredHeight: 352
+                    Layout.minimumHeight: 352
+                    Layout.preferredHeight: remoteCard.Layout.preferredHeight
                     ColumnLayout {
                         anchors.fill: parent
                         anchors.margins: 22
@@ -668,7 +698,11 @@ FocusScope {
                 }
 
                 Card {
+                    id: remoteCard
+                    Layout.minimumHeight: 352
+                    Layout.preferredHeight: Math.max(352, remoteCardColumn.implicitHeight + 44)
                     ColumnLayout {
+                        id: remoteCardColumn
                         anchors.fill: parent
                         anchors.margins: 22
                         spacing: 0
@@ -878,9 +912,15 @@ FocusScope {
                             id: connectionNote
                             objectName: "connectionFeedback"
                             Layout.topMargin: 8
-                            Layout.fillWidth: true; Layout.fillHeight: true
+                            Layout.bottomMargin: text.length ? 10 : 0
+                            Layout.fillWidth: true
                             font.pixelSize: 12
+                            lineHeight: 1.35
                             wrapMode: Text.Wrap
+                        }
+                        Item {
+                            Layout.fillHeight: true
+                            Layout.minimumHeight: connectionNote.text.length ? 2 : 8
                         }
                         Button {
                             id: connectButton
@@ -972,6 +1012,7 @@ FocusScope {
                                     Text {
                                         objectName: "deviceHostName"
                                         Layout.fillWidth: true
+                                        Layout.rightMargin: 26
                                         text: deviceSlot.displayHostName
                                         elide: Text.ElideRight
                                         color: page.ink
@@ -1018,6 +1059,53 @@ FocusScope {
                                                            eventPoint.position)
                             }
                         }
+
+                        // 右上角远程解锁凭据快捷按钮（已存本地解锁密码时高亮主题色）
+                        ToolButton {
+                            id: deviceUnlockBtn
+                            objectName: "deviceUnlockBtn-" + deviceSlot.modelData.deviceId
+                            anchors.top: parent.top
+                            anchors.right: parent.right
+                            anchors.topMargin: 6
+                            anchors.rightMargin: 6
+                            implicitWidth: 24
+                            implicitHeight: 24
+                            hoverEnabled: true
+                            focusPolicy: Qt.NoFocus
+                            readonly property bool hasSecret: Boolean(deviceSlot.modelData.hasUnlockSecret)
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: hasSecret
+                                ? (deviceSlot.modelData.autoUnlock !== false
+                                    ? qsTr("已保存本地解锁密码（自动解锁已开），点击管理")
+                                    : qsTr("已保存本地解锁密码（手动一键解锁），点击管理"))
+                                : qsTr("设置本地远程解锁密码（仅存本机）")
+                            contentItem: Item {
+                                HomeIcon {
+                                    anchors.centerIn: parent
+                                    width: 13
+                                    height: 13
+                                    glyph: "key"
+                                    ink: deviceUnlockBtn.hasSecret ? page.accent : page.muted
+                                }
+                            }
+                            background: Rectangle {
+                                radius: 6
+                                color: deviceUnlockBtn.down
+                                    ? page.localButtonHover
+                                    : (deviceUnlockBtn.hovered
+                                        ? page.inset
+                                        : (deviceUnlockBtn.hasSecret ? Qt.alpha(page.accent, 0.14) : "transparent"))
+                            }
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            onClicked: {
+                                page.openUnlockConfigDialog(deviceSlot.modelData.deviceId,
+                                                            deviceSlot.displayHostName,
+                                                            deviceSlot.modelData.hasUnlockSecret,
+                                                            deviceSlot.modelData.unlockKind,
+                                                            deviceSlot.modelData.autoUnlock)
+                            }
+                        }
                     }
                 }
             }
@@ -1052,6 +1140,47 @@ FocusScope {
 
         contentItem: ColumnLayout {
             spacing: 2
+
+            AbstractButton {
+                id: contextUnlockAction
+                objectName: "contextUnlockDevice"
+                Layout.fillWidth: true
+                implicitWidth: Math.max(136, contextUnlockRow.implicitWidth + leftPadding + rightPadding)
+                implicitHeight: 32
+                leftPadding: 10
+                rightPadding: 12
+                topPadding: 0
+                bottomPadding: 0
+                hoverEnabled: true
+                focusPolicy: Qt.TabFocus
+                background: Rectangle {
+                    radius: 7
+                    color: contextUnlockAction.down ? page.localButtonHover : (contextUnlockAction.hovered ? page.inset : "transparent")
+                }
+                contentItem: RowLayout {
+                    id: contextUnlockRow
+                    spacing: 8
+                    HomeIcon { width: 14; height: 14; glyph: "key"; ink: page.ink }
+                    Text { text: qsTr("远程解锁密码…"); color: page.ink; font.pixelSize: 13 }
+                }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                onClicked: {
+                    const id = page.contextDeviceId
+                    const name = page.contextDeviceName
+                    let hasSec = false
+                    let kind = "password"
+                    let autoU = true
+                    for (let i = 0; i < page.history.length; ++i) {
+                        if (page.history[i].deviceId === id) {
+                            hasSec = Boolean(page.history[i].hasUnlockSecret)
+                            kind = page.history[i].unlockKind || "password"
+                            autoU = page.history[i].autoUnlock !== undefined ? Boolean(page.history[i].autoUnlock) : true
+                            break
+                        }
+                    }
+                    page.openUnlockConfigDialog(id, name, hasSec, kind, autoU)
+                }
+            }
 
             AbstractButton {
                 id: contextDeleteAction
@@ -1322,6 +1451,253 @@ FocusScope {
                     Keys.onReturnPressed: clicked()
                     Keys.onEnterPressed: clicked()
                     onClicked: page.confirmDeviceDeletion()
+                }
+            }
+        }
+    }
+
+    // 本地加密远程解锁凭据配置弹窗（Windows DPAPI 仅存本机，绝不上传或落被控端）
+    Popup {
+        id: unlockConfigDialog
+        objectName: "unlockConfigDialog"
+        parent: page
+        modal: true
+        dim: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        width: Math.min(420, Math.max(300, page.width - 48))
+        x: Math.round((page.width - width) / 2)
+        y: Math.round((page.height - height) / 2)
+        padding: 20
+
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, page.darkMode ? 0.56 : 0.34) }
+
+        onClosed: {
+            unlockSecretInput.text = ""
+            page.unlockEditShowSecret = false
+            page.unlockEditFeedback = ""
+        }
+
+        background: Rectangle {
+            radius: 14
+            color: page.popupBg
+            border.width: 1
+            border.color: page.popupBorder
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                HomeIcon { width: 18; height: 18; glyph: "key"; ink: page.accent }
+                Text {
+                    Layout.fillWidth: true
+                    text: qsTr("远程解锁设置 · %1").arg(page.unlockEditHostName)
+                    color: page.ink
+                    font.pixelSize: 16
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("密码仅通过 Windows DPAPI 加密保存在本机并强绑定该设备证书指纹，绝不保存在远端电脑。被控端需启用 SYSTEM 系统服务才能操作锁屏。")
+                color: page.muted
+                font.pixelSize: 12
+                lineHeight: 1.35
+                wrapMode: Text.Wrap
+            }
+
+            // 凭据类型：系统密码 / Windows PIN
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [
+                        { id: "password", label: qsTr("系统密码（输完回车）") },
+                        { id: "pin", label: qsTr("Windows PIN 码") }
+                    ]
+                    delegate: AbstractButton {
+                        id: kindChip
+                        required property var modelData
+                        readonly property bool selected: page.unlockEditKind === modelData.id
+                        objectName: "unlockKind-" + modelData.id
+                        Layout.fillWidth: true
+                        implicitHeight: 34
+                        hoverEnabled: true
+                        background: Rectangle {
+                            radius: 8
+                            color: kindChip.selected ? Qt.alpha(page.accent, page.darkMode ? 0.22 : 0.12) : page.well
+                            border.width: kindChip.selected ? 1.5 : 1
+                            border.color: kindChip.selected ? page.accent : page.line
+                        }
+                        contentItem: Text {
+                            text: kindChip.modelData.label
+                            color: kindChip.selected ? page.accent : page.ink
+                            font.pixelSize: 12
+                            font.weight: kindChip.selected ? Font.DemiBold : Font.Normal
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        onClicked: page.unlockEditKind = kindChip.modelData.id
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                RemoteTextField {
+                    id: unlockSecretInput
+                    objectName: "unlockSecretInput"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 40
+                    font.pixelSize: 14
+                    maximumLength: 128
+                    placeholderText: page.unlockEditHasSecret
+                        ? qsTr("已保存（留空保持不变，或输入新密码/PIN）")
+                        : (page.unlockEditKind === "pin" ? qsTr("输入远端 Windows PIN 码") : qsTr("输入远端 Windows 登录密码"))
+                    echoMode: page.unlockEditShowSecret ? TextInput.Normal : TextInput.Password
+                    passwordMaskDelay: 0
+                    inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                }
+                ToolButton {
+                    implicitWidth: 36
+                    implicitHeight: 40
+                    hoverEnabled: true
+                    contentItem: Item {
+                        HomeIcon {
+                            anchors.centerIn: parent
+                            width: 16
+                            height: 16
+                            glyph: page.unlockEditShowSecret ? "eye" : "eye-off"
+                            ink: page.muted
+                        }
+                    }
+                    background: Rectangle {
+                        radius: 9
+                        color: parent.hovered ? page.inset : page.well
+                        border.color: page.line
+                    }
+                    onClicked: page.unlockEditShowSecret = !page.unlockEditShowSecret
+                }
+            }
+
+            // 自动解锁开关（默认开启）
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+                    Text { text: qsTr("连上锁屏时自动解锁"); color: page.ink; font.pixelSize: 13; font.weight: Font.Medium }
+                    Text { text: qsTr("每次锁屏仅自动尝试 1 次，失败立即停止防账号锁定"); color: page.muted; font.pixelSize: 11 }
+                }
+                Switch {
+                    id: autoUnlockSwitch
+                    objectName: "autoUnlockSwitch"
+                    checked: page.unlockEditAutoUnlock
+                    onToggled: page.unlockEditAutoUnlock = checked
+                }
+            }
+
+            Text {
+                visible: page.unlockEditFeedback.length > 0
+                Layout.fillWidth: true
+                text: page.unlockEditFeedback
+                color: page.warning
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                spacing: 8
+
+                Button {
+                    objectName: "clearUnlockSecretButton"
+                    visible: page.unlockEditHasSecret
+                    implicitHeight: 34
+                    text: qsTr("清除已保存")
+                    contentItem: Text {
+                        text: parent.text
+                        color: page.dangerInk
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: 8
+                        color: parent.hovered ? Qt.alpha(page.dangerFill, 0.14) : "transparent"
+                        border.color: Qt.alpha(page.dangerInk, 0.45)
+                    }
+                    onClicked: {
+                        if (typeof page.backend.clearDeviceUnlockCredential === "function")
+                            page.backend.clearDeviceUnlockCredential(page.unlockEditDeviceId)
+                        unlockConfigDialog.close()
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Button {
+                    implicitWidth: 72
+                    implicitHeight: 34
+                    text: qsTr("取消")
+                    contentItem: Text {
+                        text: parent.text
+                        color: page.ink
+                        font.pixelSize: 13
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: 8
+                        color: parent.hovered ? page.inset : page.well
+                        border.color: page.line
+                    }
+                    onClicked: unlockConfigDialog.close()
+                }
+
+                Button {
+                    objectName: "saveUnlockSecretButton"
+                    implicitWidth: 80
+                    implicitHeight: 34
+                    text: qsTr("保存")
+                    contentItem: Text {
+                        text: parent.text
+                        color: page.contrastingInk(page.accent)
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: 8
+                        color: page.accent
+                    }
+                    onClicked: {
+                        const sec = unlockSecretInput.text
+                        if (!sec.length && !page.unlockEditHasSecret) {
+                            page.unlockEditFeedback = qsTr("请输入解锁密码或 PIN 码")
+                            return
+                        }
+                        if (typeof page.backend.saveDeviceUnlockCredential === "function") {
+                            const ok = page.backend.saveDeviceUnlockCredential(
+                                page.unlockEditDeviceId, sec, page.unlockEditKind, page.unlockEditAutoUnlock)
+                            if (!ok) {
+                                page.unlockEditFeedback = qsTr("密码格式无效（不能为空或超过 128 字节）")
+                                return
+                            }
+                        }
+                        unlockConfigDialog.close()
+                    }
                 }
             }
         }

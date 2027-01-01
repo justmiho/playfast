@@ -2,6 +2,7 @@
 
 #include "agent_tunnel.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -51,6 +52,10 @@ public:
     // Controls whether host-proxied SendInput requests from the MiniSkydive child are permitted.
     void set_input_injection_allowed(bool allowed);
 
+    // Enables OS-level self-protection so local desktop MiniSkydive can never click, focus,
+    // type into, or otherwise touch any window belonging to Playfast itself.
+    void set_protect_playfast_self(bool protect);
+
     // Cleanly stops the child process (closing stdin first so it wipes in-memory keys and exits).
     void stop();
 
@@ -59,16 +64,25 @@ private:
     void stop_locked();
     bool write_frame_locked(uint8_t kind, std::span<const uint8_t> payload);
     void handle_host_input_inject(std::span<const uint8_t> payload);
+    void record_held_input_locked(const HostInputBatch &batch, uint32_t sent_count);
+    void release_all_held_inputs();
     void reader_loop(void *stdout_read_handle);
 
     OnMessage on_message_;
     mutable MiniSkydivePaths paths_;
     mutable std::mutex mutex_;
+    std::mutex held_input_mutex_;
+    uint32_t held_mouse_mask_ = 0; // bit0=L, bit1=R, bit2=M, bit3=X1, bit4=X2
+    std::array<bool, 256> held_vks_{};
     void *stdin_write_ = nullptr;
+    bool stdin_overlapped_ = false;
+    std::atomic<void *> stdin_abort_event_{nullptr};
+    void *stdin_write_event_ = nullptr;
     void *process_handle_ = nullptr;
     std::thread reader_thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> input_injection_allowed_{true};
+    std::atomic<bool> protect_playfast_self_{false};
     std::atomic<bool> host_input_proxy_active_{false};
     std::string active_display_;
 };

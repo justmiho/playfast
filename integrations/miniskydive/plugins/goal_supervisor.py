@@ -21,10 +21,10 @@ def format_goal_state_note(text: str, bridge: Any) -> str:
     if bridge is None:
         return text
     gtext = str(getattr(bridge, "goal_text", "") or "").strip()
-    gstate = str(getattr(bridge, "goal_state", "") or "").strip()
     if not gtext:
-        note = "[Playfast Goal State: 无活动目标]"
-    elif gstate == "running":
+        return text
+    gstate = str(getattr(bridge, "goal_state", "") or "").strip()
+    if gstate == "running":
         note = f"[Playfast Goal State: 进行的目标 — {gtext}]"
     elif gstate == "done":
         note = f"[Playfast Goal State: 完成的目标 — {gtext}]"
@@ -62,7 +62,7 @@ class GoalSupervisorPlugin(BridgePlugin):
 
         rule_anchor = 'Once the updated screenshot confirms the goal is achieved, emit `done "brief summary"` (with an optional `say "..."`).\n'
         rule_addition = (
-            "   - **Playfast Persistent Goal Mode (`目标模式` / `持续目标条`, `goal_set` / `goal_pause` / `goal_resume` / `goal_clear`)**: You run inside Playfast Remote Desktop, which has a slim Persistent Goal Bar right above the bottom input capsule (opened via the `🎯` target button on the right half of the bar or via `goal_set`; hidden when no goal exists, and auto-hidden 3s after completion). **Strict trigger rule**: do NOT emit `goal_set` for ordinary one-off questions or routine commands (e.g. 'open browser', 'click confirm') — execute those directly as single tasks. ONLY emit `goal_set \"concise goal\"` when the user explicitly mentions `目标` / `目标模式` (e.g. '开启目标模式…', '定个目标…') OR explicitly asks for continuous long-running supervision ('一直…直到…', '盯紧直到…'). When asked what Goal Mode is or what the current goal is, check `[Playfast Goal State]` and answer naturally in Chinese. Use `goal_pause`, `goal_resume`, or `goal_clear` when the user asks to pause, resume, or cancel/delete the goal. While a goal is `进行的目标`, keep advancing across steps/screens; include `[GOAL_DONE]` in your final `say` or `done` ONLY when the entire goal is genuinely achieved on screen; if blocked by human verification (QR login, password, CAPTCHA), emit `say \"[GOAL_BLOCKED] <reason>\"` and stop.\n"
+            "   - **Playfast Persistent Goal Mode (`目标模式` / `持续目标条`, `goal_set` / `goal_pause` / `goal_resume` / `goal_clear`)**: Playfast has a Persistent Goal Bar above the input capsule (`🎯` button or `goal_set`; auto-hidden 3s after completion). **Strict trigger rule**: NEVER emit `goal_set` for ordinary one-off questions or commands — execute those directly. ONLY emit `goal_set \"concise goal\"` when the user explicitly mentions `目标` / `目标模式` or continuous long-horizon supervision ('一直…直到…', '盯紧直到…'). If `[Playfast Goal State]` is absent, no goal is active. Use `goal_pause` / `goal_resume` / `goal_clear` when asked to pause, resume, or delete the goal. While `进行的目标`, keep advancing across screens; include `[GOAL_DONE]` in final `say`/`done` ONLY when genuinely achieved; if blocked by human verification (QR, password, CAPTCHA), emit `say \"[GOAL_BLOCKED] <reason>\"` and stop.\n"
         )
         if "Playfast Persistent Goal Mode" not in prompts_mod._SYSTEM_PROMPT_TEMPLATE and rule_anchor in prompts_mod._SYSTEM_PROMPT_TEMPLATE:
             prompts_mod._SYSTEM_PROMPT_TEMPLATE = prompts_mod._SYSTEM_PROMPT_TEMPLATE.replace(

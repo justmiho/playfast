@@ -10,13 +10,28 @@ Window {
     required property var agent
     required property bool darkMode
     required property color accent
+    property bool localDesktopMode: false
+    property string targetLabel: ""
+    property rect targetBounds: Qt.rect(0, 0, 0, 0)
+    property bool hasSavedPos: false
+    property int savedPillX: 0
+    property int savedPillY: 0
+    property var screenBoundsLookup: null
+    property var clampPosLookup: null
     property bool quitting: false
     signal openSettingsRequested()
     signal openHistoryRequested()
     signal dismissRequested()
+    signal captureExclusionSyncRequested(var windowObj, bool excluded)
+    signal restorePreviousForegroundRequested()
+    signal positionCommitted(int pillX, int pillY)
+    signal positionResetRequested()
 
-    // Owned by main window via transientParent: floats above embedded SDL WS_CHILD viewport without forcing global topmost over other apps.
-    flags: Qt.Tool | Qt.FramelessWindowHint
+    // Remote mode: owned by main window via transientParent so it floats over SDL WS_CHILD without forcing global topmost.
+    // Local mode: independent always-on-top native MiniSkydive floating companion bar (excluded from capture via WDA_EXCLUDEFROMCAPTURE).
+    flags: localDesktopMode
+        ? (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        : (Qt.Tool | Qt.FramelessWindowHint)
     color: "transparent"
 
     readonly property color barBg: darkMode ? "#E6161B24" : "#F5FCFEFF"
@@ -37,23 +52,66 @@ Window {
     property string activeDrawer: ""
     property bool editingGoal: false
     property bool userMoved: false
+    property bool positionInitialized: false
+    property int pillX: 0
+    property int pillY: 0
     property real wavePhase: 0
 
-    readonly property int barWidth: Math.min(580, Math.max(380, (transientParent ? transientParent.width : 800) - 36))
+    readonly property int barWidth: Math.min(
+        640,
+        Math.max(410, (localDesktopMode
+            ? (targetBounds.width > 0 ? targetBounds.width : 1280)
+            : (transientParent ? transientParent.width : 800)) - 36))
     readonly property int barHeight: 54
     readonly property int goalBarHeight: 38
+    readonly property int playbookToastHeight: 34
     readonly property string currentGoalText: (agent && agent.goalText !== undefined) ? String(agent.goalText) : ""
     readonly property string currentGoalState: (agent && agent.goalState !== undefined) ? String(agent.goalState) : ""
     readonly property bool showGoalBar: editingGoal || currentGoalText.length > 0
+    readonly property bool showPlaybookToast: Boolean(agent && agent.hasPlaybookToast && activeDrawer === "")
     readonly property bool showReplyCard: Boolean(agent && agent.replyText.length > 0 && activeDrawer === "")
     readonly property int topCardHeight: activeDrawer !== "" ? drawerCard.implicitHeight
                                         : (showReplyCard ? replyCard.implicitHeight : 0)
     readonly property int topGapHeight: topCardHeight > 0 ? 10 : 0
     readonly property int goalSectionHeight: showGoalBar ? (goalBarHeight + 8) : 0
-    property int lastWinHeight: barHeight
+    readonly property int toastSectionHeight: showPlaybookToast ? (playbookToastHeight + 8) : 0
 
+    // Reference screen bounds for automatic up/down layout around the input bar (pillBar).
+    readonly property rect activeScreenRect: {
+        const cx = Math.round(pillX + barWidth * 0.5)
+        const cy = Math.round(pillY + barHeight * 0.5)
+        if (typeof screenBoundsLookup === "function") {
+            const r = screenBoundsLookup(cx, cy)
+            if (r && r.width > 0 && r.height > 0) return r
+        }
+        if (targetBounds.width > 0 && targetBounds.height > 0) return targetBounds
+        if (transientParent && transientParent.width > 0 && transientParent.height > 0) {
+            return Qt.rect(transientParent.x, transientParent.y, transientParent.width, transientParent.height)
+        }
+        return Qt.rect(0, 0, 1920, 1080)
+    }
+
+    // Automatically expand upward when input bar sits in lower half of screen,
+    // and flip downward when dragged into upper half of screen.
+    readonly property bool expandUpward: (pillY + barHeight * 0.5) >= (activeScreenRect.y + activeScreenRect.height * 0.5)
+    readonly property int maxDrawerHeight: {
+        const edgeMargin = 12
+        const avail = expandUpward
+            ? ((pillY - activeScreenRect.y) - goalSectionHeight - toastSectionHeight - 10 - edgeMargin)
+            : ((activeScreenRect.y + activeScreenRect.height) - (pillY + barHeight) - goalSectionHeight - toastSectionHeight - 10 - edgeMargin)
+        return Math.max(120, avail)
+    }
+    readonly property int upperStackHeight: expandUpward ? (topCardHeight + topGapHeight + toastSectionHeight + goalSectionHeight) : 0
+    readonly property int lowerStackHeight: expandUpward ? 0 : (goalSectionHeight + toastSectionHeight + topGapHeight + topCardHeight)
+
+    // Exposed live global geometry for AgentOverlayWindow subtitle auto-layout.
+    readonly property rect pillScreenRect: Qt.rect(pillX, pillY, barWidth, barHeight)
+    readonly property rect floatingScreenRect: Qt.rect(x, y, width, height)
+
+    x: pillX
+    y: pillY - upperStackHeight
     width: barWidth
-    height: barHeight + goalSectionHeight + topCardHeight + topGapHeight
+    height: upperStackHeight + barHeight + lowerStackHeight
 
     onShowGoalBarChanged: {
         if (agent && agent.goalBarShown !== undefined) {
@@ -61,16 +119,90 @@ Window {
         }
     }
     Component.onCompleted: {
-        lastWinHeight = height
         if (agent && agent.goalBarShown !== undefined) {
             agent.goalBarShown = showGoalBar
         }
+        applyInitialOrSavedPosition()
+        Qt.callLater(() => captureExclusionSyncRequested(win, win.localDesktopMode))
+    }
+
+    onLocalDesktopModeChanged: {
+        // Scheme A: keep the exact persistent desktop position across Local <-> Remote switches!
+        if (!userMoved && !hasSavedPos) {
+            repositionBottomCenter()
+        } else {
+            applyClampedPillPos(pillX, pillY)
+        }
+        Qt.callLater(() => {
+            if (win.localDesktopMode && !win.quitting) {
+                win.showNormal()
+                win.raise()
+            }
+            captureExclusionSyncRequested(win, win.localDesktopMode)
+        })
+    }
+    onTargetBoundsChanged: {
+        if (!userMoved && !hasSavedPos) {
+            repositionBottomCenter()
+        } else if (positionInitialized) {
+            applyClampedPillPos(pillX, pillY)
+        }
+    }
+
+    function applyClampedPillPos(nx, ny) {
+        if (typeof clampPosLookup === "function") {
+            const p = clampPosLookup(Math.round(nx), Math.round(ny), barWidth, barHeight)
+            if (p !== undefined && p !== null) {
+                pillX = Math.round(p.x)
+                pillY = Math.round(p.y)
+                positionInitialized = true
+                return
+            }
+        }
+        const b = activeScreenRect
+        const minX = b.x + 8
+        const maxX = Math.max(minX, b.x + b.width - barWidth - 8)
+        const minY = b.y + 8
+        const maxY = Math.max(minY, b.y + b.height - barHeight - 8)
+        pillX = Math.max(minX, Math.min(maxX, Math.round(nx)))
+        pillY = Math.max(minY, Math.min(maxY, Math.round(ny)))
+        positionInitialized = true
+    }
+
+    function applyInitialOrSavedPosition() {
+        if (hasSavedPos) {
+            userMoved = true
+            applyClampedPillPos(savedPillX, savedPillY)
+            return
+        }
+        repositionBottomCenter()
     }
 
     function repositionBottomCenter() {
-        if (!transientParent || userMoved) return
-        x = transientParent.x + Math.round((transientParent.width - width) / 2)
-        y = transientParent.y + Math.max(48, transientParent.height - height - 24)
+        if (userMoved) return
+        if (localDesktopMode) {
+            const bx = targetBounds.width > 0 ? targetBounds.x : 0
+            const by = targetBounds.height > 0 ? targetBounds.y : 0
+            const bw = targetBounds.width > 0 ? targetBounds.width : 1920
+            const bh = targetBounds.height > 0 ? targetBounds.height : 1080
+            pillX = bx + Math.round((bw - barWidth) / 2)
+            pillY = by + Math.max(48, bh - barHeight - 56)
+            positionInitialized = true
+            return
+        }
+        if (!transientParent) {
+            const bx = targetBounds.width > 0 ? targetBounds.x : 0
+            const by = targetBounds.height > 0 ? targetBounds.y : 0
+            const bw = targetBounds.width > 0 ? targetBounds.width : 1920
+            const bh = targetBounds.height > 0 ? targetBounds.height : 1080
+            pillX = bx + Math.round((bw - barWidth) / 2)
+            pillY = by + Math.max(48, bh - barHeight - 56)
+            positionInitialized = true
+            return
+        }
+        pillX = transientParent.x + Math.round((transientParent.width - barWidth) / 2)
+        pillY = transientParent.y + Math.max(48, transientParent.height - barHeight - 24)
+        positionInitialized = true
     }
 
     function focusInput() {
@@ -104,6 +236,9 @@ Window {
         if (!t.length) return
         draftInput.text = ""
         agent.sendText(t)
+        if (localDesktopMode) {
+            Qt.callLater(() => restorePreviousForegroundRequested())
+        }
     }
 
     function openGoalEditor(initialText) {
@@ -186,16 +321,16 @@ Window {
         }
     }
 
-    onHeightChanged: {
-        const delta = height - lastWinHeight
-        lastWinHeight = height
-        if (!userMoved && transientParent) {
-            y = transientParent.y + Math.max(48, transientParent.height - height - 24)
-        } else if (userMoved && delta !== 0) {
-            y = Math.max(0, y - delta)
+    onVisibleChanged: {
+        if (visible) {
+            if (!positionInitialized) {
+                applyInitialOrSavedPosition()
+            } else if (!userMoved && !hasSavedPos) {
+                repositionBottomCenter()
+            }
+            Qt.callLater(() => captureExclusionSyncRequested(win, win.localDesktopMode))
         }
     }
-    onVisibleChanged: if (visible) repositionBottomCenter()
     onClosing: event => {
         if (!quitting) {
             event.accepted = false
@@ -228,6 +363,8 @@ Window {
     }
     Shortcut {
         sequence: "Ctrl+Space"
+        enabled: !draftInput.activeFocus && !goalInput.activeFocus
+            && !quickUrl.activeFocus && !quickModel.activeFocus && !quickKey.activeFocus
         onActivated: if (win.agent) win.agent.toggleLive()
     }
     Shortcut {
@@ -287,31 +424,34 @@ Window {
         }
     }
 
-    Column {
+    Item {
         anchors.fill: parent
-        spacing: 0
 
-        // 1. Drawer card (Ink / API Quick / Activity)
+        // 1. Drawer card (Ink / API Quick / Activity) — auto-placed above or below input bar
         Rectangle {
             id: drawerCard
+            objectName: "agentDrawerCard"
             visible: win.activeDrawer !== ""
+            x: 0
+            y: win.expandUpward ? 0 : (win.barHeight + win.goalSectionHeight + win.toastSectionHeight + win.topGapHeight)
             width: win.barWidth
-            implicitHeight: drawerContent.implicitHeight + 28
+            height: implicitHeight
+            implicitHeight: Math.min(win.maxDrawerHeight, drawerHeader.implicitHeight + drawerBody.implicitHeight + 38)
             radius: 20
             color: win.cardBg
             border.width: 1
             border.color: win.borderColor
+            clip: true
 
             ColumnLayout {
                 id: drawerContent
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
+                anchors.fill: parent
                 anchors.margins: 14
                 spacing: 10
 
-                // Drawer Header
+                // Drawer Header (always visible, never clipped)
                 RowLayout {
+                    id: drawerHeader
                     Layout.fillWidth: true
                     Label {
                         text: win.activeDrawer === "ink" ? qsTr("屏幕标注与字幕")
@@ -348,6 +488,19 @@ Window {
                     }
                 }
 
+                ScrollView {
+                    id: drawerScroll
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    contentWidth: availableWidth
+
+                    ColumnLayout {
+                        id: drawerBody
+                        width: drawerScroll.availableWidth > 0 ? drawerScroll.availableWidth : Math.max(1, drawerCard.width - 28)
+                        spacing: 10
+
                 // INK DRAWER
                 RowLayout {
                     visible: win.activeDrawer === "ink"
@@ -376,11 +529,91 @@ Window {
                     }
                 }
 
-                // API QUICK DRAWER
+                // API QUICK DRAWER (DSH-style 1-tap Fast/Slow model pool switcher + quick inline setup)
                 ColumnLayout {
                     visible: win.activeDrawer === "api"
                     Layout.fillWidth: true
                     spacing: 8
+
+                    ColumnLayout {
+                        visible: Boolean(win.agent && win.agent.fastModelPool && win.agent.fastModelPool.length > 0)
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            text: qsTr("⚡ 快脑（主模型）")
+                            color: win.secondaryColor
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                        Flow {
+                            objectName: "floatingFastPoolFlow"
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Repeater {
+                                model: (win.agent && win.agent.fastModelPool) ? win.agent.fastModelPool : []
+                                PillActionBtn {
+                                    objectName: "floatingFastPoolItem-" + String(modelData.key)
+                                    labelText: String(modelData.label)
+                                    primary: Boolean(
+                                        win.agent &&
+                                        String(win.agent.fastProviderId) === String(modelData.providerId) &&
+                                        String(win.agent.fastModel) === String(modelData.model)
+                                    )
+                                    onTriggered: {
+                                        if (win.agent && typeof win.agent.selectFastBrain === "function") {
+                                            win.agent.selectFastBrain(String(modelData.providerId), String(modelData.model))
+                                            win.quickApiSync()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            visible: Boolean(win.agent && !win.agent.fastIsRealtime && win.agent.slowModelPool && win.agent.slowModelPool.length > 0)
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Label {
+                                text: qsTr("🧠 慢脑（规划与质检）")
+                                color: win.secondaryColor
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                            }
+                            Flow {
+                                objectName: "floatingSlowPoolFlow"
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: (win.agent && win.agent.slowModelPool) ? win.agent.slowModelPool : []
+                                    PillActionBtn {
+                                        labelText: String(modelData.mode) === "follow_fast" ? qsTr("跟随快脑") : String(modelData.label)
+                                        primary: {
+                                            if (!win.agent) return false
+                                            const m = String(win.agent.slowMode || "follow_fast")
+                                            if (String(modelData.mode) === "follow_fast") return m !== "custom"
+                                            return m === "custom" &&
+                                                String(win.agent.slowProviderId) === String(modelData.providerId) &&
+                                                String(win.agent.slowModel) === String(modelData.model)
+                                        }
+                                        onTriggered: {
+                                            if (win.agent && typeof win.agent.selectSlowBrain === "function") {
+                                                win.agent.selectSlowBrain(
+                                                    String(modelData.mode),
+                                                    String(modelData.providerId || ""),
+                                                    String(modelData.model || ""),
+                                                    String(win.agent.slowReasoningEffort || "low")
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: win.borderColor }
+                    }
+
                     RowLayout {
                         Layout.fillWidth: true
                         Label { text: qsTr("协议"); color: win.fgColor; font.pixelSize: 12; Layout.preferredWidth: 68 }
@@ -414,6 +647,7 @@ Window {
                         Label { text: qsTr("接口地址"); color: win.fgColor; font.pixelSize: 12; Layout.preferredWidth: 68 }
                         TextField {
                             id: quickUrl
+                            objectName: "agentQuickUrlField"
                             Layout.fillWidth: true
                             implicitHeight: 32
                             font.pixelSize: 12
@@ -429,6 +663,7 @@ Window {
                         Label { text: qsTr("模型名称"); color: win.fgColor; font.pixelSize: 12; Layout.preferredWidth: 68 }
                         TextField {
                             id: quickModel
+                            objectName: "agentQuickModelField"
                             Layout.fillWidth: true
                             implicitHeight: 32
                             font.pixelSize: 12
@@ -560,20 +795,20 @@ Window {
                         font.pixelSize: 11
                     }
                 }
+                    }
+                }
             }
         }
 
-        Item {
-            visible: win.activeDrawer !== ""
-            width: 1
-            height: 10
-        }
-
-        // 2. Reply Card (when no drawer open and replyText non-empty)
+        // 2. Reply Card (when no drawer open and replyText non-empty) — auto-placed above or below input bar
         Rectangle {
             id: replyCard
+            objectName: "agentReplyCard"
             visible: win.showReplyCard
+            x: 0
+            y: win.expandUpward ? 0 : (win.barHeight + win.goalSectionHeight + win.toastSectionHeight + win.topGapHeight)
             width: win.barWidth
+            height: implicitHeight
             implicitHeight: Math.min(260, replyRow.implicitHeight + 22)
             radius: 18
             color: win.cardBg
@@ -644,17 +879,60 @@ Window {
             }
         }
 
-        Item {
-            visible: win.showReplyCard
-            width: 1
-            height: 10
+        // 2.3 Playbook Auto-Learned Toast Pill (`💡 已记住 [scope]：rule  [撤销]  ✕`)
+        Rectangle {
+            id: playbookToastBar
+            objectName: "agentPlaybookToast"
+            visible: win.showPlaybookToast
+            x: 0
+            y: win.expandUpward
+                ? (win.upperStackHeight - win.goalSectionHeight - win.toastSectionHeight)
+                : (win.barHeight + win.goalSectionHeight + 8)
+            width: win.barWidth
+            height: win.playbookToastHeight
+            radius: 11
+            color: win.goalBarBg
+            border.width: 1
+            border.color: Qt.alpha(win.emeraldColor, 0.55)
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 8
+                spacing: 8
+
+                Label {
+                    Layout.fillWidth: true
+                    text: "💡 " + qsTr("已记住 [%1]：%2")
+                        .arg(win.agent && win.agent.playbookToastLabel ? win.agent.playbookToastLabel : qsTr("全局"))
+                        .arg(win.agent && win.agent.playbookToastRule ? win.agent.playbookToastRule : "")
+                    color: win.fgColor
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                }
+                PillActionBtn {
+                    objectName: "agentPlaybookUndoBtn"
+                    labelText: qsTr("撤销")
+                    subtle: true
+                    onTriggered: if (win.agent && typeof win.agent.undoPlaybookToast === "function") win.agent.undoPlaybookToast()
+                }
+                ToolButton {
+                    implicitWidth: 22
+                    implicitHeight: 22
+                    text: "✕"
+                    font.pixelSize: 11
+                    onClicked: if (win.agent && typeof win.agent.dismissPlaybookToast === "function") win.agent.dismissPlaybookToast()
+                }
+            }
         }
 
-        // 2.5 Slim Goal Bar (hidden completely when no goal is set and not editing)
+        // 2.5 Slim Goal Bar (auto-placed 8px above or below pillBar)
         Rectangle {
             id: goalBar
             objectName: "agentGoalBar"
             visible: win.showGoalBar
+            x: 0
+            y: win.expandUpward ? (win.upperStackHeight - win.goalSectionHeight) : (win.barHeight + 8)
             width: win.barWidth
             height: win.goalBarHeight
             radius: 11
@@ -894,15 +1172,12 @@ Window {
             }
         }
 
-        Item {
-            visible: win.showGoalBar
-            width: 1
-            height: 8
-        }
-
-        // 3. Main Floating Companion Pill Bar (exact upstream layout!)
+        // 3. Main Floating Companion Pill Bar (fixed screen anchor at pillX, pillY)
         Rectangle {
             id: pillBar
+            objectName: "agentPillBar"
+            x: 0
+            y: win.upperStackHeight
             width: win.barWidth
             height: win.barHeight
             radius: height / 2
@@ -910,17 +1185,42 @@ Window {
             border.width: 1
             border.color: draftInput.activeFocus ? win.blueColor : win.borderColor
 
-            // Drag handle on bar background
+            // Drag handle on bar background (uses global coordinates so midline flip never jitters)
             MouseArea {
+                id: pillDragArea
                 anchors.fill: parent
-                property point pressPos: Qt.point(0, 0)
-                onPressed: mouse => { pressPos = Qt.point(mouse.x, mouse.y) }
+                property point pressGlobalPos: Qt.point(0, 0)
+                property int startPillX: 0
+                property int startPillY: 0
+                property bool dragged: false
+                onPressed: mouse => {
+                    pressGlobalPos = pillDragArea.mapToGlobal(mouse.x, mouse.y)
+                    startPillX = win.pillX
+                    startPillY = win.pillY
+                    dragged = false
+                }
                 onPositionChanged: mouse => {
                     if (pressed) {
-                        win.userMoved = true
-                        win.x += mouse.x - pressPos.x
-                        win.y += mouse.y - pressPos.y
+                        const curGlobal = pillDragArea.mapToGlobal(mouse.x, mouse.y)
+                        const dx = curGlobal.x - pressGlobalPos.x
+                        const dy = curGlobal.y - pressGlobalPos.y
+                        if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) {
+                            win.userMoved = true
+                            dragged = true
+                            win.applyClampedPillPos(startPillX + dx, startPillY + dy)
+                        }
                     }
+                }
+                onReleased: {
+                    if (dragged) {
+                        dragged = false
+                        win.positionCommitted(win.pillX, win.pillY)
+                    }
+                }
+                onDoubleClicked: {
+                    win.userMoved = false
+                    win.positionResetRequested()
+                    win.repositionBottomCenter()
                 }
             }
 
@@ -980,6 +1280,46 @@ Window {
                     }
                     ToolTip.visible: micArea.containsMouse
                     ToolTip.text: (win.agent && win.agent.liveOn) ? qsTr("点击暂停实时语音 (Ctrl+Space)") : qsTr("点击开启实时语音 (Ctrl+Space)")
+                }
+
+                // Active Target Indicator Badge ("本机" vs "远端 · 主机名")
+                Rectangle {
+                    id: targetBadge
+                    objectName: "agentTargetBadge"
+                    implicitHeight: 24
+                    implicitWidth: Math.min(132, targetLbl.implicitWidth + 16)
+                    radius: 12
+                    color: win.localDesktopMode
+                        ? Qt.alpha(win.fgColor, win.darkMode ? 0.10 : 0.08)
+                        : Qt.alpha(win.blueColor, win.darkMode ? 0.22 : 0.14)
+                    border.width: 1
+                    border.color: win.localDesktopMode
+                        ? Qt.alpha(win.fgColor, 0.16)
+                        : Qt.alpha(win.blueColor, 0.40)
+
+                    Label {
+                        id: targetLbl
+                        anchors.centerIn: parent
+                        width: Math.min(implicitWidth, 116)
+                        elide: Text.ElideRight
+                        text: win.localDesktopMode
+                            ? qsTr("本机")
+                            : (win.targetLabel.length > 0 ? qsTr("远端 · %1").arg(win.targetLabel) : qsTr("远端"))
+                        color: win.localDesktopMode ? win.secondaryColor : win.blueColor
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                    }
+                    MouseArea {
+                        id: targetBadgeMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.NoButton
+                    }
+                    ToolTip.visible: targetBadgeMa.containsMouse && win.activeDrawer === ""
+                    ToolTip.delay: 400
+                    ToolTip.text: win.localDesktopMode
+                        ? qsTr("当前控制本机桌面（受自我保护不会触碰 Playfast；连接远端后自动切换为远端 AI）")
+                        : qsTr("当前控制远程电脑（最小化 Playfast 窗口后自动切回本机 AI）")
                 }
 
                 // Center Input Field

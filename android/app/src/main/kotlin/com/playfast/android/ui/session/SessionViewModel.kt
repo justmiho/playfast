@@ -29,14 +29,22 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import com.playfast.android.nativebridge.CodecProber
 import com.playfast.android.nativebridge.DisplayItem
+import com.playfast.android.nativebridge.DisplayModeItem
 import com.playfast.android.nativebridge.HardwareCodecReport
+import com.playfast.android.nativebridge.PlayfastClientNative
 import com.playfast.android.nativebridge.PlayfastNative
 import com.playfast.android.nativebridge.SessionStatsSnapshot
 import com.playfast.android.ui.agent.AgentSettingsSaveRequest
 import com.playfast.android.ui.home.HomeUiState
 import org.json.JSONObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,6 +52,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class SessionUiState(
     val active: Boolean = false,
@@ -54,6 +64,21 @@ data class SessionUiState(
     val muted: Boolean = false,
     val displays: List<DisplayItem> = emptyList(),
     val activeDisplayIndex: Int = 0,
+    val resolutionMode: String = "native",
+    val bitrateMode: String = "auto",
+    val bitrateKbps: Int = 20000,
+    val displayModes: List<DisplayModeItem> = emptyList(),
+    val displayModeModified: Boolean = false,
+    val originalPhysicalWidth: Int = 0,
+    val originalPhysicalHeight: Int = 0,
+    val localScreenWidth: Int = 0,
+    val localScreenHeight: Int = 0,
+    val hasUnlockSecret: Boolean = false,
+    val unlockKind: String = "password",
+    val autoUnlockEnabled: Boolean = true,
+    val unlockBusy: Boolean = false,
+    val unlockStatusText: String = "",
+    val unlockError: Boolean = false,
     val stickyCtrl: Boolean = false,
     val stickyAlt: Boolean = false,
     val stickyShift: Boolean = false,
@@ -135,20 +160,32 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     private val _sessionState = MutableStateFlow(SessionUiState())
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
 
-    private var sessionHandle: Long = 0L
-    private var currentTarget: String = ""
-    private var currentAccessCode: String = ""
-    private var currentCertFingerprint: String = ""
-    private var currentServerMode: Boolean = true
-    private var currentForceRelay: Boolean = false
-    private var currentSavedDeviceId: String = ""
-    private var confirmedCurrentSession: Boolean = false
-    private var lastClipboardSerial: Long = 0L
-    private var lastCursorSerial: Long = 0L
-    private var pollJob: Job? = null
-    private var latestSurface: Surface? = null
-    private var lastViewW: Int = 0
-    private var lastViewH: Int = 0
+    private val sessionLock = Any()
+    private val sessionLifecycleMutex = Mutex()
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile private var sessionHandle: Long = 0L
+    @Volatile private var sessionGeneration: Long = 0L
+    @Volatile private var currentTarget: String = ""
+    @Volatile private var currentAccessCode: String = ""
+    @Volatile private var currentCertFingerprint: String = ""
+    @Volatile private var currentServerMode: Boolean = true
+    @Volatile private var currentForceRelay: Boolean = false
+    @Volatile private var currentSavedDeviceId: String = ""
+    @Volatile private var confirmedCurrentSession: Boolean = false
+    @Volatile private var lastClipboardSerial: Long = 0L
+    @Volatile private var lastCursorSerial: Long = 0L
+    @Volatile private var pollJob: Job? = null
+    @Volatile private var unlockTimeoutJob: Job? = null
+    @Volatile private var latestSurface: Surface? = null
+    @Volatile private var lastViewW: Int = 0
+    @Volatile private var lastViewH: Int = 0
+    @Volatile private var lastAppliedEffectiveView: Pair<Int, Int> = -1 to -1
+    @Volatile private var lastDisplayModesSerial: Int = 0
+    @Volatile private var lastUnlockResultSerial: Int = 0
+    @Volatile private var autoUnlockAttemptedForLockCycle: Boolean = false
+    @Volatile private var currentPeerDeviceId: String = ""
+    @Volatile private var currentPeerFingerprint: String = ""
     private val cursorRgbaScratch = ByteArray(256 * 256 * 4)
 
     var onSpeakTts: ((text: String, rate: Float) -> Unit)? = null
@@ -217,6 +254,76 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     fun setThemeMode(mode: String) {
         val next = prefsRepo.saveThemeMode(mode)
         _homeState.update { it.copy(serverPrefs = next) }
+    }
+
+    fun updateStreamDefaults(resolutionMode: String, bitrateMode: String, bitrateKbps: Int) {
+        val next = prefsRepo.saveStreamDefaults(resolutionMode, bitrateMode, bitrateKbps)
+        _homeState.update { it.copy(serverPrefs = next) }
+        if (sessionHandle != 0L) {
+            setResolutionMode(next.resolutionMode)
+            setRemoteBitrate(next.bitrateKbps, next.bitrateMode == "fixed")
+        }
+    }
+
+    private fun computeEffectiveView(
+        mode: String,
+        scale: Float = 1f,
+        displaysOverride: List<DisplayItem>? = null,
+        activeIdxOverride: Int? = null,
+    ): Pair<Int, Int> {
+        val vpW = if (lastViewW > 0) (lastViewW * scale.coerceAtLeast(1f)).toInt().coerceAtLeast(320) else 0
+        val vpH = if (lastViewH > 0) (lastViewH * scale.coerceAtLeast(1f)).toInt().coerceAtLeast(240) else 0
+        val list = displaysOverride ?: _sessionState.value.displays
+        val idx = activeIdxOverride ?: _sessionState.value.activeDisplayIndex
+        val activeDisp = list.firstOrNull { it.index == idx }
+        return PlayfastClientNative.computeEffectiveViewPair(
+            mode = mode,
+            viewportW = vpW,
+            viewportH = vpH,
+            remotePhysW = activeDisp?.width ?: 0,
+            remotePhysH = activeDisp?.height ?: 0,
+        )
+    }
+
+    fun setResolutionMode(mode: String) {
+        val norm = PlayfastClientNative.normalizeResolutionModeStr(mode)
+        val curPrefs = prefsRepo.load()
+        val saved = prefsRepo.saveStreamDefaults(norm, curPrefs.bitrateMode, curPrefs.bitrateKbps)
+        _homeState.update { it.copy(serverPrefs = saved) }
+        _sessionState.update { it.copy(resolutionMode = norm) }
+        val h = sessionHandle
+        if (h != 0L) {
+            val eff = computeEffectiveView(norm, touchEngine.viewport.scale)
+            lastAppliedEffectiveView = eff
+            PlayfastNative.nativeSetViewSize(h, eff.first, eff.second)
+        }
+    }
+
+    fun setRemoteBitrate(bitrateKbps: Int, fixedMode: Boolean) {
+        val clamped = PlayfastClientNative.clampStreamBitrateKbps(bitrateKbps)
+        val nextMode = if (fixedMode) "fixed" else "auto"
+        val curPrefs = prefsRepo.load()
+        val saved = prefsRepo.saveStreamDefaults(curPrefs.resolutionMode, nextMode, clamped)
+        _homeState.update { it.copy(serverPrefs = saved) }
+        _sessionState.update { it.copy(bitrateKbps = clamped, bitrateMode = nextMode) }
+        val h = sessionHandle
+        if (h != 0L) {
+            PlayfastNative.nativeSetBitrate(h, clamped, fixedMode)
+        }
+    }
+
+    fun setRemoteDisplayMode(width: Int, height: Int, refreshHz: Int = 0) {
+        val h = sessionHandle
+        if (h != 0L && width > 0 && height > 0) {
+            PlayfastNative.nativeSetDisplayMode(h, width, height, refreshHz.coerceAtLeast(0))
+        }
+    }
+
+    fun restoreRemoteDisplayMode() {
+        val h = sessionHandle
+        if (h != 0L) {
+            PlayfastNative.nativeSetDisplayMode(h, 0, 0, 0)
+        }
     }
 
     fun updateControlDefaults(defaultTouchpad: Boolean, defaultMuted: Boolean) {
@@ -566,6 +673,137 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         _homeState.update { it.copy(devices = next) }
     }
 
+    fun saveDeviceUnlockCredential(deviceId: String, plainSecret: String, unlockKind: String, autoUnlock: Boolean) {
+        val next = historyRepo.saveUnlockCredential(deviceId, plainSecret, unlockKind, autoUnlock)
+        _homeState.update { it.copy(devices = next) }
+        syncActiveSessionUnlockMeta(next)
+    }
+
+    fun clearDeviceUnlockCredential(deviceId: String) {
+        val next = historyRepo.clearUnlockCredential(deviceId)
+        _homeState.update { it.copy(devices = next) }
+        syncActiveSessionUnlockMeta(next)
+    }
+
+    private fun syncActiveSessionUnlockMeta(devices: List<SavedDevice> = _homeState.value.devices) {
+        val dev = devices.firstOrNull {
+            currentPeerDeviceId.isNotEmpty() &&
+                currentPeerFingerprint.isNotEmpty() &&
+                it.deviceId == currentPeerDeviceId &&
+                it.certFingerprint.equals(currentPeerFingerprint, ignoreCase = true)
+        }
+        _sessionState.update {
+            it.copy(
+                hasUnlockSecret = dev?.hasUnlockSecret == true,
+                unlockKind = dev?.unlockKind ?: "password",
+                autoUnlockEnabled = dev?.autoUnlock ?: true,
+            )
+        }
+    }
+
+    private fun cancelUnlockTimeoutWatchdog() {
+        unlockTimeoutJob?.cancel()
+        unlockTimeoutJob = null
+    }
+
+    private fun armUnlockTimeoutWatchdog(expectedHandle: Long, baselineSerial: Int) {
+        unlockTimeoutJob?.cancel()
+        unlockTimeoutJob = viewModelScope.launch {
+            delay(12_000L)
+            if (sessionHandle == expectedHandle &&
+                lastUnlockResultSerial == baselineSerial &&
+                _sessionState.value.unlockBusy
+            ) {
+                _sessionState.update {
+                    it.copy(
+                        unlockBusy = false,
+                        unlockError = true,
+                        unlockStatusText = "等待远端解锁回包超时，请核对凭据或手动解锁",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleUnlockDispatchResult(handle: Long, baselineSerial: Int, rc: Int) {
+        if (rc != PlayfastNative.PF_OK) {
+            cancelUnlockTimeoutWatchdog()
+            val errMsg = when (rc) {
+                PlayfastNative.PF_ERR_INVALID_ARGUMENT -> "解锁凭据无效或超过 128 字节限制，请重新输入"
+                PlayfastNative.PF_ERR_UNSUPPORTED -> "被控端不支持远程解锁，请确认系统服务运行正常"
+                PlayfastNative.PF_ERR_BUSY -> "远端正在处理解锁请求，请稍候重试"
+                else -> "发送解锁请求失败（错误码 $rc），请重试"
+            }
+            _sessionState.update {
+                it.copy(unlockBusy = false, unlockError = true, unlockStatusText = errMsg)
+            }
+        } else {
+            armUnlockTimeoutWatchdog(handle, baselineSerial)
+        }
+    }
+
+    fun unlockRemoteNow(sendSas: Boolean = false) {
+        val h = sessionHandle
+        val snap = _sessionState.value
+        if (h == 0L || !snap.stats.remoteLocked || !snap.stats.remoteCanUnlock || snap.unlockBusy) return
+        val dev = _homeState.value.devices.firstOrNull {
+            it.deviceId == currentPeerDeviceId &&
+                currentPeerFingerprint.isNotEmpty() &&
+                it.certFingerprint.equals(currentPeerFingerprint, ignoreCase = true)
+        } ?: return
+        if (!dev.hasUnlockSecret) return
+        val plain = historyRepo.decryptUnlockSecret(dev)
+        if (plain.isEmpty()) {
+            _sessionState.update {
+                it.copy(unlockError = true, unlockStatusText = "无法读取本地加密解锁凭据，请重新设置")
+            }
+            return
+        }
+        val baselineSerial = lastUnlockResultSerial
+        val kindInt = if (dev.unlockKind == "pin") PlayfastNative.UNLOCK_KIND_PIN else PlayfastNative.UNLOCK_KIND_PASSWORD
+        _sessionState.update {
+            it.copy(unlockBusy = true, unlockError = false, unlockStatusText = "正在使用本地凭据解锁远端…")
+        }
+        val rc = PlayfastNative.unlockRemote(h, kindInt, plain, sendSas)
+        handleUnlockDispatchResult(h, baselineSerial, rc)
+    }
+
+    fun unlockRemoteWithSecret(
+        plainSecret: String,
+        unlockKind: String,
+        saveToDevice: Boolean,
+        autoUnlock: Boolean,
+        sendSas: Boolean = false,
+    ) {
+        if (saveToDevice && currentPeerDeviceId.isNotEmpty()) {
+            saveDeviceUnlockCredential(currentPeerDeviceId, plainSecret, unlockKind, autoUnlock)
+        }
+        val h = sessionHandle
+        val snap = _sessionState.value
+        if (h == 0L || !snap.stats.remoteLocked || !snap.stats.remoteCanUnlock || snap.unlockBusy) return
+        if (plainSecret.isEmpty() && !sendSas) return
+        autoUnlockAttemptedForLockCycle = true
+        val baselineSerial = lastUnlockResultSerial
+        val kindInt = if (unlockKind == "pin") PlayfastNative.UNLOCK_KIND_PIN else PlayfastNative.UNLOCK_KIND_PASSWORD
+        _sessionState.update {
+            it.copy(unlockBusy = true, unlockError = false, unlockStatusText = "正在解锁远端…")
+        }
+        val rc = PlayfastNative.unlockRemote(h, kindInt, plainSecret, sendSas)
+        handleUnlockDispatchResult(h, baselineSerial, rc)
+    }
+
+    fun sendRemoteCtrlAltDel() {
+        val h = sessionHandle
+        if (h != 0L && _sessionState.value.stats.remoteCanUnlock) {
+            val rc = PlayfastNative.unlockRemote(h, PlayfastNative.UNLOCK_KIND_PASSWORD, "", true)
+            if (rc == PlayfastNative.PF_OK) {
+                showToast("已发送安全注意序列 (Ctrl+Alt+Del)")
+            } else {
+                showToast("发送 Ctrl+Alt+Del 失败（错误码 $rc）")
+            }
+        }
+    }
+
     fun connect(
         target: String,
         accessCode: String,
@@ -573,12 +811,16 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         certFingerprint: String,
         savedDeviceId: String = target,
     ) {
-        if (sessionHandle != 0L) return
+        val connectGen = synchronized(sessionLock) {
+            if (sessionHandle != 0L || _homeState.value.connecting) return
+            ++sessionGeneration
+        }
         val prefs = prefsRepo.load()
         val customKey = if (prefs.hasCustomServer) prefsRepo.decryptCustomServerKey(prefs) else ""
         _homeState.update { it.copy(connecting = true, errorMessage = "") }
 
         viewModelScope.launch(Dispatchers.IO) {
+            val (initViewW, initViewH) = computeEffectiveView(prefs.resolutionMode, 1f)
             val errOut = IntArray(1)
             val handle = PlayfastNative.nativeCreateSession(
                 hostOrId = target,
@@ -589,60 +831,103 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                 useServerMode = serverMode,
                 forceRelay = prefs.forceRelay,
                 preferredCodec = 0,
-                viewWidth = lastViewW,
-                viewHeight = lastViewH,
+                bitrateKbps = prefs.bitrateKbps,
+                disableAbr = prefs.bitrateMode == "fixed",
+                viewWidth = initViewW,
+                viewHeight = initViewH,
                 disableAudio = false,
                 surface = latestSurface,
                 outErrorCode = errOut,
             )
-            if (handle == 0L) {
-                val msg = PlayfastNative.errorMessage(errOut[0])
-                handleAuthFailureIfNeeded(errOut[0], savedDeviceId)
-                _homeState.update { it.copy(connecting = false, errorMessage = msg) }
-                return@launch
-            }
-            sessionHandle = handle
-            currentTarget = target
-            currentAccessCode = accessCode
-            currentCertFingerprint = certFingerprint
-            currentServerMode = serverMode
-            currentForceRelay = prefs.forceRelay
-            currentSavedDeviceId = savedDeviceId
-            confirmedCurrentSession = false
-            lastClipboardSerial = 0L
-            lastCursorSerial = 0L
-            echoFilter.reset()
-            synchronized(agentLock) {
-                agentReducer.reset()
-            }
+            var ownershipTransferred = false
+            try {
+                if (handle == 0L) {
+                    val failure = PlayfastClientNative.classifySessionFailure(
+                        errorCode = errOut[0],
+                        directIp = !serverMode,
+                        authenticated = false,
+                    )
+                    handleAuthFailureIfNeeded(failure.shouldInvalidateSavedCode, savedDeviceId)
+                    _homeState.update { it.copy(connecting = false, errorMessage = failure.userMessage) }
+                    return@launch
+                }
+                val accepted = sessionLifecycleMutex.withLock {
+                    val ok = synchronized(sessionLock) {
+                        if (sessionGeneration != connectGen || sessionHandle != 0L) {
+                            false
+                        } else {
+                            sessionHandle = handle
+                            currentTarget = target
+                            currentAccessCode = accessCode
+                            currentCertFingerprint = certFingerprint
+                            currentServerMode = serverMode
+                            currentForceRelay = prefs.forceRelay
+                            currentSavedDeviceId = savedDeviceId
+                            confirmedCurrentSession = false
+                            lastClipboardSerial = 0L
+                            lastCursorSerial = 0L
+                            lastAppliedEffectiveView = initViewW to initViewH
+                            lastDisplayModesSerial = 0
+                            lastUnlockResultSerial = 0
+                            autoUnlockAttemptedForLockCycle = false
+                            currentPeerDeviceId = if (serverMode) target else ""
+                            currentPeerFingerprint = certFingerprint
+                            true
+                        }
+                    }
+                    if (ok) {
+                        echoFilter.reset()
+                        synchronized(agentLock) {
+                            agentReducer.reset()
+                        }
+                        val initMode = if (prefs.defaultTouchpadMode) TouchMode.TOUCHPAD else TouchMode.DIRECT
+                        touchEngine.mode = initMode
+                        PlayfastNative.nativeSetAudioMuted(handle, prefs.defaultMuted)
 
-            val initMode = if (prefs.defaultTouchpadMode) TouchMode.TOUCHPAD else TouchMode.DIRECT
-            touchEngine.mode = initMode
-            PlayfastNative.nativeSetAudioMuted(handle, prefs.defaultMuted)
-
-            _homeState.update { it.copy(connecting = false, errorMessage = "") }
-            val currentAgentCfg = agentSettingsRepo.load()
-            val initAgentState = synchronized(agentLock) {
-                agentReducer.updateSettingsMeta(
-                    isConfigured = currentAgentCfg.isConfigured,
-                    virtualCursor = currentAgentCfg.virtualCursor,
-                    routeRepliesToCaptions = currentAgentCfg.routeRepliesToCaptions,
-                    ttsEnabled = currentAgentCfg.ttsEnabled,
-                    displayTarget = currentAgentCfg.displayTarget,
-                )
-                agentReducer.state
+                        _homeState.update { it.copy(connecting = false, errorMessage = "") }
+                        val currentAgentCfg = agentSettingsRepo.load()
+                        val initAgentState = synchronized(agentLock) {
+                            agentReducer.updateSettingsMeta(
+                                isConfigured = currentAgentCfg.isConfigured,
+                                virtualCursor = currentAgentCfg.virtualCursor,
+                                routeRepliesToCaptions = currentAgentCfg.routeRepliesToCaptions,
+                                ttsEnabled = currentAgentCfg.ttsEnabled,
+                                displayTarget = currentAgentCfg.displayTarget,
+                            )
+                            agentReducer.state
+                        }
+                        _sessionState.value = SessionUiState(
+                            active = true,
+                            targetLabel = target,
+                            touchMode = initMode,
+                            muted = prefs.defaultMuted,
+                            resolutionMode = prefs.resolutionMode,
+                            bitrateMode = prefs.bitrateMode,
+                            bitrateKbps = prefs.bitrateKbps,
+                            localScreenWidth = lastViewW,
+                            localScreenHeight = lastViewH,
+                            agentState = initAgentState,
+                            agentSettings = currentAgentCfg,
+                            isServerMode = serverMode,
+                            activeForceRelay = prefs.forceRelay,
+                        )
+                        startPollingLoop(handle)
+                        ownershipTransferred = true
+                    }
+                    ok
+                }
+                if (!accepted) {
+                    return@launch
+                }
+            } finally {
+                if (!ownershipTransferred && handle != 0L) {
+                    withContext(NonCancellable) {
+                        sessionLifecycleMutex.withLock {
+                            PlayfastNative.nativeDestroySession(handle)
+                        }
+                    }
+                }
             }
-            _sessionState.value = SessionUiState(
-                active = true,
-                targetLabel = target,
-                touchMode = initMode,
-                muted = prefs.defaultMuted,
-                agentState = initAgentState,
-                agentSettings = currentAgentCfg,
-                isServerMode = serverMode,
-                activeForceRelay = prefs.forceRelay,
-            )
-            startPollingLoop(handle)
         }
     }
 
@@ -651,9 +936,18 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
      * 含 PF_ERR_BUSY 重试（最多 4 次，间隔 250 ms），等待被控端释放旧 QUIC 槽位。
      */
     fun switchConnectionPath(forceRelay: Boolean) {
-        val oldHandle = sessionHandle
         val snap = _sessionState.value
-        if (oldHandle == 0L || !currentServerMode || snap.connectionSwitching) return
+        val detached = synchronized(sessionLock) {
+            val cur = sessionHandle
+            if (cur == 0L || !currentServerMode || snap.connectionSwitching) return
+            val job = pollJob
+            pollJob = null
+            sessionHandle = 0L
+            val gen = ++sessionGeneration
+            Triple(job, cur, gen)
+        }
+        val (oldPollJob, oldHandle, switchGen) = detached
+        cancelUnlockTimeoutWatchdog()
 
         val prefs = prefsRepo.load()
         val customKey = if (prefs.hasCustomServer) prefsRepo.decryptCustomServerKey(prefs) else ""
@@ -669,61 +963,124 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 connectionSwitching = true,
                 connectionSwitchTarget = targetMode,
+                stats = SessionStatsSnapshot(),
                 networkNotice = notice,
+                unlockBusy = false,
+                unlockError = false,
+                unlockStatusText = "",
             )
         }
-        pollJob?.cancel()
-        pollJob = null
-        sessionHandle = 0L
 
         viewModelScope.launch(Dispatchers.IO) {
-            PlayfastNative.nativeDestroySession(oldHandle)
-            val errOut = IntArray(1)
-            var newHandle = 0L
-            for (attempt in 0 until 4) {
-                errOut[0] = 0
-                newHandle = PlayfastNative.nativeCreateSession(
-                    hostOrId = target,
-                    accessCode = code,
-                    certFingerprint = fp,
-                    customServerAddress = if (prefs.hasCustomServer) prefs.customServerAddress else "",
-                    customServerKey = customKey,
-                    useServerMode = true,
-                    forceRelay = forceRelay,
-                    preferredCodec = 0,
-                    viewWidth = lastViewW,
-                    viewHeight = lastViewH,
-                    disableAudio = false,
-                    surface = latestSurface,
-                    outErrorCode = errOut,
-                )
-                if (newHandle != 0L) break
-                if (errOut[0] == PlayfastNative.PF_ERR_BUSY && attempt < 3) {
-                    delay(250)
-                } else {
-                    break
+            withContext(NonCancellable) {
+                sessionLifecycleMutex.withLock {
+                    oldPollJob?.cancelAndJoin()
+                    PlayfastNative.nativeDestroySession(oldHandle)
                 }
             }
-            if (newHandle == 0L) {
-                val msg = PlayfastNative.errorMessage(errOut[0])
-                handleAuthFailureIfNeeded(errOut[0], savedId)
-                launch(Dispatchers.Main) { disconnect("切换连接方式失败：$msg") }
-                return@launch
+            if (sessionGeneration != switchGen) return@launch
+
+            val (initViewW, initViewH) = computeEffectiveView(snap.resolutionMode, touchEngine.viewport.scale)
+            val errOut = IntArray(1)
+            var newHandle = 0L
+            var ownershipTransferred = false
+            try {
+                for (attempt in 0 until 4) {
+                    if (sessionGeneration != switchGen) break
+                    errOut[0] = 0
+                    newHandle = PlayfastNative.nativeCreateSession(
+                        hostOrId = target,
+                        accessCode = code,
+                        certFingerprint = fp,
+                        customServerAddress = if (prefs.hasCustomServer) prefs.customServerAddress else "",
+                        customServerKey = customKey,
+                        useServerMode = true,
+                        forceRelay = forceRelay,
+                        preferredCodec = 0,
+                        bitrateKbps = snap.bitrateKbps,
+                        disableAbr = snap.bitrateMode == "fixed",
+                        viewWidth = initViewW,
+                        viewHeight = initViewH,
+                        disableAudio = false,
+                        surface = latestSurface,
+                        outErrorCode = errOut,
+                    )
+                    if (newHandle != 0L) break
+                    if (errOut[0] == PlayfastNative.PF_ERR_BUSY && attempt < 3) {
+                        delay(250)
+                    } else {
+                        break
+                    }
+                }
+                if (sessionGeneration != switchGen) {
+                    return@launch
+                }
+                if (newHandle == 0L) {
+                    val failure = PlayfastClientNative.classifySessionFailure(
+                        errorCode = errOut[0],
+                        directIp = false,
+                        authenticated = false,
+                        pathSwitching = true,
+                        switchingToRelay = forceRelay,
+                    )
+                    handleAuthFailureIfNeeded(failure.shouldInvalidateSavedCode, savedId)
+                    launch(Dispatchers.Main) { disconnect(failure.userMessage) }
+                    return@launch
+                }
+                val accepted = sessionLifecycleMutex.withLock {
+                    val ok = synchronized(sessionLock) {
+                        if (sessionGeneration != switchGen || sessionHandle != 0L) {
+                            false
+                        } else {
+                            sessionHandle = newHandle
+                            currentForceRelay = forceRelay
+                            lastClipboardSerial = 0L
+                            lastCursorSerial = 0L
+                            lastAppliedEffectiveView = initViewW to initViewH
+                            lastDisplayModesSerial = 0
+                            lastUnlockResultSerial = 0
+                            // Preserve autoUnlockAttemptedForLockCycle across path switches so a bad saved
+                            // credential is not retried automatically twice within the same lock cycle.
+                            true
+                        }
+                    }
+                    if (ok) {
+                        PlayfastNative.nativeSetAudioMuted(newHandle, wasMuted)
+                        // Re-apply latest Surface & effective view size in case rotation/backgrounding occurred mid-switch.
+                        PlayfastNative.nativeSetSurface(newHandle, latestSurface)
+                        val (curViewW, curViewH) = computeEffectiveView(
+                            _sessionState.value.resolutionMode,
+                            touchEngine.viewport.scale,
+                        )
+                        lastAppliedEffectiveView = curViewW to curViewH
+                        PlayfastNative.nativeSetViewSize(newHandle, curViewW, curViewH)
+                        _sessionState.update {
+                            it.copy(
+                                connectionSwitching = false,
+                                connectionSwitchTarget = SessionStatsSnapshot.CONN_NONE,
+                                activeForceRelay = forceRelay,
+                                localScreenWidth = lastViewW,
+                                localScreenHeight = lastViewH,
+                                networkNotice = if (forceRelay) "已切换至 UDP Relay 中继" else "已切回 P2P 直连",
+                            )
+                        }
+                        startPollingLoop(newHandle)
+                        ownershipTransferred = true
+                    }
+                    ok
+                }
+                if (!accepted) {
+                    return@launch
+                }
+            } finally {
+                if (!ownershipTransferred && newHandle != 0L) {
+                    withContext(NonCancellable) {
+                        sessionLifecycleMutex.withLock {
+                            PlayfastNative.nativeDestroySession(newHandle)
+                        }
+                    }
+                }
             }
-            sessionHandle = newHandle
-            currentForceRelay = forceRelay
-            lastClipboardSerial = 0L
-            lastCursorSerial = 0L
-            PlayfastNative.nativeSetAudioMuted(newHandle, wasMuted)
-            _sessionState.update {
-                it.copy(
-                    connectionSwitching = false,
-                    connectionSwitchTarget = SessionStatsSnapshot.CONN_NONE,
-                    activeForceRelay = forceRelay,
-                    networkNotice = if (forceRelay) "已切换至 UDP Relay 中继" else "已切回 P2P 直连",
-                )
-            }
-            startPollingLoop(newHandle)
             launch {
                 delay(2500)
                 _sessionState.update { s ->
@@ -733,21 +1090,45 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun handleAuthFailureIfNeeded(errorCode: Int, deviceId: String) {
-        if (errorCode == PlayfastNative.PF_ERR_AUTH && deviceId.isNotEmpty()) {
+    private fun handleAuthFailureIfNeeded(shouldInvalidateSavedCode: Boolean, deviceId: String) {
+        if (shouldInvalidateSavedCode && deviceId.isNotEmpty()) {
             val next = historyRepo.invalidateCode(deviceId)
             val found = next.find { it.deviceId == deviceId }
             _homeState.update { it.copy(devices = next, authRetryDevice = found) }
         }
     }
 
+    private fun detachSessionLocked(): Pair<Job?, Long> {
+        return synchronized(sessionLock) {
+            sessionGeneration++
+            val j = pollJob
+            pollJob = null
+            val h = sessionHandle
+            sessionHandle = 0L
+            currentAccessCode = ""
+            currentPeerDeviceId = ""
+            currentPeerFingerprint = ""
+            lastDisplayModesSerial = 0
+            lastUnlockResultSerial = 0
+            lastAppliedEffectiveView = -1 to -1
+            autoUnlockAttemptedForLockCycle = false
+            j to h
+        }
+    }
+
+    private fun disconnectIfCurrent(expectedHandle: Long, toastMessage: String = "") {
+        val matches = synchronized(sessionLock) {
+            expectedHandle != 0L && sessionHandle == expectedHandle
+        }
+        if (matches) {
+            disconnect(toastMessage)
+        }
+    }
+
     fun disconnect(toastMessage: String = "") {
         releaseAllStickyModifiers()
-        pollJob?.cancel()
-        pollJob = null
-        val h = sessionHandle
-        sessionHandle = 0L
-        currentAccessCode = ""
+        cancelUnlockTimeoutWatchdog()
+        val (jobToJoin, handleToDestroy) = detachSessionLocked()
         onStopTts?.invoke()
         synchronized(agentLock) {
             agentReducer.reset()
@@ -756,16 +1137,20 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         if (toastMessage.isNotEmpty()) {
             _homeState.update { it.copy(errorMessage = toastMessage) }
         }
-        if (h != 0L) {
-            viewModelScope.launch(Dispatchers.IO) {
-                PlayfastNative.nativeDestroySession(h)
+        if (jobToJoin != null || handleToDestroy != 0L) {
+            cleanupScope.launch {
+                sessionLifecycleMutex.withLock {
+                    jobToJoin?.cancelAndJoin()
+                    if (handleToDestroy != 0L) {
+                        PlayfastNative.nativeDestroySession(handleToDestroy)
+                    }
+                }
             }
         }
     }
 
     private fun startPollingLoop(handle: Long) {
-        pollJob?.cancel()
-        pollJob = viewModelScope.launch(Dispatchers.IO) {
+        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             var tick = 0
             while (isActive && sessionHandle == handle) {
                 val now = System.currentTimeMillis()
@@ -809,6 +1194,10 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         val effectivePeerId = stats.peerDeviceId.ifBlank { if (currentServerMode) currentTarget else "" }
                         if (effectivePeerId.isNotEmpty()) {
                             confirmedCurrentSession = true
+                            currentPeerDeviceId = effectivePeerId
+                            if (stats.peerCertFingerprint.isNotBlank()) {
+                                currentPeerFingerprint = stats.peerCertFingerprint
+                            }
                             val saved = historyRepo.confirmConnected(
                                 deviceId = effectivePeerId,
                                 plainAccessCode = currentAccessCode,
@@ -818,17 +1207,70 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                                 directAddress = if (!currentServerMode) currentTarget else "",
                             )
                             _homeState.update { it.copy(devices = saved) }
+                            syncActiveSessionUnlockMeta(saved)
                         }
                     }
                     if (stats.lastErrorCode < 0) {
-                        val code = stats.lastErrorCode
-                        val msg = PlayfastNative.errorMessage(code)
-                        handleAuthFailureIfNeeded(code, currentSavedDeviceId)
-                        launch(Dispatchers.Main) { disconnect(msg) }
+                        val failure = PlayfastClientNative.classifySessionFailure(
+                            errorCode = stats.lastErrorCode,
+                            rawDetail = stats.lastErrorText,
+                            directIp = !currentServerMode,
+                            authenticated = confirmedCurrentSession,
+                            pathSwitching = _sessionState.value.connectionSwitching,
+                            switchingToRelay = currentForceRelay,
+                        )
+                        handleAuthFailureIfNeeded(failure.shouldInvalidateSavedCode, currentSavedDeviceId)
+                        launch(Dispatchers.Main) { disconnectIfCurrent(handle, failure.userMessage) }
                         return@launch
                     }
 
                     val (activeIdx, displays) = PlayfastNative.getDisplays(handle)
+                    if (displays.isNotEmpty()) {
+                        val effView = computeEffectiveView(
+                            _sessionState.value.resolutionMode,
+                            touchEngine.viewport.scale,
+                            displaysOverride = displays,
+                            activeIdxOverride = activeIdx,
+                        )
+                        if (effView != lastAppliedEffectiveView) {
+                            lastAppliedEffectiveView = effView
+                            PlayfastNative.nativeSetViewSize(handle, effView.first, effView.second)
+                        }
+                    }
+                    var nextModesSnap = _sessionState.value.let {
+                        Triple(it.displayModes, it.displayModeModified, it.originalPhysicalWidth to it.originalPhysicalHeight)
+                    }
+                    if (stats.displayModesSerial > 0 && stats.displayModesSerial != lastDisplayModesSerial) {
+                        val dm = PlayfastNative.getDisplayModes(handle)
+                        lastDisplayModesSerial = stats.displayModesSerial
+                        nextModesSnap = Triple(dm.modes, dm.modified, dm.originalWidth to dm.originalHeight)
+                    }
+                    var unlockTransition: Triple<Boolean, Boolean, String>? = null
+                    if (!stats.remoteLocked) {
+                        autoUnlockAttemptedForLockCycle = false
+                        cancelUnlockTimeoutWatchdog()
+                        unlockTransition = Triple(false, false, "")
+                    } else if (stats.unlockResultSerial > 0 && stats.unlockResultSerial != lastUnlockResultSerial) {
+                        lastUnlockResultSerial = stats.unlockResultSerial
+                        when (stats.unlockResultStatus) {
+                            PlayfastNative.UNLOCK_STATUS_OK, PlayfastNative.UNLOCK_STATUS_NOT_LOCKED -> {
+                                cancelUnlockTimeoutWatchdog()
+                                unlockTransition = Triple(false, false, "")
+                            }
+                            PlayfastNative.UNLOCK_STATUS_UNSUPPORTED -> {
+                                cancelUnlockTimeoutWatchdog()
+                                unlockTransition = Triple(false, true, "被控端未运行系统服务，无法解锁锁屏")
+                            }
+                            PlayfastNative.UNLOCK_STATUS_BUSY -> {
+                                unlockTransition = Triple(true, false, "正在解锁远端…")
+                                armUnlockTimeoutWatchdog(handle, stats.unlockResultSerial)
+                            }
+                            else -> {
+                                cancelUnlockTimeoutWatchdog()
+                                unlockTransition = Triple(false, true, "解锁未完成，请核对已保存密码/PIN 后重试")
+                            }
+                        }
+                    }
                     // 仅在前台获焦时读取远端剪贴板写入本机
                     val clip = PlayfastNative.pollClipboard(handle, lastClipboardSerial)
                     if (clip != null) {
@@ -841,14 +1283,34 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
 
-                    _sessionState.update {
-                        it.copy(
+                    var shouldAutoUnlock = false
+                    _sessionState.update { cur ->
+                        val nextBusy = unlockTransition?.first ?: cur.unlockBusy
+                        val nextErr = unlockTransition?.second ?: cur.unlockError
+                        val nextText = unlockTransition?.third ?: cur.unlockStatusText
+                        shouldAutoUnlock = stats.connected && stats.remoteLocked && stats.remoteCanUnlock &&
+                            !nextBusy && !autoUnlockAttemptedForLockCycle &&
+                            cur.hasUnlockSecret && cur.autoUnlockEnabled
+                        cur.copy(
                             stats = stats,
                             displays = displays,
                             activeDisplayIndex = activeIdx,
+                            displayModes = nextModesSnap.first,
+                            displayModeModified = nextModesSnap.second,
+                            originalPhysicalWidth = nextModesSnap.third.first,
+                            originalPhysicalHeight = nextModesSnap.third.second,
+                            unlockBusy = nextBusy,
+                            unlockError = nextErr,
+                            unlockStatusText = nextText,
                             agentState = synchronized(agentLock) { agentReducer.state },
                             nowMs = now,
                         )
+                    }
+
+                    // 默认自动解锁（单次锁屏周期仅自动尝试 1 次，防止密码变更导致账号锁定）
+                    if (shouldAutoUnlock) {
+                        autoUnlockAttemptedForLockCycle = true
+                        unlockRemoteNow(false)
                     }
                 } else {
                     _sessionState.update {
@@ -861,6 +1323,19 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                 tick++
                 delay(16)
             }
+        }
+        val (shouldStart, oldJob) = synchronized(sessionLock) {
+            if (sessionHandle == handle) {
+                val prev = pollJob
+                pollJob = job
+                true to prev
+            } else {
+                false to job
+            }
+        }
+        oldJob?.cancel()
+        if (shouldStart) {
+            job.start()
         }
     }
 
@@ -905,15 +1380,13 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         lastViewH = height
         touchEngine.viewWidth = width.toFloat()
         touchEngine.viewHeight = height.toFloat()
+        _sessionState.update { it.copy(localScreenWidth = width, localScreenHeight = height) }
         val h = sessionHandle
         if (h != 0L) {
             PlayfastNative.nativeSetSurface(h, surface)
-            val effectiveScale = touchEngine.viewport.scale.coerceAtLeast(1f)
-            PlayfastNative.nativeSetViewSize(
-                h,
-                (width * effectiveScale).toInt().coerceAtLeast(320),
-                (height * effectiveScale).toInt().coerceAtLeast(240),
-            )
+            val eff = computeEffectiveView(_sessionState.value.resolutionMode, touchEngine.viewport.scale)
+            lastAppliedEffectiveView = eff
+            PlayfastNative.nativeSetViewSize(h, eff.first, eff.second)
         }
     }
 
@@ -947,6 +1420,9 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setLocalInputCaptured(captured: Boolean) {
+        if (captured) {
+            releaseAllStickyModifiers()
+        }
         _sessionState.update { if (it.localInputCaptured == captured) it else it.copy(localInputCaptured = captured) }
     }
 
@@ -1056,7 +1532,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                 if (mapped.second) PlayfastNative.nativeSendKey(h, HidKeyMap.SC_LSHIFT, false, 0)
             }
         } else {
-            PlayfastNative.nativeSendClipboardText(h, text)
+            PlayfastNative.sendClipboardText(h, text)
             if (pasteViaCtrlV) {
                 viewModelScope.launch(Dispatchers.IO) {
                     delay(80)
@@ -1079,7 +1555,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
         val now = System.currentTimeMillis()
         if (silent && !echoFilter.shouldEmitLocalChange(text, now)) return
-        PlayfastNative.nativeSendClipboardText(h, text)
+        PlayfastNative.sendClipboardText(h, text)
         if (!silent) showToast("已推送本机剪贴板")
     }
 
@@ -1146,6 +1622,16 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             displayTarget = req.displayTarget,
             maxStepsPerTask = req.maxStepsPerTask,
             remoteEscStop = req.remoteEscStop,
+            channels = req.channels,
+            channelPlainKeys = req.channelPlainKeys,
+            channelClearKeys = req.channelClearKeys,
+            fastProviderId = req.fastProviderId,
+            fastModel = req.fastModel,
+            slowMode = req.slowMode,
+            slowProviderId = req.slowProviderId,
+            slowModel = req.slowModel,
+            slowReasoningEffort = req.slowReasoningEffort,
+            playbookEnabled = req.playbookEnabled,
         )
         synchronized(agentLock) {
             agentReducer.updateSettingsMeta(
@@ -1326,6 +1812,35 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         _sessionState.update { it.copy(agentState = synchronized(agentLock) { agentReducer.state }) }
     }
 
+    fun resolveSavedAgentChannelKey(channelId: String): String =
+        agentSettingsRepo.decryptChannelApiKey(channelId)
+
+    fun undoAgentPlaybookToast() {
+        val h = sessionHandle
+        val fx = synchronized(agentLock) { agentReducer.undoPlaybookEntry() }
+        if (h != 0L) applyAgentEffects(h, fx)
+        _sessionState.update { it.copy(agentState = synchronized(agentLock) { agentReducer.state }) }
+    }
+
+    fun dismissAgentPlaybookToast() {
+        synchronized(agentLock) { agentReducer.dismissPlaybookToast() }
+        _sessionState.update { it.copy(agentState = synchronized(agentLock) { agentReducer.state }) }
+    }
+
+    fun clearAgentPlaybook() {
+        val h = sessionHandle
+        val fx = synchronized(agentLock) { agentReducer.clearPlaybook() }
+        if (h != 0L) applyAgentEffects(h, fx)
+        val snap = synchronized(agentLock) { agentReducer.state }
+        _sessionState.update { it.copy(agentState = snap) }
+        _homeState.update {
+            it.copy(
+                agentSaveNotice = snap.saveNotice,
+                agentSaveNoticeOk = snap.saveNoticeOk,
+            )
+        }
+    }
+
     fun setAgentVirtualCursor(on: Boolean) {
         val saved = agentSettingsRepo.updateQuickToggle(virtualCursor = on)
         synchronized(agentLock) {
@@ -1445,11 +1960,9 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             is TouchInputEvent.ViewportChanged -> {
                 _sessionState.update { it.copy(viewport = ev.transform) }
                 if (h != 0L && lastViewW > 0 && lastViewH > 0) {
-                    PlayfastNative.nativeSetViewSize(
-                        h,
-                        (lastViewW * ev.transform.scale).toInt().coerceAtLeast(320),
-                        (lastViewH * ev.transform.scale).toInt().coerceAtLeast(240),
-                    )
+                    val eff = computeEffectiveView(_sessionState.value.resolutionMode, ev.transform.scale)
+                    lastAppliedEffectiveView = eff
+                    PlayfastNative.nativeSetViewSize(h, eff.first, eff.second)
                 }
             }
             TouchInputEvent.HapticTick -> Unit
@@ -1467,9 +1980,19 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         appUpdateCancelFlag?.set(true)
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
-        disconnect()
-        synchronized(agentLock) {
-            agentReducer.close()
+        cancelUnlockTimeoutWatchdog()
+        val (jobToJoin, handleToDestroy) = detachSessionLocked()
+        onStopTts?.invoke()
+        cleanupScope.launch {
+            sessionLifecycleMutex.withLock {
+                jobToJoin?.cancelAndJoin()
+                if (handleToDestroy != 0L) {
+                    PlayfastNative.nativeDestroySession(handleToDestroy)
+                }
+            }
+            synchronized(agentLock) {
+                agentReducer.close()
+            }
         }
         super.onCleared()
     }

@@ -408,6 +408,73 @@ int main(int argc, char *argv[])
         CHECK(cleanProc.waitForFinished(10000));
         CHECK(cleanProc.exitCode() == 0);
         CHECK(!QFileInfo::exists(postCleanDir));
+
+        // 4d. 验证便携版替换遇到文件锁定时自动回滚旧文件、清理临时目录且 --no-ui 不阻塞弹窗
+        const QString lockedAppDir = QDir(sbRoot).filePath(QStringLiteral("portable_locked_app"));
+        const QString lockedFilePath = QDir(lockedAppDir).filePath(QStringLiteral("locked.dll"));
+        const QString firstFilePath = QDir(lockedAppDir).filePath(QStringLiteral("a_first.dll"));
+        CHECK(writeBytes(firstFilePath, QByteArrayLiteral("v1-first")));
+        CHECK(writeBytes(lockedFilePath, QByteArrayLiteral("v1-locked")));
+        CHECK(writeBytes(QDir(lockedAppDir).filePath(QStringLiteral("playfast.exe")), QByteArrayLiteral("v1-exe")));
+
+        const QString failStageDir = QDir(sbRoot).filePath(QStringLiteral("playfast_update_stage_fail"));
+        const QString failExtracted = QDir(failStageDir).filePath(QStringLiteral("extracted"));
+        const QString failRunner = QDir(failStageDir).filePath(QStringLiteral("runner"));
+        QDir().mkpath(failExtracted);
+        QDir().mkpath(failRunner);
+        CHECK(writeBytes(QDir(failExtracted).filePath(QStringLiteral("a_first.dll")), QByteArrayLiteral("v2-first")));
+        CHECK(writeBytes(QDir(failExtracted).filePath(QStringLiteral("locked.dll")), QByteArrayLiteral("v2-locked")));
+        CHECK(writeBytes(QDir(failExtracted).filePath(QStringLiteral("z_extra.dll")), QByteArrayLiteral("v2-extra")));
+
+        const QString failUpdaterExe = QDir(failRunner).filePath(QStringLiteral("playfast_updater.exe"));
+        CHECK(QFile::copy(playfastExe, failUpdaterExe));
+        for (const QFileInfo &dll : crtDlls) {
+            QFile::copy(dll.absoluteFilePath(), QDir(failRunner).filePath(dll.fileName()));
+        }
+
+        const std::wstring lockedW = QDir::toNativeSeparators(lockedFilePath).toStdWString();
+        HANDLE lockHandle = CreateFileW(lockedW.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(lockHandle != INVALID_HANDLE_VALUE);
+        struct HandleGuard {
+            HANDLE handle = INVALID_HANDLE_VALUE;
+            void close()
+            {
+                if (handle != INVALID_HANDLE_VALUE) {
+                    CloseHandle(handle);
+                    handle = INVALID_HANDLE_VALUE;
+                }
+            }
+            ~HandleGuard() { close(); }
+        } lockGuard{lockHandle};
+
+        QProcess failProc;
+        failProc.setWorkingDirectory(QDir::tempPath());
+        failProc.start(failUpdaterExe,
+                       {QStringLiteral("--apply-portable-update"),
+                        QStringLiteral("--no-ui"),
+                        QStringLiteral("--source"),
+                        QDir::toNativeSeparators(failExtracted),
+                        QStringLiteral("--target"),
+                        QDir::toNativeSeparators(lockedAppDir),
+                        QStringLiteral("--staging"),
+                        QDir::toNativeSeparators(failStageDir)});
+        CHECK(failProc.waitForStarted(5000));
+        CHECK(failProc.waitForFinished(15000));
+        lockGuard.close();
+        CHECK(failProc.exitStatus() == QProcess::NormalExit && failProc.exitCode() == 3);
+
+        // 验证已替换的第一个文件完整回滚回 v1，且未残留多余新文件
+        QFile verifyFirst(firstFilePath);
+        CHECK(verifyFirst.open(QIODevice::ReadOnly));
+        CHECK(verifyFirst.readAll() == QByteArrayLiteral("v1-first"));
+        verifyFirst.close();
+        QFile verifyLocked(lockedFilePath);
+        CHECK(verifyLocked.open(QIODevice::ReadOnly));
+        CHECK(verifyLocked.readAll() == QByteArrayLiteral("v1-locked"));
+        verifyLocked.close();
+        CHECK(!QFileInfo::exists(QDir(lockedAppDir).filePath(QStringLiteral("z_extra.dll"))));
+        CHECK(waitUntil(6000, [&] { return !QFileInfo::exists(failStageDir); }));
     }
 
     std::printf("auto_update_test passed.\n");

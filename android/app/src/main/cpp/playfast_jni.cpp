@@ -226,6 +226,8 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeCreateSession(
     jboolean use_server_mode,
     jboolean force_relay,
     jint preferred_codec,
+    jint bitrate_kbps,
+    jboolean disable_abr,
     jint view_width,
     jint view_height,
     jboolean disable_audio,
@@ -251,6 +253,8 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeCreateSession(
     cfg.cert_fingerprint = fp.empty() ? nullptr : fp.c_str();
     cfg.codec = static_cast<pf_codec>(preferred_codec);
     cfg.chroma = PF_CHROMA_420;
+    cfg.bitrate_kbps = bitrate_kbps > 0 ? static_cast<uint32_t>(bitrate_kbps) : 0u;
+    cfg.disable_abr = disable_abr ? 1u : 0u;
     cfg.force_relay = force_relay ? 1u : 0u;
     cfg.disable_audio = disable_audio ? 1u : 0u;
     if (view_width > 0 && view_height > 0) {
@@ -348,6 +352,95 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeSetViewSize(
     }
 }
 
+JNIEXPORT jint JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeSetBitrate(
+    JNIEnv *, jclass, jlong handle_ptr, jint bitrate_kbps, jboolean disable_abr)
+{
+    auto *h = from_handle(handle_ptr);
+    if (h == nullptr || h->session == nullptr) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t kbps = bitrate_kbps > 0 ? static_cast<uint32_t>(bitrate_kbps) : 0u;
+    return static_cast<jint>(pf_session_set_bitrate(h->session, kbps, disable_abr == JNI_TRUE ? 1u : 0u));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeSetDisplayMode(
+    JNIEnv *, jclass, jlong handle_ptr, jint width, jint height, jint refresh_hz)
+{
+    auto *h = from_handle(handle_ptr);
+    if (h == nullptr || h->session == nullptr || width < 0 || height < 0 || refresh_hz < 0) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    return static_cast<jint>(pf_session_set_display_mode(
+        h->session, static_cast<uint32_t>(width), static_cast<uint32_t>(height), static_cast<uint32_t>(refresh_hz)));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeUnlockRemote(
+    JNIEnv *env, jclass, jlong handle_ptr, jint kind, jbyteArray secret_utf8, jboolean send_sas)
+{
+    auto *h = from_handle(handle_ptr);
+    if (h == nullptr || h->session == nullptr) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    std::string secret;
+    if (secret_utf8 != nullptr) {
+        const jsize len = env->GetArrayLength(secret_utf8);
+        if (len > 0) {
+            if (static_cast<size_t>(len) > PF_MAX_UNLOCK_SECRET_BYTES) {
+                return PF_ERR_INVALID_ARGUMENT;
+            }
+            secret.resize(static_cast<size_t>(len));
+            env->GetByteArrayRegion(secret_utf8, 0, len, reinterpret_cast<jbyte *>(secret.data()));
+        }
+    }
+    const pf_unlock_kind k = (kind == PF_UNLOCK_PIN) ? PF_UNLOCK_PIN : PF_UNLOCK_PASSWORD;
+    const pf_result rv = pf_session_unlock_remote(h->session, k, secret.data(), secret.size(),
+                                                  send_sas == JNI_TRUE ? 1u : 0u);
+    secure_wipe(secret);
+    return static_cast<jint>(rv);
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeGetDisplayModes(
+    JNIEnv *env, jclass, jlong handle_ptr, jintArray out_meta)
+{
+    auto *h = from_handle(handle_ptr);
+    if (h == nullptr || h->session == nullptr) {
+        return nullptr;
+    }
+    pf_display_mode modes[PF_MAX_DISPLAY_MODES]{};
+    uint32_t count = 0;
+    uint32_t modified = 0;
+    uint32_t orig_w = 0;
+    uint32_t orig_h = 0;
+    if (pf_session_get_display_modes(h->session, modes, PF_MAX_DISPLAY_MODES, &count, &modified, &orig_w, &orig_h)
+        != PF_OK) {
+        return nullptr;
+    }
+    if (out_meta != nullptr && env->GetArrayLength(out_meta) >= 3) {
+        const jint meta[3] = {static_cast<jint>(modified), static_cast<jint>(orig_w), static_cast<jint>(orig_h)};
+        env->SetIntArrayRegion(out_meta, 0, 3, meta);
+    }
+    const uint32_t n = std::min<uint32_t>(count, PF_MAX_DISPLAY_MODES);
+    jintArray arr = env->NewIntArray(static_cast<jsize>(n * 3u));
+    if (arr == nullptr) {
+        return nullptr;
+    }
+    if (n > 0) {
+        std::vector<jint> flat;
+        flat.reserve(static_cast<size_t>(n) * 3u);
+        for (uint32_t i = 0; i < n; ++i) {
+            flat.push_back(static_cast<jint>(modes[i].width));
+            flat.push_back(static_cast<jint>(modes[i].height));
+            flat.push_back(static_cast<jint>(modes[i].refresh_hz));
+        }
+        env->SetIntArrayRegion(arr, 0, static_cast<jsize>(flat.size()), flat.data());
+    }
+    return arr;
+}
+
 JNIEXPORT void JNICALL
 Java_com_playfast_android_nativebridge_PlayfastNative_nativeSetAudioMuted(
     JNIEnv *, jclass, jlong handle_ptr, jboolean muted)
@@ -426,17 +519,24 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeSendKey(
 
 JNIEXPORT jint JNICALL
 Java_com_playfast_android_nativebridge_PlayfastNative_nativeSendClipboardText(
-    JNIEnv *env, jclass, jlong handle_ptr, jstring utf8_text)
+    JNIEnv *env, jclass, jlong handle_ptr, jbyteArray utf8_text)
 {
     auto *h = from_handle(handle_ptr);
     if (h == nullptr || h->session == nullptr) {
         return PF_ERR_INVALID_ARGUMENT;
     }
-    const std::string text = jstring_to_utf8(env, utf8_text);
+    std::string text;
+    if (utf8_text != nullptr) {
+        const jsize len = env->GetArrayLength(utf8_text);
+        if (len > 0) {
+            text.resize(static_cast<size_t>(len));
+            env->GetByteArrayRegion(utf8_text, 0, len, reinterpret_cast<jbyte *>(text.data()));
+        }
+    }
     return static_cast<jint>(pf_session_send_clipboard_text(h->session, text.data(), text.size()));
 }
 
-JNIEXPORT jstring JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_com_playfast_android_nativebridge_PlayfastNative_nativePollClipboardText(
     JNIEnv *env, jclass, jlong handle_ptr, jlong last_serial, jlongArray out_serial)
 {
@@ -461,7 +561,12 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativePollClipboardText(
         const jlong s = static_cast<jlong>(serial);
         env->SetLongArrayRegion(out_serial, 0, 1, &s);
     }
-    return env->NewStringUTF(buf.data());
+    const jsize out_len = static_cast<jsize>(byte_len);
+    jbyteArray out = env->NewByteArray(out_len);
+    if (out != nullptr && out_len > 0) {
+        env->SetByteArrayRegion(out, 0, out_len, reinterpret_cast<const jbyte *>(buf.data()));
+    }
+    return out;
 }
 
 JNIEXPORT jint JNICALL
@@ -505,17 +610,33 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeGetDisplays(
         env->SetIntArrayRegion(out_active_index, 0, 1, &act);
     }
     const uint32_t n = std::min<uint32_t>(count, PF_MAX_DISPLAYS);
-    jclass str_cls = env->FindClass("java/lang/String");
-    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(n), str_cls, nullptr);
+    jclass bytes_cls = env->FindClass("[B");
+    if (bytes_cls == nullptr) {
+        return nullptr;
+    }
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(n), bytes_cls, nullptr);
+    if (arr == nullptr) {
+        env->DeleteLocalRef(bytes_cls);
+        return nullptr;
+    }
     for (uint32_t i = 0; i < n; ++i) {
-        // 紧凑格式："index|width|height|primary|name"
+        // 紧凑格式："index|width|height|primary|name"（UTF-8 字节数组，避免 NewStringUTF 处理 Emoji/补充平面字符崩溃）
         const std::string encoded = std::to_string(infos[i].index) + "|" + std::to_string(infos[i].width) + "|"
             + std::to_string(infos[i].height) + "|" + std::to_string(infos[i].primary) + "|" + infos[i].name;
-        jstring s = env->NewStringUTF(encoded.c_str());
-        env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
-        env->DeleteLocalRef(s);
+        const jsize len = static_cast<jsize>(encoded.size());
+        jbyteArray item = env->NewByteArray(len);
+        if (item == nullptr) {
+            env->DeleteLocalRef(arr);
+            env->DeleteLocalRef(bytes_cls);
+            return nullptr;
+        }
+        if (len > 0) {
+            env->SetByteArrayRegion(item, 0, len, reinterpret_cast<const jbyte *>(encoded.data()));
+        }
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i), item);
+        env->DeleteLocalRef(item);
     }
-    env->DeleteLocalRef(str_cls);
+    env->DeleteLocalRef(bytes_cls);
     return arr;
 }
 
@@ -570,12 +691,12 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeGetStats(
     JNIEnv *env, jclass, jlong handle_ptr, jlongArray out_nums)
 {
     auto *h = from_handle(handle_ptr);
-    if (h == nullptr || h->session == nullptr || out_nums == nullptr || env->GetArrayLength(out_nums) < 16) {
+    if (h == nullptr || h->session == nullptr || out_nums == nullptr || env->GetArrayLength(out_nums) < 23) {
         return nullptr;
     }
     pf_session_stats st{};
     pf_session_get_stats(h->session, &st);
-    const jlong nums[16] = {
+    const jlong nums[23] = {
         static_cast<jlong>(st.connected),
         static_cast<jlong>(st.rtt_us),
         static_cast<jlong>(st.loss_permille),
@@ -592,16 +713,30 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeGetStats(
         static_cast<jlong>(h->last_error_code.load(std::memory_order_acquire)),
         static_cast<jlong>(st.active_display_index),
         static_cast<jlong>(st.display_count),
+        static_cast<jlong>(st.rx_bitrate_kbps),
+        static_cast<jlong>(st.abr_disabled),
+        static_cast<jlong>(st.display_modes_serial),
+        static_cast<jlong>(st.remote_locked),
+        static_cast<jlong>(st.remote_can_unlock),
+        static_cast<jlong>(st.unlock_result_serial),
+        static_cast<jlong>(st.unlock_result_status),
     };
-    env->SetLongArrayRegion(out_nums, 0, 16, nums);
+    env->SetLongArrayRegion(out_nums, 0, 23, nums);
 
     std::string err_text;
     {
         const std::lock_guard<std::mutex> lock(h->err_mutex);
         err_text = h->last_error_text;
     }
-    jclass str_cls = env->FindClass("java/lang/String");
-    jobjectArray strs = env->NewObjectArray(5, str_cls, nullptr);
+    jclass bytes_cls = env->FindClass("[B");
+    if (bytes_cls == nullptr) {
+        return nullptr;
+    }
+    jobjectArray strs = env->NewObjectArray(5, bytes_cls, nullptr);
+    if (strs == nullptr) {
+        env->DeleteLocalRef(bytes_cls);
+        return nullptr;
+    }
     const char *values[5] = {
         st.peer_device_id,
         st.peer_cert_fingerprint,
@@ -610,11 +745,21 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeGetStats(
         err_text.c_str(),
     };
     for (int i = 0; i < 5; ++i) {
-        jstring s = env->NewStringUTF(values[i] != nullptr ? values[i] : "");
-        env->SetObjectArrayElement(strs, i, s);
-        env->DeleteLocalRef(s);
+        const char *val = values[i] != nullptr ? values[i] : "";
+        const jsize len = static_cast<jsize>(std::strlen(val));
+        jbyteArray item = env->NewByteArray(len);
+        if (item == nullptr) {
+            env->DeleteLocalRef(strs);
+            env->DeleteLocalRef(bytes_cls);
+            return nullptr;
+        }
+        if (len > 0) {
+            env->SetByteArrayRegion(item, 0, len, reinterpret_cast<const jbyte *>(val));
+        }
+        env->SetObjectArrayElement(strs, i, item);
+        env->DeleteLocalRef(item);
     }
-    env->DeleteLocalRef(str_cls);
+    env->DeleteLocalRef(bytes_cls);
     return strs;
 }
 

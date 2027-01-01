@@ -174,7 +174,15 @@ object AppUpdateClient {
                 if (hop == maxHops) {
                     throw IOException("下载源重定向次数过多")
                 }
-                currentUrl = URL(parsed, location).toString()
+                val nextParsed = URL(parsed, location)
+                val nextScheme = nextParsed.protocol.lowercase()
+                if (nextScheme != "https" && nextScheme != "http") {
+                    throw IOException("仅支持 HTTP/HTTPS 下载源")
+                }
+                if (scheme == "https" && nextScheme == "http") {
+                    throw IOException("下载源禁止从 HTTPS 降级重定向至 HTTP")
+                }
+                currentUrl = nextParsed.toString()
             } else {
                 return conn
             }

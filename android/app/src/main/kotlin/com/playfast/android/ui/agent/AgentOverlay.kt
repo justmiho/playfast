@@ -215,6 +215,8 @@ fun AgentFloatingOrbAndCapsule(
     onStopActiveTask: () -> Unit,
     onOpenHistory: () -> Unit,
     onInputFocusChanged: (Boolean) -> Unit,
+    onUndoPlaybookToast: () -> Unit = {},
+    onDismissPlaybookToast: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     if (!agentState.barVisible || (!agentState.isConfigured && !agentState.barExpanded)) return
@@ -251,15 +253,20 @@ fun AgentFloatingOrbAndCapsule(
     val safeH = containerHeightPx.coerceAtLeast(with(density) { 240.dp.toPx() })
     val expandedWidthDp = minOf(348.dp, with(density) { safeW.toDp() } - 24.dp).coerceAtLeast(220.dp)
     val expandedWidthPx = with(density) { expandedWidthDp.toPx() }
-    val expandedHeightPx = with(density) { (if (showGoalBar) 88.dp else 46.dp).toPx() }
+    val playbookToastHeightDp = if (agentState.hasPlaybookToast) 40.dp else 0.dp
+    val expandedHeightPx = with(density) {
+        ((if (showGoalBar) 88.dp else 46.dp) + playbookToastHeightDp).toPx()
+    }
+    val collapsedWidthPx = if (agentState.hasPlaybookToast) expandedWidthPx else orbSizePx
+    val collapsedHeightPx = with(density) { (orbSizeDp + playbookToastHeightDp).toPx() }
 
     var posX by remember { mutableFloatStateOf(with(density) { 18.dp.toPx() }) }
     var posY by remember { mutableFloatStateOf(-1f) }
     var isDragging by remember { mutableStateOf(false) }
 
     val effectivePosY = if (posY < 0f) safeH * 0.56f else posY
-    val activeWidthPx = if (agentState.barExpanded) expandedWidthPx else orbSizePx
-    val activeHeightPx = if (agentState.barExpanded) expandedHeightPx else orbSizePx
+    val activeWidthPx = if (agentState.barExpanded) expandedWidthPx else collapsedWidthPx
+    val activeHeightPx = if (agentState.barExpanded) expandedHeightPx else collapsedHeightPx
     val clampedX = posX.coerceIn(edgeXGapPx, maxOf(edgeXGapPx, safeW - activeWidthPx - edgeXGapPx))
     val clampedY = effectivePosY.coerceIn(edgeYGapPx, maxOf(edgeYGapPx, safeH - activeHeightPx - edgeYGapPx))
 
@@ -292,7 +299,54 @@ fun AgentFloatingOrbAndCapsule(
     Box(
         modifier = modifier.offset { IntOffset(renderX.roundToInt(), renderY.roundToInt()) },
     ) {
-        AnimatedContent(
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // 自进化经验手册提炼轻提示（在收起悬浮球态与展开胶囊态均可见，支持一键撤销）
+            AnimatedVisibility(
+                visible = agentState.hasPlaybookToast,
+                enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.94f),
+                exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.94f),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .width(expandedWidthDp)
+                        .height(34.dp)
+                        .frostedGlass(shape = RoundedCornerShape(999.dp), strong = true)
+                        .padding(start = 11.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val scopeLbl = agentState.playbookToastLabel.ifBlank { "全局" }
+                    Text(
+                        text = "💡 已记住 [$scopeLbl]：${agentState.playbookToastRule}",
+                        color = Color(0xFFF5F7FB),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "撤销",
+                        color = Color(0xFF67E8F9),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(99.dp))
+                            .clickable(onClick = onUndoPlaybookToast)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                    Text(
+                        text = "✕",
+                        color = Color(0xFFF5F7FB).copy(alpha = 0.72f),
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onDismissPlaybookToast)
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+            }
+
+            AnimatedContent(
             targetState = agentState.barExpanded,
             transitionSpec = {
                 (fadeIn(tween(180)) + scaleIn(
@@ -851,6 +905,7 @@ fun AgentFloatingOrbAndCapsule(
                     }
                 }
             }
+        }
         }
     }
 }

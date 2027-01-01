@@ -143,6 +143,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             capabilities = PlatformCapabilities.AndroidController,
                             onBack = { viewModel.closeSettings() },
                             onThemeModeChange = { viewModel.setThemeMode(it) },
+                            onUpdateStreamDefaults = { resMode, brMode, brKbps ->
+                                viewModel.updateStreamDefaults(resMode, brMode, brKbps)
+                            },
                             onUpdateControlDefaults = { touchpad, muted ->
                                 viewModel.updateControlDefaults(touchpad, muted)
                             },
@@ -150,6 +153,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 viewModel.saveNetworkSettings(addr, key, clearCustom, forceRelay)
                             },
                             onSaveAgentSettings = { req -> viewModel.saveAgentSettings(req) },
+                            onClearAgentPlaybook = { viewModel.clearAgentPlaybook() },
+                            onResolveSavedAgentChannelKey = { cid -> viewModel.resolveSavedAgentChannelKey(cid) },
                             onSelectUpdateSource = { sourceId, customUrl ->
                                 viewModel.setUpdateSource(sourceId, customUrl)
                             },
@@ -169,6 +174,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onUpdateDeviceCode = { dev, code -> viewModel.updateDeviceCodeAndConnect(dev, code) },
                             onDismissAuthRetry = { viewModel.dismissAuthRetry() },
                             onRemoveDevice = { viewModel.removeDevice(it) },
+                            onSaveDeviceUnlock = { id, secret, kind, autoUnlock ->
+                                viewModel.saveDeviceUnlockCredential(id, secret, kind, autoUnlock)
+                            },
+                            onClearDeviceUnlock = { viewModel.clearDeviceUnlockCredential(it) },
                             onOpenSettings = { tab -> viewModel.openSettings(tab) },
                             onClearError = { viewModel.clearHomeError() },
                         )

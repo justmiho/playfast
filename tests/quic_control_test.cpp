@@ -1009,6 +1009,220 @@ void test_quic_control_flows()
             }
         }
     }
+
+    // 控制面新增消息编解码往返校验：set_bitrate / display_modes / set_display_mode
+    {
+        using namespace pf::net;
+        SetBitrateMsg br_in{35000, true};
+        auto br_frame = encode_set_bitrate(br_in);
+        CHECK(br_frame.size() > kControlFrameHeaderSize);
+        SetBitrateMsg br_out{};
+        CHECK(decode_set_bitrate(br_frame.data() + kControlFrameHeaderSize, br_frame.size() - kControlFrameHeaderSize,
+                                 br_out));
+        CHECK(br_out.bitrate_kbps == 35000 && br_out.disable_abr);
+        // 超出上下界的非法码率必须拒绝
+        SetBitrateMsg br_bad{100, false};
+        auto br_bad_frame = encode_set_bitrate(br_bad);
+        SetBitrateMsg br_bad_out{};
+        CHECK(!decode_set_bitrate(br_bad_frame.data() + kControlFrameHeaderSize,
+                                  br_bad_frame.size() - kControlFrameHeaderSize, br_bad_out));
+
+        DisplayModesMsg dm_in{};
+        dm_in.display_index = 0;
+        dm_in.current_width = 1920;
+        dm_in.current_height = 1080;
+        dm_in.current_refresh_hz = 60;
+        dm_in.original_width = 2560;
+        dm_in.original_height = 1440;
+        dm_in.modified = true;
+        dm_in.modes = {{2560, 1440, 144}, {1920, 1080, 60}};
+        auto dm_frame = encode_display_modes(dm_in);
+        DisplayModesMsg dm_out{};
+        CHECK(decode_display_modes(dm_frame.data() + kControlFrameHeaderSize, dm_frame.size() - kControlFrameHeaderSize,
+                                   dm_out));
+        CHECK(dm_out.modified && dm_out.original_width == 2560 && dm_out.original_height == 1440);
+        CHECK(dm_out.modes.size() == 2 && dm_out.modes[0].width == 2560 && dm_out.modes[0].refresh_hz == 144);
+
+        SetDisplayModeMsg sdm_in{1920, 1080, 120};
+        auto sdm_frame = encode_set_display_mode(sdm_in);
+        SetDisplayModeMsg sdm_out{};
+        CHECK(decode_set_display_mode(sdm_frame.data() + kControlFrameHeaderSize,
+                                      sdm_frame.size() - kControlFrameHeaderSize, sdm_out));
+        CHECK(sdm_out.width == 1920 && sdm_out.height == 1080 && sdm_out.refresh_hz == 120);
+        CHECK(encode_set_display_mode(SetDisplayModeMsg{1920, 0, 60}).empty());
+
+        // 锁屏状态、解锁请求与解锁结果编解码往返校验
+        auto ls_frame = encode_lock_state(LockStateMsg{true, true});
+        LockStateMsg ls_out{};
+        CHECK(decode_lock_state(ls_frame.data() + kControlFrameHeaderSize, ls_frame.size() - kControlFrameHeaderSize,
+                                ls_out));
+        CHECK(ls_out.locked && ls_out.can_unlock);
+
+        auto ur_frame = encode_unlock_request(UnlockRequestMsg{PF_UNLOCK_PIN, false, "123456", 99u});
+        UnlockRequestMsg ur_out{};
+        CHECK(decode_unlock_request(ur_frame.data() + kControlFrameHeaderSize,
+                                    ur_frame.size() - kControlFrameHeaderSize, ur_out));
+        CHECK(ur_out.kind == PF_UNLOCK_PIN && !ur_out.send_sas && ur_out.secret_utf8 == "123456"
+              && ur_out.request_id == 99u);
+        CHECK(encode_unlock_request(UnlockRequestMsg{PF_UNLOCK_PASSWORD, false, "", 0u}).empty());
+
+        auto ures_frame = encode_unlock_result(UnlockResultMsg{PF_UNLOCK_STATUS_OK, "unlocked", 99u});
+        UnlockResultMsg ures_out{};
+        CHECK(decode_unlock_result(ures_frame.data() + kControlFrameHeaderSize,
+                                   ures_frame.size() - kControlFrameHeaderSize, ures_out));
+        CHECK(ures_out.status == PF_UNLOCK_STATUS_OK && ures_out.detail == "unlocked" && ures_out.request_id == 99u);
+
+        // 前向兼容性校验：末尾追加未知扩展字节仍可正常解码（不因严格 at_end 报错）
+        auto append_ext = [](const std::vector<uint8_t> &frame) {
+            std::vector<uint8_t> p(frame.begin() + kControlFrameHeaderSize, frame.end());
+            p.push_back(0xDEu);
+            p.push_back(0xADu);
+            p.push_back(0xBEu);
+            p.push_back(0xEFu);
+            return p;
+        };
+        {
+            const auto ext_br = append_ext(br_frame);
+            SetBitrateMsg o{};
+            CHECK(decode_set_bitrate(ext_br.data(), ext_br.size(), o));
+            CHECK(o.bitrate_kbps == 35000 && o.disable_abr);
+            const auto ext_dm = append_ext(dm_frame);
+            DisplayModesMsg dm_o{};
+            CHECK(decode_display_modes(ext_dm.data(), ext_dm.size(), dm_o));
+            CHECK(dm_o.modes.size() == 2);
+            const auto ext_sdm = append_ext(sdm_frame);
+            SetDisplayModeMsg sdm_o{};
+            CHECK(decode_set_display_mode(ext_sdm.data(), ext_sdm.size(), sdm_o));
+            CHECK(sdm_o.width == 1920 && sdm_o.height == 1080 && sdm_o.refresh_hz == 120);
+            const auto ext_ls = append_ext(ls_frame);
+            LockStateMsg ls_o{};
+            CHECK(decode_lock_state(ext_ls.data(), ext_ls.size(), ls_o));
+            CHECK(ls_o.locked && ls_o.can_unlock);
+            const auto ext_ur = append_ext(ur_frame);
+            UnlockRequestMsg ur_o{};
+            CHECK(decode_unlock_request(ext_ur.data(), ext_ur.size(), ur_o));
+            CHECK(ur_o.secret_utf8 == "123456" && ur_o.request_id == 99u);
+            const auto ext_ures = append_ext(ures_frame);
+            UnlockResultMsg ures_o{};
+            CHECK(decode_unlock_result(ext_ures.data(), ext_ures.size(), ures_o));
+            CHECK(ures_o.status == PF_UNLOCK_STATUS_OK && ures_o.request_id == 99u);
+        }
+
+        // 负例校验：截断帧、非法枚举、0x0 分辨率、超长凭据均须拒绝
+        {
+            SetBitrateMsg br_t{};
+            CHECK(!decode_set_bitrate(br_frame.data() + kControlFrameHeaderSize, 3, br_t));
+            DisplayModesMsg dm_t{};
+            CHECK(!decode_display_modes(dm_frame.data() + kControlFrameHeaderSize, 8, dm_t));
+            const std::vector<uint8_t> dm_zero_item = {
+                0, 0, 0, 0, 0, 0, 7, 128, 0, 0, 4, 56, 0, 0, 0, 60,
+                0, 0, 7, 128, 0, 0, 4, 56, 0, 0, 1,
+                0, 0, 0, 0, 0, 0, 4, 56, 0, 0, 0, 60,
+            };
+            CHECK(!decode_display_modes(dm_zero_item.data(), dm_zero_item.size(), dm_t));
+            SetDisplayModeMsg sdm_t{};
+            const uint8_t sdm_bad[] = {0, 0, 7, 128, 0, 0, 0, 0, 0, 0, 0, 60};
+            CHECK(!decode_set_display_mode(sdm_bad, sizeof(sdm_bad), sdm_t));
+            LockStateMsg ls_t{};
+            const uint8_t ls_bad[] = {2, 1};
+            CHECK(!decode_lock_state(ls_bad, sizeof(ls_bad), ls_t));
+            UnlockRequestMsg ur_t{};
+            const uint8_t ur_bad_kind[] = {9, 0, 0, 1, 'x'};
+            CHECK(!decode_unlock_request(ur_bad_kind, sizeof(ur_bad_kind), ur_t));
+            const uint8_t ur_overlong[] = {0, 0, 0, static_cast<uint8_t>(PF_MAX_UNLOCK_SECRET_BYTES + 1)};
+            CHECK(!decode_unlock_request(ur_overlong, sizeof(ur_overlong), ur_t));
+            UnlockResultMsg ures_t{};
+            const uint8_t ures_bad_status[] = {99, 0, 0};
+            CHECK(!decode_unlock_result(ures_bad_status, sizeof(ures_bad_status), ures_t));
+        }
+
+        // 完整 QuicControlClient <-> QuicControlHost 端到端控制消息分发（含 Unlock request_id 回传）
+        {
+            WireBus bus;
+            pf::net::QuicControlHost dhost;
+            pf::net::QuicHostConfig dhcfg;
+            dhcfg.local = host_ep;
+            dhcfg.identity = id;
+            dhcfg.host_name = "Dispatch-Host";
+            dhcfg.host_platform = "windows";
+            dhcfg.host_codec_mask = pf::net::kCodecBitH264;
+
+            SetBitrateMsg got_br{};
+            SetDisplayModeMsg got_sdm{};
+            UnlockRequestMsg got_ur{};
+            bool br_seen = false;
+            bool sdm_seen = false;
+            bool ur_seen = false;
+
+            pf::net::QuicHostCallbacks dhcbs;
+            dhcbs.on_set_bitrate = [&](const SetBitrateMsg &m) {
+                got_br = m;
+                br_seen = true;
+            };
+            dhcbs.on_set_display_mode = [&](const SetDisplayModeMsg &m) {
+                got_sdm = m;
+                sdm_seen = true;
+            };
+            dhcbs.on_unlock_request = [&](UnlockRequestMsg m) {
+                got_ur = std::move(m);
+                ur_seen = true;
+            };
+            CHECK(dhost.start(dhcfg, std::move(dhcbs), err));
+
+            DisplayModesMsg got_dm{};
+            LockStateMsg got_ls{};
+            UnlockResultMsg got_ures{};
+            bool dm_seen = false;
+            bool ls_seen = false;
+            bool ures_seen = false;
+
+            pf::net::QuicControlClient dclient;
+            pf::net::QuicClientConfig dccfg;
+            dccfg.local = client1_ep;
+            dccfg.remote = host_ep;
+            dccfg.access_code = id.access_code;
+            dccfg.client_codec_mask = pf::net::kCodecBitH264;
+            dccfg.media_client_id = 0x55667788u;
+            dccfg.on_display_modes = [&](const DisplayModesMsg &m) {
+                got_dm = m;
+                dm_seen = true;
+            };
+            dccfg.on_lock_state = [&](const LockStateMsg &m) {
+                got_ls = m;
+                ls_seen = true;
+            };
+            dccfg.on_unlock_result = [&](const UnlockResultMsg &m) {
+                got_ures = m;
+                ures_seen = true;
+            };
+            auto dc_send = [&](const pf::net::Endpoint &to, const uint8_t *d, size_t n) {
+                bus.send(client1_ep, to, d, n);
+            };
+            auto dh_send = [&](const pf::net::Endpoint &to, const uint8_t *d, size_t n) {
+                bus.send(host_ep, to, d, n);
+            };
+            CHECK(dclient.start(dccfg, bus.now_ns, dc_send, err));
+            pump_pair(bus, dhost, host_ep, dclient, client1_ep);
+            CHECK(dclient.state() == pf::net::QuicControlClient::State::authenticated);
+
+            CHECK(dclient.send_set_bitrate(SetBitrateMsg{18000, true}, bus.now_ns, dc_send));
+            CHECK(dclient.send_set_display_mode(SetDisplayModeMsg{1920, 1080, 120}, bus.now_ns, dc_send));
+            CHECK(dclient.send_unlock_request(UnlockRequestMsg{PF_UNLOCK_PIN, true, "654321", 4242u}, bus.now_ns,
+                                              dc_send));
+            CHECK(dhost.send_display_modes(dm_in, bus.now_ns, dh_send));
+            CHECK(dhost.send_lock_state(LockStateMsg{true, true}, bus.now_ns, dh_send));
+            CHECK(dhost.send_unlock_result(UnlockResultMsg{PF_UNLOCK_STATUS_OK, "ok", 4242u}, bus.now_ns, dh_send));
+            pump_pair(bus, dhost, host_ep, dclient, client1_ep, 30);
+
+            CHECK(br_seen && got_br.bitrate_kbps == 18000 && got_br.disable_abr);
+            CHECK(sdm_seen && got_sdm.width == 1920 && got_sdm.height == 1080 && got_sdm.refresh_hz == 120);
+            CHECK(ur_seen && got_ur.kind == PF_UNLOCK_PIN && got_ur.send_sas && got_ur.secret_utf8 == "654321"
+                  && got_ur.request_id == 4242u);
+            CHECK(dm_seen && got_dm.modified && got_dm.modes.size() == 2);
+            CHECK(ls_seen && got_ls.locked && got_ls.can_unlock);
+            CHECK(ures_seen && got_ures.status == PF_UNLOCK_STATUS_OK && got_ures.request_id == 4242u);
+        }
+    }
 }
 
 } // namespace

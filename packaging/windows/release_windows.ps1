@@ -30,6 +30,7 @@ param(
     [switch]$SkipAiCore,
     [switch]$SkipVoicePack,
     [switch]$NoAutoPrepare,
+    [switch]$AllowVersionMismatch,
     [switch]$CleanManifest,
     [switch]$Publish,
     [string]$Repo = "justmiho/playfast",
@@ -44,8 +45,18 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..\..")).Path
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    $Version = Get-Date -Format "yyyyMMdd"
+    $rootCmake = Join-Path $repoRoot "CMakeLists.txt"
+    if (Test-Path $rootCmake) {
+        $verMatch = Select-String -Path $rootCmake -Pattern 'project\s*\(\s*playfast\s+VERSION\s+([^\s\)]+)' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($verMatch) {
+            $Version = $verMatch.Matches[0].Groups[1].Value.Trim()
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $Version = Get-Date -Format "yyyyMMdd"
+    }
 }
+$Version = $Version.Trim() -replace '^[vV]', ''
 
 if ([string]::IsNullOrWhiteSpace($BuildDir)) {
     foreach ($cand in @(
@@ -64,6 +75,37 @@ if ([string]::IsNullOrWhiteSpace($BuildDir) -or -not (Test-Path (Join-Path $Buil
 }
 $BuildDir = (Resolve-Path $BuildDir).Path
 $binDir = Join-Path $BuildDir "bin"
+
+# 强校验编译产物 playfast.exe 的内置版本号与目标发布 -Version 一致，防止发布后 Windows 端陷入无限更新循环
+$builtExe = Join-Path $binDir "playfast.exe"
+$compiledVer = ""
+try {
+    $verOut = (& $builtExe --version 2>&1 | Out-String).Trim()
+    if ($verOut -match 'playfast\s+v?([^\s]+)') {
+        $compiledVer = $Matches[1].Trim()
+    }
+} catch { }
+if ([string]::IsNullOrWhiteSpace($compiledVer)) {
+    $cachePathForVer = Join-Path $BuildDir "CMakeCache.txt"
+    if (Test-Path $cachePathForVer) {
+        $cmVerLine = Select-String -Path $cachePathForVer -Pattern '^(?:CMAKE_PROJECT_VERSION|playfast_VERSION):STATIC=(.+)$' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmVerLine) {
+            $compiledVer = $cmVerLine.Matches[0].Groups[1].Value.Trim() -replace '^[vV]', ''
+        }
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($compiledVer) -and ($compiledVer -ne $Version)) {
+    $mismatchMsg = "版本不一致拦截：目标发版版本为 v$Version，但 $builtExe 编译内置版本为 v$compiledVer（若直接发布会导致 Windows 客户端升级后仍上报 v$compiledVer 并陷入无限更新循环）。请先同步修改 CMakeLists.txt 中的 project(playfast VERSION $Version) 并重新编译 Windows 目标，或仅在本地调试时显式传入 -AllowVersionMismatch。"
+    if ($AllowVersionMismatch) {
+        Write-Warning "[Dist] $mismatchMsg"
+    } else {
+        throw $mismatchMsg
+    }
+} elseif ([string]::IsNullOrWhiteSpace($compiledVer)) {
+    Write-Warning "[Dist] 未能读取 $builtExe 的内置版本号，请人工确认其与 v$Version 一致。"
+} else {
+    Write-Host "[Dist] 已校验 Windows 编译内置版本与发版目标一致：v$compiledVer" -ForegroundColor Green
+}
 
 if ([string]::IsNullOrWhiteSpace($QtBinDir)) {
     # 优先从 BuildDir 的 CMakeCache.txt 读取实际编译所用的 Qt6_DIR，保证 ABI 精确匹配
@@ -143,16 +185,28 @@ Get-ChildItem $binDir -Filter "*.dll" | ForEach-Object {
     }
 }
 
-# 主包内置轻量 host_bridge.py 与 plugins/ 外部拓展模块，确保管道协议与 AI 增强能力随主程序同步升级
+# 主包内置轻量 host_bridge.py、os_backend/ 与 plugins/ 外部拓展模块，确保管道协议与 AI 增强能力随主程序同步升级
 $bridgeDir = Join-Path $clientStage "bridge"
 New-Item -ItemType Directory -Force -Path $bridgeDir | Out-Null
 Copy-Item (Join-Path $repoRoot "integrations\miniskydive\host_bridge.py") (Join-Path $bridgeDir "host_bridge.py") -Force
-$pluginsSrcDir = Join-Path $repoRoot "integrations\miniskydive\plugins"
-if (Test-Path $pluginsSrcDir) {
-    $pluginsDstDir = Join-Path $bridgeDir "plugins"
-    New-Item -ItemType Directory -Force -Path $pluginsDstDir | Out-Null
-    Get-ChildItem -LiteralPath $pluginsSrcDir -Filter "*.py" -File | ForEach-Object {
-        Copy-Item $_.FullName (Join-Path $pluginsDstDir $_.Name) -Force
+foreach ($subPkg in @("os_backend", "plugins")) {
+    $pkgSrcDir = Join-Path $repoRoot "integrations\miniskydive\$subPkg"
+    if (Test-Path $pkgSrcDir) {
+        $pkgSrcResolved = (Resolve-Path $pkgSrcDir).Path.TrimEnd('\', '/')
+        $pkgDstDir = Join-Path $bridgeDir $subPkg
+        New-Item -ItemType Directory -Force -Path $pkgDstDir | Out-Null
+        Get-ChildItem -LiteralPath $pkgSrcResolved -Recurse -File | Where-Object {
+            $rel = $_.FullName.Substring($pkgSrcResolved.Length + 1)
+            ($rel -notmatch '(^|[\\/])__pycache__([\\/]|$)') -and ($_.Extension -ne '.pyc')
+        } | ForEach-Object {
+            $rel = $_.FullName.Substring($pkgSrcResolved.Length + 1)
+            $dstFile = Join-Path $pkgDstDir $rel
+            $dstParent = Split-Path -Parent $dstFile
+            if (-not (Test-Path $dstParent)) {
+                New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+            }
+            Copy-Item $_.FullName $dstFile -Force
+        }
     }
 }
 

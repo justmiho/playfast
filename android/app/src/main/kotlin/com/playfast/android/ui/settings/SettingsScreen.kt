@@ -45,14 +45,18 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,9 +106,12 @@ fun SettingsScreen(
     agentSettings: AgentSettings,
     agentSaveNotice: String,
     agentSaveNoticeOk: Boolean,
+    playbookCount: Int = 0,
+    sessionActive: Boolean = false,
     capabilities: PlatformCapabilities = PlatformCapabilities.AndroidController,
     onBack: () -> Unit,
     onThemeModeChange: (String) -> Unit,
+    onUpdateStreamDefaults: (resolutionMode: String, bitrateMode: String, bitrateKbps: Int) -> Unit = { _, _, _ -> },
     onUpdateControlDefaults: (defaultTouchpad: Boolean, defaultMuted: Boolean) -> Unit,
     onSaveNetworkSettings: (
         customAddr: String,
@@ -113,6 +120,8 @@ fun SettingsScreen(
         forceRelay: Boolean,
     ) -> Unit,
     onSaveAgentSettings: (AgentSettingsSaveRequest) -> Unit,
+    onClearAgentPlaybook: () -> Unit = {},
+    onResolveSavedAgentChannelKey: (String) -> String = { "" },
     onSelectUpdateSource: (sourceId: String, customUrl: String) -> Unit = { _, _ -> },
     onCheckForUpdates: () -> Unit = {},
     onStartAppUpdate: () -> Unit = {},
@@ -235,11 +244,16 @@ fun SettingsScreen(
                             agentSettings = agentSettings,
                             agentSaveNotice = agentSaveNotice,
                             agentSaveNoticeOk = agentSaveNoticeOk,
+                            playbookCount = playbookCount,
+                            sessionActive = sessionActive,
                             capabilities = capabilities,
                             onThemeModeChange = onThemeModeChange,
+                            onUpdateStreamDefaults = onUpdateStreamDefaults,
                             onUpdateControlDefaults = onUpdateControlDefaults,
                             onSaveNetworkSettings = onSaveNetworkSettings,
                             onSaveAgentSettings = onSaveAgentSettings,
+                            onClearAgentPlaybook = onClearAgentPlaybook,
+                            onResolveSavedAgentChannelKey = onResolveSavedAgentChannelKey,
                             onSelectUpdateSource = onSelectUpdateSource,
                             onCheckForUpdates = onCheckForUpdates,
                             onStartAppUpdate = onStartAppUpdate,
@@ -320,11 +334,16 @@ fun SettingsScreen(
                             agentSettings = agentSettings,
                             agentSaveNotice = agentSaveNotice,
                             agentSaveNoticeOk = agentSaveNoticeOk,
+                            playbookCount = playbookCount,
+                            sessionActive = sessionActive,
                             capabilities = capabilities,
                             onThemeModeChange = onThemeModeChange,
+                            onUpdateStreamDefaults = onUpdateStreamDefaults,
                             onUpdateControlDefaults = onUpdateControlDefaults,
                             onSaveNetworkSettings = onSaveNetworkSettings,
                             onSaveAgentSettings = onSaveAgentSettings,
+                            onClearAgentPlaybook = onClearAgentPlaybook,
+                            onResolveSavedAgentChannelKey = onResolveSavedAgentChannelKey,
                             onSelectUpdateSource = onSelectUpdateSource,
                             onCheckForUpdates = onCheckForUpdates,
                             onStartAppUpdate = onStartAppUpdate,
@@ -352,11 +371,16 @@ private fun SettingsTabBody(
     agentSettings: AgentSettings,
     agentSaveNotice: String,
     agentSaveNoticeOk: Boolean,
+    playbookCount: Int,
+    sessionActive: Boolean,
     capabilities: PlatformCapabilities,
     onThemeModeChange: (String) -> Unit,
+    onUpdateStreamDefaults: (String, String, Int) -> Unit,
     onUpdateControlDefaults: (Boolean, Boolean) -> Unit,
     onSaveNetworkSettings: (String, String, Boolean, Boolean) -> Unit,
     onSaveAgentSettings: (AgentSettingsSaveRequest) -> Unit,
+    onClearAgentPlaybook: () -> Unit,
+    onResolveSavedAgentChannelKey: (String) -> String,
     onSelectUpdateSource: (String, String) -> Unit,
     onCheckForUpdates: () -> Unit,
     onStartAppUpdate: () -> Unit,
@@ -366,7 +390,7 @@ private fun SettingsTabBody(
 ) {
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(16.dp)) {
         when (currentTab) {
-            "display" -> DisplaySettingsTab(palette, prefs, onThemeModeChange)
+            "display" -> DisplaySettingsTab(palette, prefs, onThemeModeChange, onUpdateStreamDefaults)
             "control" -> ControlSettingsTab(palette, prefs, capabilities, onUpdateControlDefaults)
             "network" -> NetworkSettingsTab(palette, prefs, hasBuiltinServer, builtinServerAddress, onSaveNetworkSettings)
             "agent" -> {
@@ -379,6 +403,10 @@ private fun SettingsTabBody(
                         saving = false,
                         onSave = onSaveAgentSettings,
                         saveButtonText = "保存 AI 配置",
+                        playbookCount = playbookCount,
+                        canClearPlaybook = sessionActive,
+                        onClearPlaybook = onClearAgentPlaybook,
+                        onResolveSavedChannelKey = onResolveSavedAgentChannelKey,
                     )
                 }
             }
@@ -399,13 +427,18 @@ private fun SettingsTabBody(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DisplaySettingsTab(
     palette: PlayfastPalette,
     prefs: ServerPreferences,
     onThemeModeChange: (String) -> Unit,
+    onUpdateStreamDefaults: (String, String, Int) -> Unit,
 ) {
     val activeMode = ThemeMode.fromId(prefs.themeMode)
+    var sliderMbps by remember(prefs.bitrateKbps) {
+        mutableFloatStateOf((prefs.bitrateKbps / 1000f).coerceIn(2f, 100f))
+    }
     Text("显示", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
     SettingsCard(palette) {
         Text("颜色模式", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
@@ -424,6 +457,159 @@ private fun DisplaySettingsTab(
                     modifier = Modifier.weight(1f),
                 )
             }
+        }
+    }
+    SettingsCard(palette) {
+        Text("默认远程分辨率", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
+        Text(
+            "默认按被控端物理分辨率原生传输，避免降采样变糊；弱网时可改为自适应窗口或上限档位。会话中也可热切远端系统物理分辨率。",
+            fontSize = 12.sp,
+            color = palette.muted,
+            lineHeight = 18.sp,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(
+                "native" to "原生物理分辨率",
+                "adaptive" to "自适应窗口",
+                "cap_2160p" to "上限 4K",
+                "cap_1440p" to "上限 2K",
+                "cap_1080p" to "上限 1080p",
+                "cap_720p" to "上限 720p",
+            ).forEach { (id, label) ->
+                val selected = prefs.resolutionMode == id
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (selected) palette.accent.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
+                            else palette.inset,
+                        )
+                        .border(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) palette.accent else palette.line,
+                            shape = RoundedCornerShape(8.dp),
+                        )
+                        .clickable { onUpdateStreamDefaults(id, prefs.bitrateMode, prefs.bitrateKbps) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) palette.accent else palette.ink,
+                    )
+                }
+            }
+        }
+    }
+    SettingsCard(palette) {
+        Text("默认视频码率", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
+        Text(
+            "自适应模式（ABR）根据网络状态动态调节且不超过设定上限；固定码率模式按设定值编码（中继路径仍受服务端上限保护）。",
+            fontSize = 12.sp,
+            color = palette.muted,
+            lineHeight = 18.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("auto" to "自适应 (ABR)", "fixed" to "固定码率").forEach { (id, label) ->
+                val selected = prefs.bitrateMode == id
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (selected) palette.accent.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
+                            else palette.inset,
+                        )
+                        .border(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) palette.accent else palette.line,
+                            shape = RoundedCornerShape(8.dp),
+                        )
+                        .clickable { onUpdateStreamDefaults(prefs.resolutionMode, id, prefs.bitrateKbps) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) palette.accent else palette.ink,
+                    )
+                }
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(
+                4000 to "流畅 · 4M",
+                8000 to "标清 · 8M",
+                15000 to "高清 · 15M",
+                20000 to "超清 · 20M",
+                35000 to "原画 · 35M",
+                50000 to "极清 · 50M",
+            ).forEach { (kbps, label) ->
+                val selected = (prefs.bitrateKbps / 1000) == (kbps / 1000)
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (selected) palette.accent.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
+                            else palette.inset,
+                        )
+                        .border(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) palette.accent else palette.line,
+                            shape = RoundedCornerShape(8.dp),
+                        )
+                        .clickable {
+                            sliderMbps = kbps / 1000f
+                            onUpdateStreamDefaults(prefs.resolutionMode, prefs.bitrateMode, kbps)
+                        }
+                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) palette.accent else palette.ink,
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Slider(
+                value = sliderMbps,
+                onValueChange = { sliderMbps = it },
+                onValueChangeFinished = {
+                    onUpdateStreamDefaults(
+                        prefs.resolutionMode,
+                        prefs.bitrateMode,
+                        sliderMbps.roundToInt() * 1000,
+                    )
+                },
+                valueRange = 2f..100f,
+                steps = 97,
+                colors = SliderDefaults.colors(
+                    thumbColor = palette.accent,
+                    activeTrackColor = palette.accent,
+                    inactiveTrackColor = palette.line,
+                ),
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "${sliderMbps.roundToInt()} Mbps",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.ink,
+            )
         }
     }
 }

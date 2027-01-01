@@ -18,6 +18,7 @@ namespace pf::svc {
 inline constexpr wchar_t kServiceNameW[] = L"PlayfastService";
 inline constexpr wchar_t kServiceDisplayNameW[] = L"Playfast Remote Desktop Service";
 inline constexpr wchar_t kServicePipeNameW[] = L"\\\\.\\pipe\\playfast_service_v1";
+inline constexpr wchar_t kLocalAgentPipeNameW[] = L"\\\\.\\pipe\\playfast_local_agent_v1";
 inline constexpr size_t kMaxIpcLineBytes = 4096;
 
 enum class ServiceInstallState : uint8_t {

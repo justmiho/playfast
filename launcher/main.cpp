@@ -618,25 +618,32 @@ void close_processes_in_target_dir(const std::wstring &target_prefix_lower)
     }
 }
 
-bool move_file_with_retry(const fs::path &src, const fs::path &dst)
+bool move_file_with_retry(const fs::path &src, const fs::path &dst, DWORD *out_err = nullptr)
 {
     std::error_code ec;
     if (dst.has_parent_path()) {
         fs::create_directories(dst.parent_path(), ec);
     }
+    DWORD last_err = ERROR_SUCCESS;
     for (int attempt = 0; attempt < 12; ++attempt) {
         const DWORD attrs = GetFileAttributesW(dst.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0) {
             SetFileAttributesW(dst.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
         }
         if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+            if (out_err != nullptr) {
+                *out_err = ERROR_SUCCESS;
+            }
             return true;
         }
-        const DWORD err = GetLastError();
-        if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION && err != ERROR_ACCESS_DENIED) {
+        last_err = GetLastError();
+        if (last_err != ERROR_SHARING_VIOLATION && last_err != ERROR_LOCK_VIOLATION && last_err != ERROR_ACCESS_DENIED) {
             break;
         }
         Sleep(150);
+    }
+    if (out_err != nullptr) {
+        *out_err = last_err;
     }
     return false;
 }
@@ -787,6 +794,7 @@ int run_portable_update(int argc, char *argv[])
     fs::path staging_dir;
     DWORD wait_pid = 0;
     bool relaunch = false;
+    bool no_ui = false;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i] != nullptr ? argv[i] : "";
@@ -800,6 +808,8 @@ int run_portable_update(int argc, char *argv[])
             wait_pid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--relaunch") {
             relaunch = true;
+        } else if (arg == "--no-ui") {
+            no_ui = true;
         }
     }
 
@@ -811,6 +821,17 @@ int run_portable_update(int argc, char *argv[])
     std::error_code ec;
     if (source_dir.empty() || target_dir.empty() || !fs::is_directory(source_dir, ec)
         || !target_dir.is_absolute() || target_dir == target_dir.root_path()) {
+        if (relaunch && !target_dir.empty() && target_dir.is_absolute() && target_dir != target_dir.root_path()) {
+            std::error_code exe_ec;
+            if (fs::is_regular_file(target_dir / L"playfast.exe", exe_ec)) {
+                std::wstring relaunch_args;
+                if (!staging_dir.empty()) {
+                    relaunch_args = L"--cleanup-update-dir " + quote_win_arg(staging_dir.wstring())
+                        + L" --cleanup-wait-pid " + std::to_wstring(GetCurrentProcessId());
+                }
+                launch_app_de_elevated(target_dir / L"playfast.exe", relaunch_args, target_dir);
+            }
+        }
         schedule_staging_self_delete(staging_dir, target_dir);
         return 2;
     }
@@ -826,12 +847,43 @@ int run_portable_update(int argc, char *argv[])
     const bool service_was_running = stop_service_if_in_target_dir(target_prefix);
     close_processes_in_target_dir(target_prefix);
 
-    fs::create_directories(target_dir, ec);
-    if (ec) {
+    const auto finish_failed_update = [&](const std::wstring &reason, bool rolled_back, bool keep_backup_dir = false) {
         if (service_was_running) {
             start_playfast_service_best_effort();
         }
-        schedule_staging_self_delete(staging_dir, target_dir);
+        std::error_code rec_ec;
+        const bool existing_exe = fs::is_regular_file(target_dir / L"playfast.exe", rec_ec);
+        if (relaunch) {
+            if (existing_exe) {
+                std::wstring relaunch_args;
+                if (!staging_dir.empty() && !keep_backup_dir) {
+                    relaunch_args = L"--cleanup-update-dir " + quote_win_arg(staging_dir.wstring())
+                        + L" --cleanup-wait-pid " + std::to_wstring(GetCurrentProcessId());
+                }
+                launch_app_de_elevated(target_dir / L"playfast.exe", relaunch_args, target_dir);
+            }
+            if (!no_ui) {
+                const std::wstring tail = rolled_back
+                    ? (existing_exe
+                           ? L"\n\n已自动回滚并重新启动原版 Playfast；请确认目录文件未被其他程序占用后重试。"
+                           : L"\n\n已自动回滚旧版文件；请确认目录文件未被其他程序占用后重试。")
+                    : (keep_backup_dir
+                           ? L"\n\n部分旧文件恢复失败，已保留备份目录，请勿删除。"
+                           : (existing_exe
+                                  ? L"\n\n已重新启动原版 Playfast；请检查目录权限与磁盘空间后重试。"
+                                  : L"\n\n请检查目录权限与磁盘空间后重试。"));
+                const std::wstring msg = L"Playfast 便携版更新失败：" + reason + tail;
+                MessageBoxW(nullptr, msg.c_str(), L"Playfast 更新失败", MB_OK | MB_ICONERROR | MB_TOPMOST);
+            }
+        }
+        if (!keep_backup_dir) {
+            schedule_staging_self_delete(staging_dir, target_dir);
+        }
+    };
+
+    fs::create_directories(target_dir, ec);
+    if (ec) {
+        finish_failed_update(L"无法创建或访问目标目录。", false);
         return 2;
     }
 
@@ -872,10 +924,7 @@ int run_portable_update(int argc, char *argv[])
     std::sort(new_rel_files.begin(), new_rel_files.end());
 
     if (new_rel_files.empty()) {
-        if (service_was_running) {
-            start_playfast_service_best_effort();
-        }
-        schedule_staging_self_delete(staging_dir, target_dir);
+        finish_failed_update(L"解压后的更新包内未找到可替换的程序文件。", false);
         return 2;
     }
 
@@ -886,6 +935,7 @@ int run_portable_update(int argc, char *argv[])
     std::vector<std::string> backed_up;
     std::vector<std::string> placed_new;
     bool replace_failed = false;
+    std::wstring replace_reason;
 
     for (const std::string &rel_utf8 : new_rel_files) {
         const fs::path rel_p(utf8_to_wide(rel_utf8));
@@ -893,15 +943,35 @@ int run_portable_update(int argc, char *argv[])
         const fs::path dst_p = target_dir / rel_p;
         const fs::path bak_p = backup_dir / rel_p;
 
-        if (fs::exists(dst_p, ec)) {
-            if (!move_file_with_retry(dst_p, bak_p)) {
+        SetLastError(ERROR_SUCCESS);
+        const DWORD dst_attrs = GetFileAttributesW(dst_p.c_str());
+        bool dst_exists = false;
+        if (dst_attrs != INVALID_FILE_ATTRIBUTES) {
+            dst_exists = true;
+        } else {
+            const DWORD attr_err = GetLastError();
+            if (attr_err != ERROR_FILE_NOT_FOUND && attr_err != ERROR_PATH_NOT_FOUND) {
                 replace_failed = true;
+                replace_reason = L"无法检查旧文件 " + rel_p.wstring() + L"（" + utf8_to_wide(format_win32_error(attr_err))
+                    + L"）";
+                break;
+            }
+        }
+        if (dst_exists) {
+            DWORD move_err = ERROR_SUCCESS;
+            if (!move_file_with_retry(dst_p, bak_p, &move_err)) {
+                replace_failed = true;
+                replace_reason = L"无法备份旧文件 " + rel_p.wstring() + L"（" + utf8_to_wide(format_win32_error(move_err))
+                    + L"）";
                 break;
             }
             backed_up.push_back(rel_utf8);
         }
-        if (!move_file_with_retry(src_p, dst_p)) {
+        DWORD place_err = ERROR_SUCCESS;
+        if (!move_file_with_retry(src_p, dst_p, &place_err)) {
             replace_failed = true;
+            replace_reason = L"无法替换文件 " + rel_p.wstring() + L"（" + utf8_to_wide(format_win32_error(place_err))
+                + L"）";
             break;
         }
         placed_new.push_back(rel_utf8);
@@ -913,15 +983,32 @@ int run_portable_update(int argc, char *argv[])
             clear_readonly_recursive(dst_p);
             DeleteFileW(dst_p.c_str());
         }
-        for (const std::string &rel_utf8 : backed_up) {
-            const fs::path rel_p(utf8_to_wide(rel_utf8));
-            move_file_with_retry(backup_dir / rel_p, target_dir / rel_p);
+        bool rollback_all_ok = true;
+        for (auto it = backed_up.rbegin(); it != backed_up.rend(); ++it) {
+            const fs::path rel_p(utf8_to_wide(*it));
+            const fs::path bak_p = backup_dir / rel_p;
+            const fs::path dst_p = target_dir / rel_p;
+            if (!move_file_with_retry(bak_p, dst_p)) {
+                if (dst_p.has_parent_path()) {
+                    fs::create_directories(dst_p.parent_path(), ec);
+                }
+                const DWORD attrs = GetFileAttributesW(dst_p.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+                    SetFileAttributesW(dst_p.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+                }
+                if (!CopyFileW(bak_p.c_str(), dst_p.c_str(), FALSE)) {
+                    rollback_all_ok = false;
+                }
+            }
         }
-        fs::remove_all(backup_dir, ec);
-        if (service_was_running) {
-            start_playfast_service_best_effort();
+        if (rollback_all_ok) {
+            fs::remove_all(backup_dir, ec);
+            finish_failed_update(replace_reason.empty() ? L"替换程序文件失败。" : replace_reason, true, false);
+        } else {
+            const std::wstring msg = (replace_reason.empty() ? L"替换程序文件失败。" : replace_reason)
+                + L"（备份保留在 " + backup_dir.wstring() + L"）";
+            finish_failed_update(msg, false, true);
         }
-        schedule_staging_self_delete(staging_dir, target_dir);
         return 3;
     }
 

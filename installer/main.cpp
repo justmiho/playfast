@@ -355,8 +355,16 @@ std::wstring resolve_default_install_dir()
         return saved_dir;
     }
 
-    // 2. 默认安装到当前用户的本地程序目录 %LOCALAPPDATA%\Programs\playfast（双击无需弹 UAC 黑屏，体验最顺畅）
+    // 2. 默认安装到系统程序目录 %ProgramFiles%\playfast（安装阶段提权一次，默认自动注册并启动 PlayfastService）
     PWSTR known_path = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &known_path))
+        && known_path != nullptr) {
+        fs::path p(known_path);
+        CoTaskMemFree(known_path);
+        p /= L"playfast";
+        return p.lexically_normal().wstring();
+    }
+
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_UserProgramFiles, KF_FLAG_CREATE, nullptr, &known_path))
         && known_path != nullptr) {
         fs::path p(known_path);
@@ -370,14 +378,6 @@ std::wstring resolve_default_install_dir()
         fs::path p(known_path);
         CoTaskMemFree(known_path);
         p = p / L"Programs" / L"playfast";
-        return p.lexically_normal().wstring();
-    }
-
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &known_path))
-        && known_path != nullptr) {
-        fs::path p(known_path);
-        CoTaskMemFree(known_path);
-        p /= L"playfast";
         return p.lexically_normal().wstring();
     }
 
@@ -814,6 +814,143 @@ void write_install_manifest_file(const fs::path &target_dir, const ArchiveIndex 
     }
 }
 
+bool installer_move_file_with_retry(const fs::path &src, const fs::path &dst)
+{
+    std::error_code ec;
+    if (dst.has_parent_path()) {
+        fs::create_directories(dst.parent_path(), ec);
+    }
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        const DWORD attrs = GetFileAttributesW(dst.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+            SetFileAttributesW(dst.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+        }
+        if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION && err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        Sleep(150);
+    }
+    return false;
+}
+
+bool installer_copy_file_restore(const fs::path &src, const fs::path &dst)
+{
+    std::error_code ec;
+    if (dst.has_parent_path()) {
+        fs::create_directories(dst.parent_path(), ec);
+    }
+    const DWORD attrs = GetFileAttributesW(dst.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+        SetFileAttributesW(dst.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    return CopyFileW(src.c_str(), dst.c_str(), FALSE) != FALSE;
+}
+
+bool installer_file_exists_checked(const fs::path &p, bool &out_exists, DWORD &out_err)
+{
+    out_exists = false;
+    out_err = ERROR_SUCCESS;
+    SetLastError(ERROR_SUCCESS);
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        out_exists = true;
+        return true;
+    }
+    const DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        return true;
+    }
+    out_err = err;
+    return false;
+}
+
+bool installer_recover_interrupted_swap(const fs::path &target_dir, std::wstring &out_error)
+{
+    const fs::path backup_dir = target_dir / L".pf_backup";
+    const fs::path journal_path = target_dir / L".pf_swap_journal";
+    std::error_code ec;
+
+    const bool has_journal = fs::is_regular_file(journal_path, ec);
+    ec.clear();
+    const bool has_backup_dir = fs::is_directory(backup_dir, ec);
+    ec.clear();
+    if (!has_journal && !has_backup_dir) {
+        return true;
+    }
+
+    std::vector<fs::path> backed_up;
+    std::vector<fs::path> placed_new;
+    if (has_journal) {
+        std::ifstream jin(journal_path, std::ios::binary);
+        std::string line;
+        while (std::getline(jin, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+                line.pop_back();
+            }
+            if (line.size() >= 3 && line[1] == '\t') {
+                const fs::path rel_p(utf8_to_wide(line.substr(2)));
+                if (line[0] == 'B') {
+                    backed_up.push_back(rel_p);
+                } else if (line[0] == 'N') {
+                    placed_new.push_back(rel_p);
+                }
+            }
+        }
+    }
+
+    if (has_backup_dir) {
+        for (const fs::directory_entry &de : fs::recursive_directory_iterator(backup_dir, ec)) {
+            if (!de.is_regular_file(ec)) {
+                continue;
+            }
+            const fs::path rel = fs::relative(de.path(), backup_dir, ec);
+            if (!ec && !rel.empty()) {
+                if (std::find(backed_up.begin(), backed_up.end(), rel) == backed_up.end()) {
+                    backed_up.push_back(rel);
+                }
+            }
+        }
+        ec.clear();
+    }
+
+    for (auto it = placed_new.rbegin(); it != placed_new.rend(); ++it) {
+        const fs::path dst_p = target_dir / *it;
+        const DWORD attrs = GetFileAttributesW(dst_p.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+            SetFileAttributesW(dst_p.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+        }
+        DeleteFileW(dst_p.c_str());
+    }
+
+    bool all_restored = true;
+    for (auto it = backed_up.rbegin(); it != backed_up.rend(); ++it) {
+        const fs::path bak_p = backup_dir / *it;
+        const fs::path dst_p = target_dir / *it;
+        bool bak_exists = false;
+        DWORD attr_err = ERROR_SUCCESS;
+        if (!installer_file_exists_checked(bak_p, bak_exists, attr_err) || !bak_exists) {
+            continue;
+        }
+        if (!installer_move_file_with_retry(bak_p, dst_p) && !installer_copy_file_restore(bak_p, dst_p)) {
+            all_restored = false;
+        }
+    }
+
+    if (!all_restored) {
+        out_error = L"检测到上次未完成的安装备份无法自动恢复，已保留备份目录：" + backup_dir.wstring();
+        return false;
+    }
+
+    fs::remove_all(backup_dir, ec);
+    ec.clear();
+    fs::remove(journal_path, ec);
+    return true;
+}
+
 template <typename ProgressFn>
 bool extract_embedded_archive(const std::wstring &exe_path,
                               const fs::path &target_dir,
@@ -882,9 +1019,52 @@ bool extract_embedded_archive(const std::wstring &exe_path,
         return false;
     }
 
+    // 先解压并全量 CRC32 校验到同盘固定临时目录，再以带日志备份/回滚方式替换目标文件，避免中途失败或断电留下半套混用 DLL
+    if (!installer_recover_interrupted_swap(target_dir, out_error)) {
+        return false;
+    }
+    for (const fs::directory_entry &de : fs::directory_iterator(target_dir, ec)) {
+        ec.clear();
+        const std::wstring fname = de.path().filename().wstring();
+        if (fname.rfind(L".pf_stage_", 0) == 0) {
+            std::error_code rm_ec;
+            fs::remove_all(de.path(), rm_ec);
+        }
+    }
+    ec.clear();
+
+    const fs::path stage_dir = target_dir / L".pf_stage";
+    const fs::path backup_dir = target_dir / L".pf_backup";
+    const fs::path journal_path = target_dir / L".pf_swap_journal";
+    struct TempDirGuard {
+        fs::path stage;
+        fs::path backup;
+        fs::path journal;
+        bool keep_backup = false;
+        ~TempDirGuard()
+        {
+            std::error_code clean_ec;
+            if (!stage.empty()) fs::remove_all(stage, clean_ec);
+            if (!keep_backup) {
+                if (!backup.empty()) fs::remove_all(backup, clean_ec);
+                if (!journal.empty()) fs::remove(journal, clean_ec);
+            }
+        }
+    } temp_guard{stage_dir, backup_dir, journal_path, false};
+
+    fs::remove_all(stage_dir, ec);
+    fs::remove_all(backup_dir, ec);
+    fs::remove(journal_path, ec);
+    ec.clear();
+    fs::create_directories(stage_dir, ec);
+    if (ec) {
+        out_error = L"无法创建临时解压目录，请检查磁盘空间与目录权限。";
+        return false;
+    }
+
     for (const FileEntry &fe : index.files) {
         if (fe.file_size == 0) {
-            const fs::path dst = target_dir / fs::path(utf8_to_wide(fe.rel_path));
+            const fs::path dst = stage_dir / fs::path(utf8_to_wide(fe.rel_path));
             HANDLE hf = open_output_file_with_retry(dst);
             if (hf == INVALID_HANDLE_VALUE) {
                 out_error = L"无法创建文件：" + dst.filename().wstring();
@@ -932,7 +1112,7 @@ bool extract_embedded_archive(const std::wstring &exe_path,
             }
             const FileEntry &fe = index.files[file_idx];
             if (cur_out_file.h == INVALID_HANDLE_VALUE) {
-                const fs::path dst = target_dir / fs::path(utf8_to_wide(fe.rel_path));
+                const fs::path dst = stage_dir / fs::path(utf8_to_wide(fe.rel_path));
                 cur_out_file.h = open_output_file_with_retry(dst);
                 if (cur_out_file.h == INVALID_HANDLE_VALUE) {
                     out_error = L"写入文件失败（可能被其他程序占用）：" + dst.filename().wstring();
@@ -960,7 +1140,7 @@ bool extract_embedded_archive(const std::wstring &exe_path,
 
             if (index.total_uncompressed_bytes > 0) {
                 const int pct = std::clamp(
-                    static_cast<int>((total_written * 97u) / index.total_uncompressed_bytes), 1, 97);
+                    static_cast<int>((total_written * 94u) / index.total_uncompressed_bytes), 1, 94);
                 if (pct > last_reported_pct) {
                     last_reported_pct = pct;
                     on_progress(pct);
@@ -987,6 +1167,76 @@ bool extract_embedded_archive(const std::wstring &exe_path,
         return false;
     }
 
+    // 全部解压并校验完成后，再逐文件记录 journal、备份旧版并移入新版；任一文件失败则全量回滚，恢复失败时保留备份
+    std::ofstream journal_out(journal_path, std::ios::binary | std::ios::trunc);
+    if (!journal_out) {
+        out_error = L"无法创建替换日志文件，请检查目标目录权限与磁盘空间。";
+        return false;
+    }
+    std::vector<fs::path> backed_up;
+    std::vector<fs::path> placed_new;
+    bool swap_failed = false;
+    std::wstring swap_failed_file;
+    for (const FileEntry &fe : index.files) {
+        const fs::path rel_p(utf8_to_wide(fe.rel_path));
+        const fs::path src_p = stage_dir / rel_p;
+        const fs::path dst_p = target_dir / rel_p;
+        const fs::path bak_p = backup_dir / rel_p;
+        bool dst_exists = false;
+        DWORD attr_err = ERROR_SUCCESS;
+        if (!installer_file_exists_checked(dst_p, dst_exists, attr_err)) {
+            swap_failed = true;
+            swap_failed_file = rel_p.filename().wstring();
+            break;
+        }
+        if (dst_exists) {
+            journal_out << "B\t" << fe.rel_path << "\n";
+            journal_out.flush();
+            if (!installer_move_file_with_retry(dst_p, bak_p)) {
+                swap_failed = true;
+                swap_failed_file = rel_p.filename().wstring();
+                break;
+            }
+            backed_up.push_back(rel_p);
+        }
+        journal_out << "N\t" << fe.rel_path << "\n";
+        journal_out.flush();
+        if (!installer_move_file_with_retry(src_p, dst_p)) {
+            swap_failed = true;
+            swap_failed_file = rel_p.filename().wstring();
+            break;
+        }
+        placed_new.push_back(rel_p);
+    }
+    journal_out.close();
+
+    if (swap_failed) {
+        for (auto it = placed_new.rbegin(); it != placed_new.rend(); ++it) {
+            const fs::path dst_p = target_dir / *it;
+            const DWORD attrs = GetFileAttributesW(dst_p.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+                SetFileAttributesW(dst_p.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+            }
+            DeleteFileW(dst_p.c_str());
+        }
+        bool rollback_all_ok = true;
+        for (auto it = backed_up.rbegin(); it != backed_up.rend(); ++it) {
+            const fs::path bak_p = backup_dir / *it;
+            const fs::path dst_p = target_dir / *it;
+            if (!installer_move_file_with_retry(bak_p, dst_p) && !installer_copy_file_restore(bak_p, dst_p)) {
+                rollback_all_ok = false;
+            }
+        }
+        if (!rollback_all_ok) {
+            temp_guard.keep_backup = true;
+            out_error = L"替换文件失败且部分旧文件恢复失败（备份已保留在 " + backup_dir.wstring() + L"）："
+                + swap_failed_file;
+            return false;
+        }
+        out_error = L"替换文件失败（可能被其他程序占用，已自动回滚旧版）：" + swap_failed_file;
+        return false;
+    }
+
     prune_obsolete_manifest_files(target_dir, old_manifest_entries, index);
     write_install_manifest_file(target_dir, index);
     out_total_bytes = index.total_uncompressed_bytes;
@@ -1007,6 +1257,7 @@ struct InstallerCliOptions {
     bool verify_window = false;
     bool update_mode = false;
     bool relaunch = false;
+    bool no_ui = false;
 };
 
 enum class UiState {
@@ -1708,19 +1959,24 @@ private:
         }
 
         const WriteProbeResult probe = probe_directory_writable(target_path);
-        if (probe == WriteProbeResult::AccessDenied) {
-            if (!is_process_elevated()) {
-                if (relaunch_elevated_autoinstall(target_path.wstring(), close_running_confirmed_)) {
-                    return;
-                }
-                restore_ready_state_with_error(L"目标路径需要管理员权限，已取消授权或请更换安装目录。");
-                return;
-            }
-            restore_ready_state_with_error(L"目标目录拒绝写入，请更换其他安装路径。");
-            return;
-        }
         if (probe == WriteProbeResult::InvalidPath) {
             restore_ready_state_with_error(L"安装路径无效或磁盘不存在，请重新选择安装路径。");
+            return;
+        }
+        // 正式安装（非 --no-registry 沙盒测试）默认自动安装并启动 PlayfastService，需要管理员权限。
+        const bool need_service_elevation = !no_registry_;
+        if (!is_process_elevated() && (probe == WriteProbeResult::AccessDenied || need_service_elevation)) {
+            if (relaunch_elevated_autoinstall(target_path.wstring(), close_running_confirmed_)) {
+                return;
+            }
+            restore_ready_state_with_error(
+                probe == WriteProbeResult::AccessDenied
+                    ? L"安装到目标路径及启用系统后台服务需要管理员权限，已取消授权。"
+                    : L"安装并启用 PlayfastService 系统后台服务需要管理员权限，已取消授权。");
+            return;
+        }
+        if (probe == WriteProbeResult::AccessDenied) {
+            restore_ready_state_with_error(L"目标目录拒绝写入，请更换其他安装路径。");
             return;
         }
 
@@ -2685,6 +2941,20 @@ void schedule_directory_cleanup_after_exit(const fs::path &cleanup_dir, const fs
     }
 }
 
+void start_playfast_service_best_effort()
+{
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm == nullptr) {
+        return;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kWindowsServiceName, SERVICE_START);
+    if (svc != nullptr) {
+        StartServiceW(svc, 0, nullptr);
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
 int run_silent_install(const InstallerCliOptions &opts)
 {
     wchar_t temp_dir[MAX_PATH + 1]{};
@@ -2697,9 +2967,37 @@ int run_silent_install(const InstallerCliOptions &opts)
 
     const fs::path dst =
         fs::path(opts.custom_dir.empty() ? resolve_default_install_dir() : opts.custom_dir).lexically_normal();
+    const bool service_was_running = opts.update_mode && is_playfast_service_running();
     std::wstring err;
     uint64_t total_bytes = 0;
     if (!extract_embedded_archive(current_executable_path(), dst, opts.watch_process_name, [](int) {}, total_bytes, err)) {
+        std::error_code ec;
+        const bool existing_exe = fs::is_regular_file(dst / L"playfast.exe", ec);
+        if (opts.update_mode) {
+            if (existing_exe && service_was_running && is_process_elevated()) {
+                start_playfast_service_best_effort();
+            }
+            if (opts.relaunch) {
+                if (existing_exe) {
+                    std::wstring relaunch_args;
+                    if (!opts.cleanup_dir.empty()) {
+                        relaunch_args = L"--cleanup-update-dir " + quote_cli_arg(opts.cleanup_dir)
+                            + L" --cleanup-wait-pid " + std::to_wstring(GetCurrentProcessId());
+                    }
+                    launch_app_as_desktop_user(dst / L"playfast.exe", relaunch_args, dst);
+                }
+                if (!opts.no_ui) {
+                    const std::wstring reason = err.empty()
+                        ? L"无法完成文件替换，请确认目标目录未被占用且磁盘空间充足。"
+                        : err;
+                    const std::wstring msg = L"Playfast 自动更新失败：" + reason
+                        + (existing_exe
+                               ? L"\n\n已尝试重新启动原版 Playfast；请稍后重试或手动下载安装包覆盖安装。"
+                               : L"\n\n请稍后重试或手动下载安装包覆盖安装。");
+                    MessageBoxW(nullptr, msg.c_str(), L"Playfast 更新失败", MB_OK | MB_ICONERROR | MB_TOPMOST);
+                }
+            }
+        }
         if (!opts.cleanup_dir.empty()) {
             schedule_directory_cleanup_after_exit(fs::path(opts.cleanup_dir), dst);
         }
@@ -2755,6 +3053,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
                 opts.update_mode = true;
             } else if (arg == L"--relaunch") {
                 opts.relaunch = true;
+            } else if (arg == L"--no-ui") {
+                opts.no_ui = true;
             } else if (arg == L"--dir" && i + 1 < argc) {
                 opts.custom_dir = trim_path_input(argv[++i]);
             } else if (arg == L"--cleanup-dir" && i + 1 < argc) {

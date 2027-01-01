@@ -2,13 +2,51 @@ package com.playfast.android.data
 
 import android.content.Context
 import com.playfast.android.nativebridge.PlayfastClientNative
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class AgentProviderChannelItem(
+    val id: String = "ch_default",
+    val name: String = "默认渠道",
+    val dialect: String = "deepseek", // deepseek | openai_realtime | gemini_live
+    val baseUrl: String = "",
+    val models: List<String> = emptyList(),
+    val encryptedApiKey: String = "",
+    val enabled: Boolean = true,
+) {
+    val hasApiKey: Boolean get() = encryptedApiKey.isNotEmpty()
+    val isRealtime: Boolean get() = dialect == "openai_realtime" || dialect == "gemini_live"
+}
+
+data class AgentModelPoolOption(
+    val key: String,
+    val mode: String = "custom",
+    val providerId: String,
+    val providerName: String,
+    val dialect: String,
+    val badge: String,
+    val model: String,
+    val label: String,
+    val isRealtime: Boolean,
+)
 
 data class AgentSettings(
-    val dialect: String = "deepseek", // deepseek | openai_realtime | gemini_live
+    val dialect: String = "deepseek", // deepseek | openai_realtime | gemini_live (mirrored from active Fast Brain)
     val url: String = "",
     val model: String = "",
     val encryptedApiKey: String = "",
+    val channels: List<AgentProviderChannelItem> = emptyList(),
+    val fastProviderId: String = "",
+    val fastModel: String = "",
+    val slowMode: String = "follow_fast", // follow_fast | custom
+    val slowProviderId: String = "",
+    val slowModel: String = "",
+    val slowReasoningEffort: String = "low", // low | medium | high | disabled
+    val playbookEnabled: Boolean = true,
     val asrMode: String = "local", // local | http
     val asrProfile: String = "sensevoice-small", // sensevoice-small | paraformer-zh | whisper-small
     val asrEndpoint: String = "",
@@ -26,10 +64,90 @@ data class AgentSettings(
     val clickHoldMs: Int = 45,
     val remoteEscStop: Boolean = false,
 ) {
-    val hasApiKey: Boolean get() = encryptedApiKey.isNotEmpty()
+    val hasApiKey: Boolean
+        get() = encryptedApiKey.isNotEmpty() || channels.any { it.id == fastProviderId && it.hasApiKey }
     val hasAsrApiKey: Boolean get() = encryptedAsrApiKey.isNotEmpty()
-    val isConfigured: Boolean get() = hasApiKey || url.isNotBlank()
+    val fastIsRealtime: Boolean get() = dialect == "openai_realtime" || dialect == "gemini_live"
+    val isConfigured: Boolean
+        get() = hasApiKey || url.isNotBlank() || channels.any { it.enabled && (it.hasApiKey || it.baseUrl.isNotBlank()) }
+
+    fun fastModelPool(): List<AgentModelPoolOption> = buildList {
+        for (ch in channels) {
+            if (!ch.enabled) continue
+            val badge = when (ch.dialect) {
+                "openai_realtime" -> "Realtime"
+                "gemini_live" -> "Live"
+                else -> "VLM"
+            }
+            val modelsList = if (ch.models.isEmpty() && ch.isRealtime) {
+                val pm = if (ch.dialect == "gemini_live") "gemini-2.0-flash-live-001" else "gpt-4o-realtime-preview"
+                listOf(pm)
+            } else {
+                ch.models
+            }
+            for (m in modelsList) {
+                if (m.isBlank()) continue
+                add(
+                    AgentModelPoolOption(
+                        key = "${ch.id}/$m",
+                        mode = "custom",
+                        providerId = ch.id,
+                        providerName = ch.name,
+                        dialect = ch.dialect,
+                        badge = badge,
+                        model = m,
+                        label = "${ch.name} / $m",
+                        isRealtime = ch.isRealtime,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun slowModelPool(): List<AgentModelPoolOption> = buildList {
+        add(
+            AgentModelPoolOption(
+                key = "follow_fast",
+                mode = "follow_fast",
+                providerId = "",
+                providerName = "",
+                dialect = "deepseek",
+                badge = "VLM",
+                model = "",
+                label = "跟随快脑（同模型共享缓存）",
+                isRealtime = false,
+            ),
+        )
+        for (ch in channels) {
+            if (!ch.enabled || ch.isRealtime) continue
+            for (m in ch.models) {
+                if (m.isBlank()) continue
+                add(
+                    AgentModelPoolOption(
+                        key = "${ch.id}/$m",
+                        mode = "custom",
+                        providerId = ch.id,
+                        providerName = ch.name,
+                        dialect = ch.dialect,
+                        badge = "VLM",
+                        model = m,
+                        label = "${ch.name} / $m",
+                        isRealtime = false,
+                    ),
+                )
+            }
+        }
+    }
 }
+
+data class NormalizedBrainResolution(
+    val settings: AgentSettings,
+    val fastEncryptedApiKey: String,
+    val fastIsRealtime: Boolean,
+    val slowEnabled: Boolean,
+    val slowEncryptedApiKey: String,
+    val slowInheritKey: Boolean,
+)
 
 /**
  * Thin Kotlin wrapper backed by C++20 playfast::client_common (via PlayfastClientNative JNI).
@@ -57,6 +175,30 @@ object AgentSettingsLogic {
         PlayfastClientNative.fromUtf8Bytes(
             PlayfastClientNative.normalizeDialect(PlayfastClientNative.utf8Bytes(raw)),
         )
+
+    fun normalizeSlowReasoningEffort(raw: String): String =
+        PlayfastClientNative.fromUtf8Bytes(
+            PlayfastClientNative.normalizeSlowReasoningEffort(PlayfastClientNative.utf8Bytes(raw)),
+        )
+
+    fun buildOpenAiModelsUrl(baseUrl: String): String =
+        PlayfastClientNative.fromUtf8Bytes(
+            PlayfastClientNative.buildOpenAiModelsUrl(PlayfastClientNative.utf8Bytes(baseUrl)),
+        )
+
+    fun isInsecurePublicCleartextEndpoint(endpointUrl: String, hasApiKey: Boolean): Boolean =
+        PlayfastClientNative.isInsecurePublicCleartextEndpoint(
+            PlayfastClientNative.utf8Bytes(endpointUrl),
+            hasApiKey,
+        )
+
+    fun parseOpenAiModelsResponse(bodyJson: String): List<String> {
+        val raw = PlayfastClientNative.fromUtf8Bytes(
+            PlayfastClientNative.parseOpenAiModelsResponseJson(PlayfastClientNative.utf8Bytes(bodyJson)),
+        )
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
+    }
 
     fun normalizeAsrMode(raw: String): String =
         PlayfastClientNative.fromUtf8Bytes(
@@ -93,20 +235,117 @@ object AgentSettingsLogic {
         return PlayfastClientNative.fromUtf8Bytes(pair[0]) to PlayfastClientNative.fromUtf8Bytes(pair[1])
     }
 
+    fun channelsToJsonArray(channels: List<AgentProviderChannelItem>): JSONArray {
+        val arr = JSONArray()
+        for (ch in channels) {
+            val mArr = JSONArray()
+            ch.models.forEach { mArr.put(it) }
+            arr.put(
+                JSONObject()
+                    .put("id", ch.id)
+                    .put("name", ch.name)
+                    .put("dialect", ch.dialect)
+                    .put("baseUrl", ch.baseUrl)
+                    .put("models", mArr)
+                    .put("encryptedApiKey", ch.encryptedApiKey)
+                    .put("enabled", ch.enabled),
+            )
+        }
+        return arr
+    }
+
+    fun channelsFromJsonArray(arr: JSONArray?): List<AgentProviderChannelItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val mArr = o.optJSONArray("models") ?: JSONArray()
+                val models = List(mArr.length()) { mArr.optString(it) }.filter { it.isNotEmpty() }
+                add(
+                    AgentProviderChannelItem(
+                        id = o.optString("id", "ch_${i + 1}"),
+                        name = o.optString("name", "默认渠道"),
+                        dialect = o.optString("dialect", DIALECT_HTTP_VLM),
+                        baseUrl = o.optString("baseUrl"),
+                        models = models,
+                        encryptedApiKey = o.optString("encryptedApiKey"),
+                        enabled = o.optBoolean("enabled", true),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun normalizeAndResolve(raw: AgentSettings): NormalizedBrainResolution {
+        val env = JSONObject()
+            .put("dialect", raw.dialect)
+            .put("url", raw.url)
+            .put("model", raw.model)
+            .put("legacyEncryptedApiKey", raw.encryptedApiKey)
+            .put("channels", channelsToJsonArray(raw.channels))
+            .put("fastProviderId", raw.fastProviderId)
+            .put("fastModel", raw.fastModel)
+            .put("slowMode", raw.slowMode)
+            .put("slowProviderId", raw.slowProviderId)
+            .put("slowModel", raw.slowModel)
+            .put("slowReasoningEffort", raw.slowReasoningEffort)
+            .put("playbookEnabled", raw.playbookEnabled)
+        val outJson = PlayfastClientNative.fromUtf8Bytes(
+            PlayfastClientNative.normalizeAgentSettingsJson(PlayfastClientNative.utf8Bytes(env.toString())),
+        )
+        val o = JSONObject(outJson)
+        val normChannels = channelsFromJsonArray(o.optJSONArray("channels"))
+        val fastEnc = o.optString("fastEncryptedApiKey")
+        val normalized = raw.copy(
+            dialect = o.optString("dialect", raw.dialect),
+            url = o.optString("url", raw.url),
+            model = o.optString("model", raw.model),
+            encryptedApiKey = fastEnc,
+            channels = normChannels,
+            fastProviderId = o.optString("fastProviderId"),
+            fastModel = o.optString("fastModel"),
+            slowMode = o.optString("slowMode", "follow_fast"),
+            slowProviderId = o.optString("slowProviderId"),
+            slowModel = o.optString("slowModel"),
+            slowReasoningEffort = o.optString("slowReasoningEffort", "low"),
+            playbookEnabled = o.optBoolean("playbookEnabled", true),
+        )
+        return NormalizedBrainResolution(
+            settings = normalized,
+            fastEncryptedApiKey = fastEnc,
+            fastIsRealtime = o.optBoolean("fastIsRealtime", false),
+            slowEnabled = o.optBoolean("slowEnabled", false),
+            slowEncryptedApiKey = o.optString("slowEncryptedApiKey"),
+            slowInheritKey = o.optBoolean("slowInheritKey", true),
+        )
+    }
+
     fun buildRemoteConfigPayload(
         settings: AgentSettings,
         plainApiKey: String,
         plainAsrApiKey: String,
         includeSecrets: Boolean = true,
+        plainSlowApiKey: String = "",
     ): JSONObject {
-        val keyBytes = PlayfastClientNative.utf8Bytes(plainApiKey)
+        val fastKeyBytes = PlayfastClientNative.utf8Bytes(plainApiKey)
+        val slowKeyBytes = PlayfastClientNative.utf8Bytes(plainSlowApiKey)
         val asrKeyBytes = PlayfastClientNative.utf8Bytes(plainAsrApiKey)
+        val chJsonBytes = PlayfastClientNative.utf8Bytes(channelsToJsonArray(settings.channels).toString())
         return try {
-            val out = PlayfastClientNative.buildRemoteConfigPayloadJson(
+            val out = PlayfastClientNative.buildRemoteConfigPayloadV2Json(
                 dialect = PlayfastClientNative.utf8Bytes(settings.dialect),
                 url = PlayfastClientNative.utf8Bytes(settings.url),
                 model = PlayfastClientNative.utf8Bytes(settings.model),
-                plainApiKey = keyBytes,
+                channelsJson = chJsonBytes,
+                fastProviderId = PlayfastClientNative.utf8Bytes(settings.fastProviderId),
+                fastModel = PlayfastClientNative.utf8Bytes(settings.fastModel),
+                slowMode = PlayfastClientNative.utf8Bytes(settings.slowMode),
+                slowProviderId = PlayfastClientNative.utf8Bytes(settings.slowProviderId),
+                slowModel = PlayfastClientNative.utf8Bytes(settings.slowModel),
+                slowReasoningEffort = PlayfastClientNative.utf8Bytes(settings.slowReasoningEffort),
+                playbookEnabled = settings.playbookEnabled,
+                plainFastApiKey = fastKeyBytes,
+                plainSlowApiKey = slowKeyBytes,
                 asrMode = PlayfastClientNative.utf8Bytes(settings.asrMode),
                 asrProfile = PlayfastClientNative.utf8Bytes(settings.asrProfile),
                 asrEndpoint = PlayfastClientNative.utf8Bytes(settings.asrEndpoint),
@@ -129,8 +368,69 @@ object AgentSettingsLogic {
             out.fill(0)
             JSONObject(str)
         } finally {
-            keyBytes.fill(0)
+            fastKeyBytes.fill(0)
+            slowKeyBytes.fill(0)
             asrKeyBytes.fill(0)
+        }
+    }
+
+    internal const val MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
+
+    internal fun isGoogleApiHost(urlStr: String): Boolean {
+        val host = runCatching { URL(urlStr).host.lowercase() }.getOrDefault("")
+        return host == "googleapis.com" || host.endsWith(".googleapis.com")
+    }
+
+    internal fun readStreamBoundedUtf8(stream: InputStream, maxBytes: Int = MAX_MODELS_RESPONSE_BYTES): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                error("模型列表响应体超过 ${maxBytes / (1024 * 1024)} MB 上限")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    fun fetchProviderModelsBlocking(baseUrl: String, plainApiKey: String): Result<List<String>> = runCatching {
+        val cleanKey = cleanAsciiField(plainApiKey)
+        require(!isInsecurePublicCleartextEndpoint(baseUrl, cleanKey.isNotEmpty())) {
+            "安全拦截：公网接口携带 API 密钥时须使用 HTTPS（仅本机或局域网支持明文 HTTP）"
+        }
+        val modelsUrl = buildOpenAiModelsUrl(baseUrl)
+        require(modelsUrl.isNotEmpty()) { "请先填写有效的 HTTP(S) 接口地址" }
+        val conn = (URL(modelsUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8000
+            readTimeout = 12000
+            setRequestProperty("Accept", "application/json")
+            if (cleanKey.isNotEmpty()) {
+                setRequestProperty("Authorization", "Bearer $cleanKey")
+                if (isGoogleApiHost(modelsUrl)) {
+                    setRequestProperty("x-goog-api-key", cleanKey)
+                }
+            }
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                error("拉取失败 (HTTP $code)")
+            }
+            val declaredLen = conn.contentLengthLong
+            if (declaredLen > MAX_MODELS_RESPONSE_BYTES.toLong()) {
+                error("模型列表响应体超过 ${MAX_MODELS_RESPONSE_BYTES / (1024 * 1024)} MB 上限")
+            }
+            val body = conn.inputStream?.use { readStreamBoundedUtf8(it, MAX_MODELS_RESPONSE_BYTES) }.orEmpty()
+            val models = parseOpenAiModelsResponse(body)
+            require(models.isNotEmpty()) { "接口返回为空，请手动添加模型 ID" }
+            models
+        } finally {
+            conn.disconnect()
         }
     }
 }
@@ -138,33 +438,56 @@ object AgentSettingsLogic {
 class AgentSettingsRepository(context: Context) {
     private val prefs = context.getSharedPreferences("playfast_agent_prefs", Context.MODE_PRIVATE)
 
-    fun load(): AgentSettings = AgentSettings(
-        dialect = AgentSettingsLogic.normalizeDialect(prefs.getString("dialect", AgentSettingsLogic.DIALECT_HTTP_VLM) ?: ""),
-        url = AgentSettingsLogic.cleanAsciiField(prefs.getString("url", "") ?: ""),
-        model = AgentSettingsLogic.cleanAsciiField(prefs.getString("model", "") ?: ""),
-        encryptedApiKey = prefs.getString("api_key_enc", "") ?: "",
-        asrMode = AgentSettingsLogic.normalizeAsrMode(prefs.getString("asr_mode", AgentSettingsLogic.ASR_MODE_LOCAL) ?: ""),
-        asrProfile = AgentSettingsLogic.normalizeAsrProfile(prefs.getString("asr_profile", "sensevoice-small") ?: ""),
-        asrEndpoint = AgentSettingsLogic.cleanAsciiField(prefs.getString("asr_endpoint", "") ?: ""),
-        asrModel = AgentSettingsLogic.cleanAsciiField(prefs.getString("asr_model", "") ?: ""),
-        encryptedAsrApiKey = prefs.getString("asr_api_key_enc", "") ?: "",
-        captureMaxEdge = prefs.getInt("capture_max_edge", 1280)
-            .coerceIn(AgentSettingsLogic.MIN_CAPTURE_EDGE, AgentSettingsLogic.MAX_CAPTURE_EDGE),
-        captureJpegQuality = prefs.getInt("capture_jpeg_quality", 58)
-            .coerceIn(AgentSettingsLogic.MIN_JPEG_QUALITY, AgentSettingsLogic.MAX_JPEG_QUALITY),
-        deviceTarget = if (prefs.getString("device_target", "windows") == "android") "android" else "windows",
-        displayTarget = (prefs.getString("display_target", "auto") ?: "auto").trim().ifEmpty { "auto" },
-        virtualCursor = prefs.getBoolean("virtual_cursor", true),
-        routeRepliesToCaptions = prefs.getBoolean("route_replies_to_captions", true),
-        ttsEnabled = prefs.getBoolean("tts_enabled", false),
-        maxStepsPerTask = prefs.getInt("max_steps_per_task", 160)
-            .coerceIn(AgentSettingsLogic.MIN_MAX_STEPS, AgentSettingsLogic.MAX_MAX_STEPS),
-        clickHoverMs = prefs.getInt("click_hover_ms", 30)
-            .coerceIn(AgentSettingsLogic.MIN_CLICK_MS, AgentSettingsLogic.MAX_CLICK_MS),
-        clickHoldMs = prefs.getInt("click_hold_ms", 45)
-            .coerceIn(AgentSettingsLogic.MIN_CLICK_MS, AgentSettingsLogic.MAX_CLICK_MS),
-        remoteEscStop = prefs.getBoolean("remote_esc_stop", false),
-    )
+    fun load(): AgentSettings {
+        val rawChannels = runCatching {
+            JSONArray(prefs.getString("channels_json", "[]") ?: "[]")
+        }.getOrNull()
+        val raw = AgentSettings(
+            dialect = AgentSettingsLogic.normalizeDialect(prefs.getString("dialect", AgentSettingsLogic.DIALECT_HTTP_VLM) ?: ""),
+            url = AgentSettingsLogic.cleanAsciiField(prefs.getString("url", "") ?: ""),
+            model = AgentSettingsLogic.cleanAsciiField(prefs.getString("model", "") ?: ""),
+            encryptedApiKey = prefs.getString("api_key_enc", "") ?: "",
+            channels = AgentSettingsLogic.channelsFromJsonArray(rawChannels),
+            fastProviderId = prefs.getString("fast_provider_id", "") ?: "",
+            fastModel = AgentSettingsLogic.cleanAsciiField(prefs.getString("fast_model", "") ?: ""),
+            slowMode = prefs.getString("slow_mode", "follow_fast") ?: "follow_fast",
+            slowProviderId = prefs.getString("slow_provider_id", "") ?: "",
+            slowModel = AgentSettingsLogic.cleanAsciiField(prefs.getString("slow_model", "") ?: ""),
+            slowReasoningEffort = AgentSettingsLogic.normalizeSlowReasoningEffort(
+                prefs.getString("slow_reasoning_effort", "low") ?: "low",
+            ),
+            playbookEnabled = prefs.getBoolean("playbook_enabled", true),
+            asrMode = AgentSettingsLogic.normalizeAsrMode(prefs.getString("asr_mode", AgentSettingsLogic.ASR_MODE_LOCAL) ?: ""),
+            asrProfile = AgentSettingsLogic.normalizeAsrProfile(prefs.getString("asr_profile", "sensevoice-small") ?: ""),
+            asrEndpoint = AgentSettingsLogic.cleanAsciiField(prefs.getString("asr_endpoint", "") ?: ""),
+            asrModel = AgentSettingsLogic.cleanAsciiField(prefs.getString("asr_model", "") ?: ""),
+            encryptedAsrApiKey = prefs.getString("asr_api_key_enc", "") ?: "",
+            captureMaxEdge = prefs.getInt("capture_max_edge", 1280)
+                .coerceIn(AgentSettingsLogic.MIN_CAPTURE_EDGE, AgentSettingsLogic.MAX_CAPTURE_EDGE),
+            captureJpegQuality = prefs.getInt("capture_jpeg_quality", 58)
+                .coerceIn(AgentSettingsLogic.MIN_JPEG_QUALITY, AgentSettingsLogic.MAX_JPEG_QUALITY),
+            deviceTarget = if (prefs.getString("device_target", "windows") == "android") "android" else "windows",
+            displayTarget = (prefs.getString("display_target", "auto") ?: "auto").trim().ifEmpty { "auto" },
+            virtualCursor = prefs.getBoolean("virtual_cursor", true),
+            routeRepliesToCaptions = prefs.getBoolean("route_replies_to_captions", true),
+            ttsEnabled = prefs.getBoolean("tts_enabled", false),
+            maxStepsPerTask = prefs.getInt("max_steps_per_task", 160)
+                .coerceIn(AgentSettingsLogic.MIN_MAX_STEPS, AgentSettingsLogic.MAX_MAX_STEPS),
+            clickHoverMs = prefs.getInt("click_hover_ms", 30)
+                .coerceIn(AgentSettingsLogic.MIN_CLICK_MS, AgentSettingsLogic.MAX_CLICK_MS),
+            clickHoldMs = prefs.getInt("click_hold_ms", 45)
+                .coerceIn(AgentSettingsLogic.MIN_CLICK_MS, AgentSettingsLogic.MAX_CLICK_MS),
+            remoteEscStop = prefs.getBoolean("remote_esc_stop", false),
+        )
+        return AgentSettingsLogic.normalizeAndResolve(raw).settings
+    }
+
+    fun decryptChannelApiKey(channelId: String): String {
+        val snap = load()
+        val enc = snap.channels.firstOrNull { it.id == channelId }?.encryptedApiKey.orEmpty()
+            .ifEmpty { if (channelId.isEmpty()) snap.encryptedApiKey else "" }
+        return if (enc.isNotEmpty()) KeystoreCrypto.decrypt(enc) else ""
+    }
 
     fun save(
         dialect: String,
@@ -189,8 +512,35 @@ class AgentSettingsRepository(context: Context) {
         clickHoverMs: Int = load().clickHoverMs,
         clickHoldMs: Int = load().clickHoldMs,
         remoteEscStop: Boolean = load().remoteEscStop,
+        channels: List<AgentProviderChannelItem>? = null,
+        channelPlainKeys: Map<String, String> = emptyMap(),
+        channelClearKeys: Set<String> = emptySet(),
+        fastProviderId: String? = null,
+        fastModel: String? = null,
+        slowMode: String? = null,
+        slowProviderId: String? = null,
+        slowModel: String? = null,
+        slowReasoningEffort: String? = null,
+        playbookEnabled: Boolean? = null,
     ): AgentSettings {
         val current = load()
+        val existingById = current.channels.associateBy { it.id }
+
+        val updatedChannels = if (channels != null) {
+            channels.map { draft ->
+                val cleanNewKey = AgentSettingsLogic.cleanAsciiField(channelPlainKeys[draft.id].orEmpty())
+                val enc = when {
+                    draft.id in channelClearKeys -> ""
+                    cleanNewKey.isNotEmpty() -> KeystoreCrypto.encrypt(cleanNewKey)
+                    draft.encryptedApiKey.isNotEmpty() -> draft.encryptedApiKey
+                    else -> existingById[draft.id]?.encryptedApiKey.orEmpty()
+                }
+                draft.copy(encryptedApiKey = enc)
+            }
+        } else {
+            current.channels
+        }
+
         val cleanKey = AgentSettingsLogic.cleanAsciiField(plainApiKey)
         val encKey = when {
             clearApiKey -> ""
@@ -204,11 +554,35 @@ class AgentSettingsRepository(context: Context) {
             else -> current.encryptedAsrApiKey
         }
 
+        val candidate = current.copy(
+            dialect = AgentSettingsLogic.normalizeDialect(dialect),
+            url = AgentSettingsLogic.cleanAsciiField(url),
+            model = AgentSettingsLogic.cleanAsciiField(model),
+            encryptedApiKey = encKey,
+            channels = updatedChannels,
+            fastProviderId = fastProviderId ?: current.fastProviderId,
+            fastModel = fastModel ?: current.fastModel,
+            slowMode = slowMode ?: current.slowMode,
+            slowProviderId = slowProviderId ?: current.slowProviderId,
+            slowModel = slowModel ?: current.slowModel,
+            slowReasoningEffort = slowReasoningEffort ?: current.slowReasoningEffort,
+            playbookEnabled = playbookEnabled ?: current.playbookEnabled,
+        )
+        val resolved = AgentSettingsLogic.normalizeAndResolve(candidate).settings
+
         prefs.edit()
-            .putString("dialect", AgentSettingsLogic.normalizeDialect(dialect))
-            .putString("url", AgentSettingsLogic.cleanAsciiField(url))
-            .putString("model", AgentSettingsLogic.cleanAsciiField(model))
-            .putString("api_key_enc", encKey)
+            .putString("dialect", resolved.dialect)
+            .putString("url", resolved.url)
+            .putString("model", resolved.model)
+            .putString("api_key_enc", resolved.encryptedApiKey)
+            .putString("channels_json", AgentSettingsLogic.channelsToJsonArray(resolved.channels).toString())
+            .putString("fast_provider_id", resolved.fastProviderId)
+            .putString("fast_model", resolved.fastModel)
+            .putString("slow_mode", resolved.slowMode)
+            .putString("slow_provider_id", resolved.slowProviderId)
+            .putString("slow_model", resolved.slowModel)
+            .putString("slow_reasoning_effort", resolved.slowReasoningEffort)
+            .putBoolean("playbook_enabled", resolved.playbookEnabled)
             .putString("asr_mode", AgentSettingsLogic.normalizeAsrMode(asrMode))
             .putString("asr_profile", AgentSettingsLogic.normalizeAsrProfile(asrProfile))
             .putString("asr_endpoint", AgentSettingsLogic.cleanAsciiField(asrEndpoint))
@@ -249,22 +623,35 @@ class AgentSettingsRepository(context: Context) {
         routeRepliesToCaptions: Boolean? = null,
         ttsEnabled: Boolean? = null,
         displayTarget: String? = null,
+        playbookEnabled: Boolean? = null,
     ): AgentSettings {
         val editor = prefs.edit()
         if (virtualCursor != null) editor.putBoolean("virtual_cursor", virtualCursor)
         if (routeRepliesToCaptions != null) editor.putBoolean("route_replies_to_captions", routeRepliesToCaptions)
         if (ttsEnabled != null) editor.putBoolean("tts_enabled", ttsEnabled)
         if (displayTarget != null) editor.putString("display_target", displayTarget.trim().ifEmpty { "auto" })
+        if (playbookEnabled != null) editor.putBoolean("playbook_enabled", playbookEnabled)
         editor.apply()
         return load()
     }
 
     fun buildHydratedPayload(snapshot: AgentSettings = load()): JSONObject {
-        val plainKey = if (snapshot.hasApiKey) KeystoreCrypto.decrypt(snapshot.encryptedApiKey) else ""
+        val res = AgentSettingsLogic.normalizeAndResolve(snapshot)
+        val plainFastKey = if (res.fastEncryptedApiKey.isNotEmpty()) {
+            KeystoreCrypto.decrypt(res.fastEncryptedApiKey)
+        } else {
+            ""
+        }
+        val plainSlowKey = if (res.slowEnabled && !res.slowInheritKey && res.slowEncryptedApiKey.isNotEmpty()) {
+            KeystoreCrypto.decrypt(res.slowEncryptedApiKey)
+        } else {
+            ""
+        }
         val plainAsrKey = if (snapshot.hasAsrApiKey) KeystoreCrypto.decrypt(snapshot.encryptedAsrApiKey) else ""
         return AgentSettingsLogic.buildRemoteConfigPayload(
-            settings = snapshot,
-            plainApiKey = plainKey,
+            settings = res.settings,
+            plainApiKey = plainFastKey,
+            plainSlowApiKey = plainSlowKey,
             plainAsrApiKey = plainAsrKey,
             includeSecrets = true,
         )

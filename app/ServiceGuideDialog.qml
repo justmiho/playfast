@@ -146,7 +146,7 @@ FocusScope {
 
                     Text {
                         Layout.fillWidth: true
-                        text: qsTr("• 解决 WeGame、任务管理器、安装程序及 UAC 弹窗的 Windows UIPI 拦截（含 AI 助手操作）")
+                        text: qsTr("• 支持管理员权限窗口（任务管理器/WeGame/安装程序）、UAC 弹窗及系统锁屏远程自动解锁")
                         color: dialog.ink
                         font.pixelSize: 13
                         lineHeight: 1.35
@@ -164,7 +164,7 @@ FocusScope {
 
                     Text {
                         Layout.fillWidth: true
-                        text: qsTr("• 保留当前控制码与配对码；选择“暂不启用”后续不再弹窗，随时可在「设置」中开启")
+                        text: qsTr("• 保留当前控制码与配对码；选择“暂不启用”后续不再弹窗，随时可在「设置 → 系统服务」中一键开启")
                         color: dialog.muted
                         font.pixelSize: 12
                         lineHeight: 1.35

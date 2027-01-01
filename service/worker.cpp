@@ -6,6 +6,11 @@
 #include "service_config.h"
 #include "service_ipc.h"
 
+#if defined(PF_SERVICE_LOCAL_AGENT)
+#  include "agent_tunnel.h"
+#  include "miniskydive_host_win.h"
+#endif
+
 #ifndef NOMINMAX
 #  define NOMINMAX
 #endif
@@ -13,7 +18,9 @@
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <sddl.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -23,9 +30,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #if defined(PF_SERVICE_WORKER_BUILDING)
 #  define PF_SERVICE_WORKER_API __declspec(dllexport)
@@ -167,6 +178,318 @@ struct WorkerCommand {
     std::string error;
     ServiceStatusSnapshot reply_snapshot{};
 };
+
+#if defined(PF_SERVICE_LOCAL_AGENT)
+// 为本机交互式桌面 UI 提供独立的 MiniSkydive 本地二进制管道通道（\\.\pipe\playfast_local_agent_v1）：
+//   - 仅接受本机交互登录用户（PIPE_REJECT_REMOTE_CLIENTS + SY/BA/IU DACL）；
+//   - 由 MiniSkydiveHostProcess 以 WTSQueryUserToken 降权拉起 Python（严禁以 SYSTEM 跑 Python）；
+//   - 开启 set_protect_playfast_self(true)，在 SYSTEM SendInput 代理与 Python 执行器双端硬拦截 Playfast 自身窗口。
+class LocalAgentPipeServer {
+public:
+    LocalAgentPipeServer() = default;
+    ~LocalAgentPipeServer() { stop(); }
+
+    void start(bool restricted_dacl)
+    {
+        if (thread_.joinable()) {
+            return;
+        }
+        restricted_dacl_ = restricted_dacl;
+        stop_requested_.store(false, std::memory_order_release);
+        stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (stop_event_ == nullptr) {
+            return;
+        }
+        thread_ = std::thread([this] { run(); });
+    }
+
+    void stop()
+    {
+        stop_requested_.store(true, std::memory_order_release);
+        if (stop_event_ != nullptr) {
+            SetEvent(stop_event_);
+        }
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (stop_event_ != nullptr) {
+            CloseHandle(stop_event_);
+            stop_event_ = nullptr;
+        }
+    }
+
+private:
+    static bool overlapped_read_exact(HANDLE pipe, HANDLE stop_ev, HANDLE abort_ev, HANDLE io_ev, uint8_t *buf, size_t len)
+    {
+        size_t offset = 0;
+        while (offset < len) {
+            if (WaitForSingleObject(stop_ev, 0) == WAIT_OBJECT_0 || WaitForSingleObject(abort_ev, 0) == WAIT_OBJECT_0) {
+                return false;
+            }
+            ResetEvent(io_ev);
+            OVERLAPPED ov{};
+            ov.hEvent = io_ev;
+            DWORD got = 0;
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 65536));
+            if (ReadFile(pipe, buf + offset, chunk, &got, &ov) != FALSE) {
+                if (got == 0) return false;
+                offset += got;
+                continue;
+            }
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                return false;
+            }
+            HANDLE waits[3] = {stop_ev, abort_ev, io_ev};
+            const DWORD w = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+            if (w != WAIT_OBJECT_0 + 2) {
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                return false;
+            }
+            if (GetOverlappedResult(pipe, &ov, &got, FALSE) == FALSE || got == 0) {
+                return false;
+            }
+            offset += got;
+        }
+        return true;
+    }
+
+    static bool overlapped_write_all(HANDLE pipe, HANDLE stop_ev, HANDLE abort_ev, HANDLE io_ev, const uint8_t *data, size_t len)
+    {
+        size_t offset = 0;
+        while (offset < len) {
+            if (WaitForSingleObject(stop_ev, 0) == WAIT_OBJECT_0 || WaitForSingleObject(abort_ev, 0) == WAIT_OBJECT_0) {
+                return false;
+            }
+            ResetEvent(io_ev);
+            OVERLAPPED ov{};
+            ov.hEvent = io_ev;
+            DWORD written = 0;
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 65536));
+            if (WriteFile(pipe, data + offset, chunk, &written, &ov) != FALSE) {
+                if (written == 0) return false;
+                offset += written;
+                continue;
+            }
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                return false;
+            }
+            HANDLE waits[3] = {stop_ev, abort_ev, io_ev};
+            const DWORD w = WaitForMultipleObjects(3, waits, FALSE, 5000);
+            if (w != WAIT_OBJECT_0 + 2) {
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                return false;
+            }
+            if (GetOverlappedResult(pipe, &ov, &written, FALSE) == FALSE || written == 0) {
+                return false;
+            }
+            offset += written;
+        }
+        return true;
+    }
+
+    void run()
+    {
+        SECURITY_ATTRIBUTES sa{};
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        SECURITY_ATTRIBUTES *sa_ptr = nullptr;
+        if (restricted_dacl_) {
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)", SDDL_REVISION_1, &sd, nullptr)
+                != FALSE) {
+                sa.nLength = sizeof(sa);
+                sa.lpSecurityDescriptor = sd;
+                sa.bInheritHandle = FALSE;
+                sa_ptr = &sa;
+            }
+        }
+
+        const HANDLE read_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        const HANDLE write_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (read_ev == nullptr || write_ev == nullptr) {
+            if (read_ev != nullptr) CloseHandle(read_ev);
+            if (write_ev != nullptr) CloseHandle(write_ev);
+            if (sd != nullptr) LocalFree(sd);
+            return;
+        }
+        HANDLE pipe = INVALID_HANDLE_VALUE;
+
+        while (!stop_requested_.load(std::memory_order_acquire)) {
+            if (pipe == INVALID_HANDLE_VALUE) {
+                pipe = CreateNamedPipeW(
+                    kLocalAgentPipeNameW, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    4, 262144, 262144, 1000, sa_ptr);
+                if (pipe == INVALID_HANDLE_VALUE && sa_ptr != nullptr) {
+                    pipe = CreateNamedPipeW(
+                        kLocalAgentPipeNameW, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                        4, 262144, 262144, 1000, nullptr);
+                    sa_ptr = nullptr;
+                }
+                if (pipe == INVALID_HANDLE_VALUE) {
+                    if (WaitForSingleObject(stop_event_, 500) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            ResetEvent(read_ev);
+            OVERLAPPED ov{};
+            ov.hEvent = read_ev;
+            BOOL connected = ConnectNamedPipe(pipe, &ov);
+            if (connected == FALSE) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_PIPE_CONNECTED) {
+                    connected = TRUE;
+                } else if (err == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = {stop_event_, read_ev};
+                    const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                    if (w == WAIT_OBJECT_0) {
+                        CancelIoEx(pipe, &ov);
+                        DWORD dummy = 0;
+                        GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                        break;
+                    }
+                    if (w == WAIT_OBJECT_0 + 1) {
+                        DWORD dummy = 0;
+                        connected = GetOverlappedResult(pipe, &ov, &dummy, FALSE);
+                    } else {
+                        CancelIoEx(pipe, &ov);
+                        DWORD dummy = 0;
+                        GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                    }
+                }
+            }
+
+            if (connected == FALSE || stop_requested_.load(std::memory_order_acquire)) {
+                CloseHandle(pipe);
+                pipe = INVALID_HANDLE_VALUE;
+                continue;
+            }
+
+            const HANDLE session_abort_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (session_abort_ev == nullptr) {
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+                pipe = INVALID_HANDLE_VALUE;
+                continue;
+            }
+
+            std::mutex write_mu;
+            std::atomic<bool> session_alive{true};
+            auto send_frame = [&](uint8_t kind, std::span<const uint8_t> payload) {
+                if (!session_alive.load(std::memory_order_acquire) || payload.size() > pf::agent::max_payload_bytes) {
+                    return;
+                }
+                const uint32_t len = static_cast<uint32_t>(payload.size());
+                uint8_t hdr[5] = {
+                    kind,
+                    static_cast<uint8_t>((len >> 24) & 0xFFu),
+                    static_cast<uint8_t>((len >> 16) & 0xFFu),
+                    static_cast<uint8_t>((len >> 8) & 0xFFu),
+                    static_cast<uint8_t>(len & 0xFFu),
+                };
+                std::lock_guard<std::mutex> lock(write_mu);
+                if (!session_alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (!overlapped_write_all(pipe, stop_event_, session_abort_ev, write_ev, hdr, sizeof(hdr))
+                    || (!payload.empty()
+                        && !overlapped_write_all(pipe, stop_event_, session_abort_ev, write_ev, payload.data(),
+                                                 payload.size()))) {
+                    session_alive.store(false, std::memory_order_release);
+                    SetEvent(session_abort_ev);
+                    CancelIoEx(pipe, nullptr);
+                }
+            };
+
+            auto local_proc = std::make_unique<pf::agent::MiniSkydiveHostProcess>(
+                [&](uint8_t kind, std::vector<uint8_t> payload) {
+                    send_frame(kind, std::span<const uint8_t>(payload.data(), payload.size()));
+                });
+            local_proc->set_protect_playfast_self(true);
+
+            const std::string status_json =
+                local_proc->is_available() ? "{\"available\":true}" : "{\"available\":false}";
+            send_frame(pf::agent::msg_host_status,
+                       std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(status_json.data()),
+                                                status_json.size()));
+
+            uint8_t hdr[5]{};
+            while (!stop_requested_.load(std::memory_order_acquire) && session_alive.load(std::memory_order_acquire)) {
+                if (!overlapped_read_exact(pipe, stop_event_, session_abort_ev, read_ev, hdr, sizeof(hdr))) {
+                    break;
+                }
+                const uint8_t kind = hdr[0];
+                const uint32_t len = (static_cast<uint32_t>(hdr[1]) << 24) |
+                                     (static_cast<uint32_t>(hdr[2]) << 16) |
+                                     (static_cast<uint32_t>(hdr[3]) << 8) |
+                                     static_cast<uint32_t>(hdr[4]);
+                if (len > pf::agent::max_payload_bytes) {
+                    break;
+                }
+                std::vector<uint8_t> payload(len);
+                if (len > 0 && !overlapped_read_exact(pipe, stop_event_, session_abort_ev, read_ev, payload.data(), len)) {
+                    break;
+                }
+                if (kind == pf::agent::msg_ws_json || kind == pf::agent::msg_ws_audio
+                    || kind == pf::agent::msg_rpc_request || kind == pf::agent::msg_host_display_sync) {
+                    local_proc->send(kind, std::span<const uint8_t>(payload.data(), payload.size()));
+                }
+            }
+
+            session_alive.store(false, std::memory_order_release);
+            SetEvent(session_abort_ev);
+            CancelIoEx(pipe, nullptr);
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+            CloseHandle(session_abort_ev);
+
+            // Reap the old Python host asynchronously so the pipe server immediately accepts a reconnect.
+            if (teardown_thread_.joinable()) {
+                teardown_thread_.join();
+            }
+            teardown_thread_ = std::thread([proc = std::move(local_proc)]() mutable {
+                if (proc) {
+                    proc->stop();
+                    proc.reset();
+                }
+            });
+        }
+
+        if (teardown_thread_.joinable()) {
+            teardown_thread_.join();
+        }
+
+        if (pipe != INVALID_HANDLE_VALUE) {
+            CloseHandle(pipe);
+        }
+        if (read_ev != nullptr) {
+            CloseHandle(read_ev);
+        }
+        if (write_ev != nullptr) {
+            CloseHandle(write_ev);
+        }
+        if (sd != nullptr) {
+            LocalFree(sd);
+        }
+    }
+
+    bool restricted_dacl_ = true;
+    HANDLE stop_event_ = nullptr;
+    std::atomic<bool> stop_requested_{false};
+    std::thread thread_;
+    std::thread teardown_thread_;
+};
+#endif
 
 int run_worker(const std::string &raw_data_dir, const std::wstring &pipe_name, const std::wstring &stop_event_name,
                DWORD parent_pid, bool follow_input_desktop, bool restricted_dacl, bool allow_builtin_server)
@@ -484,6 +807,13 @@ int run_worker(const std::string &raw_data_dir, const std::wstring &pipe_name, c
         cached_snapshot = build_snapshot();
     }
 
+#if defined(PF_SERVICE_LOCAL_AGENT)
+    LocalAgentPipeServer local_agent_pipe;
+    if (restricted_dacl) {
+        local_agent_pipe.start(restricted_dacl);
+    }
+#endif
+
     auto should_stop = [&]() -> bool {
         if (g_console_stop.load(std::memory_order_acquire)) {
             return true;
@@ -600,6 +930,9 @@ int run_worker(const std::string &raw_data_dir, const std::wstring &pipe_name, c
     }
 
     g_logger.write("INF", "worker shutting down");
+#if defined(PF_SERVICE_LOCAL_AGENT)
+    local_agent_pipe.stop();
+#endif
     pipe_server.stop();
     destroy_host();
     if (stop_event != nullptr) {

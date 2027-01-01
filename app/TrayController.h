@@ -19,6 +19,9 @@ class TrayController : public QObject
     Q_PROPERTY(bool relayConnected READ relayConnected WRITE setRelayConnected NOTIFY stateChanged)
     Q_PROPERTY(QString serverAddress READ serverAddress WRITE setServerAddress NOTIFY stateChanged)
     Q_PROPERTY(bool serverConfigured READ serverConfigured WRITE setServerConfigured NOTIFY stateChanged)
+    Q_PROPERTY(bool agentSupported READ agentSupported WRITE setAgentSupported NOTIFY stateChanged)
+    Q_PROPERTY(bool agentBarEnabled READ agentBarEnabled WRITE setAgentBarEnabled NOTIFY stateChanged)
+    Q_PROPERTY(QString agentHotkeyLabel READ agentHotkeyLabel CONSTANT)
 
 public:
     explicit TrayController(QObject *parent = nullptr);
@@ -47,12 +50,21 @@ public:
     bool serverConfigured() const { return m_serverConfigured; }
     void setServerConfigured(bool configured);
 
+    bool agentSupported() const { return m_agentSupported; }
+    void setAgentSupported(bool supported);
+
+    bool agentBarEnabled() const { return m_agentBarEnabled; }
+    void setAgentBarEnabled(bool enabled);
+
+    QString agentHotkeyLabel() const { return QStringLiteral("Ctrl+Alt+Space"); }
+
     // 首次关闭窗口缩进托盘时弹一次气球提示（同一生命周期仅弹一次）。
     Q_INVOKABLE void notifyMinimizedOnce();
 
 signals:
     void stateChanged();
     void showWindowRequested();
+    void toggleAgentBarRequested();
     void enableServiceRequested();
     void quitRequested();
 
@@ -62,6 +74,7 @@ private:
     Win32State *m_win = nullptr;
     void createWin32Tray();
     void destroyWin32Tray();
+    void syncWin32AgentHotkey();
     void updateWin32TrayIcon();
     void showWin32ContextMenu();
     void showWin32Balloon(const QString &title, const QString &message);
@@ -77,4 +90,6 @@ private:
     bool m_relayConnected = false;
     QString m_serverAddress;
     bool m_serverConfigured = false;
+    bool m_agentSupported = false;
+    bool m_agentBarEnabled = false;
 };

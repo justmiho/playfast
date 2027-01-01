@@ -7,6 +7,12 @@
 #include <QQuickStyle>
 #include <QSettings>
 #include <QStyleHints>
+#include <cstring>
+#include "AgentController.h"
+#include "PackageManager.h"
+#include "SessionLauncher.h"
+#include "TrayController.h"
+#include "WindowChromeController.h"
 #ifdef Q_OS_WIN
 #  include <QWinEventNotifier>
 #  include <qt_windows.h>
@@ -89,4 +95,27 @@ extern "C" PF_UI_API int pf_run_ui(int argc, char *argv[])
 #endif
 
     return app.exec();
+}
+
+extern "C" PF_UI_API const QMetaObject *pf_ui_meta_object(const char *class_name)
+{
+    if (class_name == nullptr) {
+        return nullptr;
+    }
+    if (std::strcmp(class_name, "SessionLauncher") == 0) {
+        return &SessionLauncher::staticMetaObject;
+    }
+    if (std::strcmp(class_name, "AgentController") == 0) {
+        return &AgentController::staticMetaObject;
+    }
+    if (std::strcmp(class_name, "PackageManager") == 0) {
+        return &PackageManager::staticMetaObject;
+    }
+    if (std::strcmp(class_name, "TrayController") == 0) {
+        return &TrayController::staticMetaObject;
+    }
+    if (std::strcmp(class_name, "WindowChromeController") == 0) {
+        return &WindowChromeController::staticMetaObject;
+    }
+    return nullptr;
 }

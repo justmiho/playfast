@@ -31,6 +31,7 @@ public:
                                         uint32_t &out_modified, uint32_t &out_orig_width,
                                         uint32_t &out_orig_height) const = 0;
     virtual pf_result set_display_mode(uint32_t width, uint32_t height, uint32_t refresh_hz) = 0;
+    virtual pf_result unlock_remote(pf_unlock_kind kind, const char *secret_utf8, size_t byte_len, bool send_sas) = 0;
     virtual pf_result send_clipboard_text(const char *utf8_text, size_t byte_len) = 0;
     virtual pf_result set_native_window(void *native_window)
     {

@@ -120,8 +120,9 @@ class RuntimeGuardsPlugin(BridgePlugin):
             bridge.max_steps_per_task = 160
 
     def on_apply_config(self, bridge: Any, pf_cfg: dict[str, Any]) -> None:
-        if isinstance(pf_cfg.get("max_steps_per_task"), int):
-            bridge.max_steps_per_task = max(10, min(1000, int(pf_cfg["max_steps_per_task"])))
+        raw_steps = pf_cfg.get("max_steps_per_task")
+        if isinstance(raw_steps, int) and not isinstance(raw_steps, bool):
+            bridge.max_steps_per_task = max(10, min(1000, int(raw_steps)))
             if bridge.app is not None:
                 rt = bridge.app.state.runtime
                 sessions = bridge.app.state.sessions

@@ -38,17 +38,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -61,17 +64,27 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DisplaySettings
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.ZoomOutMap
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -112,6 +125,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.playfast.android.data.DeviceHistoryLogic
 import com.playfast.android.nativebridge.PlayfastNative
 import com.playfast.android.nativebridge.SessionStatsSnapshot
 import com.playfast.android.ui.agent.AgentCanvasOverlay
@@ -152,10 +166,11 @@ fun SessionScreen(
     val keyboard = LocalSoftwareKeyboardController.current
 
     var menuOpen by remember { mutableStateOf(false) }
-    var inlineSection by remember { mutableStateOf("") } // "" | "codec" | "display" | "shortcuts"
+    var inlineSection by remember { mutableStateOf("") } // "" | "codec" | "resolution" | "bitrate" | "display" | "shortcuts"
     var showKeyboardBar by remember { mutableStateOf(false) }
     var showAgentSettingsDialog by remember { mutableStateOf(false) }
     var showAgentHistoryDialog by remember { mutableStateOf(false) }
+    var showUnlockDialog by remember { mutableStateOf(false) }
     var showCloseConfirm by remember { mutableStateOf(false) }
     var aiInputFocused by remember { mutableStateOf(false) }
     var kbdInputFocused by remember { mutableStateOf(false) }
@@ -170,8 +185,8 @@ fun SessionScreen(
         }
     }
 
-    LaunchedEffect(showAgentSettingsDialog, aiInputFocused, kbdInputFocused) {
-        viewModel.setLocalInputCaptured(showAgentSettingsDialog || aiInputFocused || kbdInputFocused)
+    LaunchedEffect(showAgentSettingsDialog, showUnlockDialog, aiInputFocused, kbdInputFocused) {
+        viewModel.setLocalInputCaptured(showAgentSettingsDialog || showUnlockDialog || aiInputFocused || kbdInputFocused)
     }
     DisposableEffect(Unit) {
         onDispose { viewModel.setLocalInputCaptured(false) }
@@ -368,6 +383,70 @@ fun SessionScreen(
             if (state.statusToast.isNotEmpty()) {
                 FrostedBannerPill(text = state.statusToast, accentColor = Color(0xFF5EE69A))
             }
+            if (state.stats.remoteLocked) {
+                FlowRow(
+                    modifier = Modifier
+                        .widthIn(max = 520.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xCC161B26))
+                        .border(
+                            1.dp,
+                            if (state.unlockError) Color(0xFFFF7B72).copy(alpha = 0.65f)
+                            else Color(0xFF0A84FF).copy(alpha = 0.65f),
+                            RoundedCornerShape(16.dp),
+                        )
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = if (state.unlockError) Color(0xFFFF7B72) else Color(0xFF78BEFF),
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = when {
+                                !state.stats.remoteCanUnlock -> "远端已锁屏（需被控端运行系统服务）"
+                                state.unlockStatusText.isNotEmpty() -> state.unlockStatusText
+                                state.hasUnlockSecret -> "远端已锁定（已保存本地凭据）"
+                                else -> "远端已锁定（未设置解锁凭据）"
+                            },
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (state.stats.remoteCanUnlock && state.hasUnlockSecret) {
+                        FrostedKeyPill(
+                            label = if (state.unlockBusy) "解锁中…" else "一键解锁",
+                            active = !state.unlockBusy,
+                            monospace = false,
+                            onClick = { if (!state.unlockBusy) viewModel.unlockRemoteNow(false) },
+                        )
+                    }
+                    if (state.stats.remoteCanUnlock) {
+                        FrostedKeyPill(
+                            label = if (state.hasUnlockSecret) "改密" else "设置解锁",
+                            active = false,
+                            monospace = false,
+                            onClick = { if (!state.unlockBusy) showUnlockDialog = true },
+                        )
+                        FrostedKeyPill(
+                            label = "Ctrl+Alt+Del",
+                            active = false,
+                            monospace = true,
+                            onClick = { viewModel.sendRemoteCtrlAltDel() },
+                        )
+                    }
+                }
+            }
         }
 
         // 6) Zone 2: 左上全悬浮毛玻璃菜单圆球 -> C3 原地灵动舒展为 C1 2×4 网格毛玻璃面板
@@ -378,7 +457,14 @@ fun SessionScreen(
         val menuDragThresholdPx = with(density) { 8.dp.toPx() }
         val menuPanelWidthDp = minOf(252.dp, maxWidth - 24.dp).coerceAtLeast(216.dp)
         val menuPanelWidthPx = with(density) { menuPanelWidthDp.toPx() }
-        val menuEstHeightPx = with(density) { (if (inlineSection.isNotEmpty()) 268.dp else 224.dp).toPx() }
+        val maxMenuHeightDp = (maxHeight - 24.dp).coerceAtLeast(180.dp)
+        val desiredMenuHeightDp = when (inlineSection) {
+            "resolution" -> 420.dp
+            "bitrate" -> 390.dp
+            "codec", "display", "shortcuts" -> 300.dp
+            else -> 250.dp
+        }
+        val menuEstHeightPx = with(density) { minOf(desiredMenuHeightDp, maxMenuHeightDp).toPx() }
 
         var menuPosX by remember { mutableFloatStateOf(with(density) { 16.dp.toPx() }) }
         var menuPosY by remember { mutableFloatStateOf(with(density) { 12.dp.toPx() }) }
@@ -494,7 +580,9 @@ fun SessionScreen(
                     Column(
                         modifier = Modifier
                             .width(menuPanelWidthDp)
+                            .heightIn(max = maxMenuHeightDp)
                             .frostedGlass(shape = panelShape, strong = true)
+                            .verticalScroll(rememberScrollState())
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -580,48 +668,263 @@ fun SessionScreen(
                                         menuOpen = false
                                         inlineSection = ""
                                         showAgentSettingsDialog = true
-                                        viewModel.setLocalInputCaptured(true)
                                     },
                                 )
                             }
                         }
 
-                        // 内联子展开区（编码 / 显示器 / 组合快捷键）
+                        // 画质快捷芯片条（分辨率 / 码率 / 编码格式）
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            val resBadgeLabel = when (state.resolutionMode) {
+                                "adaptive" -> "自适应"
+                                "cap_2160p" -> "4K"
+                                "cap_1440p" -> "2K"
+                                "cap_1080p" -> "1080p"
+                                "cap_720p" -> "720p"
+                                else -> "原生"
+                            }
+                            val brMbps = (state.bitrateKbps / 1000).coerceIn(2, 100)
+                            val brBadgeLabel = if (state.bitrateMode == "fixed") "固定 ${brMbps}M" else "${brMbps}M"
+
+                            FrostedKeyPill(
+                                label = "分辨率·$resBadgeLabel",
+                                active = inlineSection == "resolution" || state.displayModeModified,
+                                monospace = false,
+                                onClick = {
+                                    inlineSection = if (inlineSection == "resolution") "" else "resolution"
+                                },
+                            )
+                            FrostedKeyPill(
+                                label = "码率·$brBadgeLabel",
+                                active = inlineSection == "bitrate" || state.bitrateMode == "fixed",
+                                monospace = false,
+                                onClick = {
+                                    inlineSection = if (inlineSection == "bitrate") "" else "bitrate"
+                                },
+                            )
+                        }
+
+                        // 内联子展开区（编码 / 分辨率 / 码率 / 显示器 / 组合快捷键）
                         AnimatedVisibility(visible = inlineSection.isNotEmpty()) {
-                            FlowRow(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(13.dp))
                                     .background(Color.White.copy(alpha = 0.05f))
                                     .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(13.dp))
-                                    .padding(7.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
                             ) {
                                 when (inlineSection) {
-                                    "codec" -> availableCodecs.forEach { (code, name) ->
-                                        FrostedKeyPill(
-                                            label = name,
-                                            active = state.stats.negotiatedCodec == code,
-                                            onClick = {
-                                                inlineSection = ""
-                                                viewModel.selectCodec(code)
+                                    "codec" -> FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        availableCodecs.forEach { (code, name) ->
+                                            FrostedKeyPill(
+                                                label = name,
+                                                active = state.stats.negotiatedCodec == code,
+                                                onClick = {
+                                                    inlineSection = ""
+                                                    viewModel.selectCodec(code)
+                                                },
+                                            )
+                                        }
+                                    }
+                                    "resolution" -> {
+                                        Text(
+                                            text = "画面分辨率模式",
+                                            color = Color.White.copy(alpha = 0.65f),
+                                            fontSize = 10.sp,
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            listOf(
+                                                "native" to "原生物理",
+                                                "adaptive" to "自适应窗口",
+                                                "cap_2160p" to "上限 4K",
+                                                "cap_1440p" to "上限 2K",
+                                                "cap_1080p" to "上限 1080p",
+                                                "cap_720p" to "上限 720p",
+                                            ).forEach { (id, label) ->
+                                                FrostedKeyPill(
+                                                    label = label,
+                                                    active = state.resolutionMode == id,
+                                                    monospace = false,
+                                                    onClick = { viewModel.setResolutionMode(id) },
+                                                )
+                                            }
+                                        }
+                                        if (state.displayModes.isNotEmpty()) {
+                                            val activeDisp = state.displays.firstOrNull { it.index == state.activeDisplayIndex }
+                                            val physW = activeDisp?.width ?: state.stats.frameWidth
+                                            val physH = activeDisp?.height ?: state.stats.frameHeight
+                                            Text(
+                                                text = "远端系统分辨率（断连自动恢复）",
+                                                color = Color.White.copy(alpha = 0.65f),
+                                                fontSize = 10.sp,
+                                            )
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                            ) {
+                                                val matchedLocal = state.displayModes.firstOrNull {
+                                                    it.width == state.localScreenWidth && it.height == state.localScreenHeight
+                                                }
+                                                if (matchedLocal != null && (matchedLocal.width != physW || matchedLocal.height != physH)) {
+                                                    FrostedKeyPill(
+                                                        label = "适配本机 ${matchedLocal.width}×${matchedLocal.height}",
+                                                        active = true,
+                                                        monospace = false,
+                                                        onClick = {
+                                                            viewModel.setRemoteDisplayMode(
+                                                                matchedLocal.width,
+                                                                matchedLocal.height,
+                                                                matchedLocal.refreshHz,
+                                                            )
+                                                        },
+                                                    )
+                                                }
+                                                if (state.displayModeModified) {
+                                                    val origTag = if (state.originalPhysicalWidth > 0 && state.originalPhysicalHeight > 0) {
+                                                        "恢复原分辨率 ${state.originalPhysicalWidth}×${state.originalPhysicalHeight}"
+                                                    } else {
+                                                        "恢复原分辨率"
+                                                    }
+                                                    FrostedKeyPill(
+                                                        label = origTag,
+                                                        active = true,
+                                                        monospace = false,
+                                                        onClick = { viewModel.restoreRemoteDisplayMode() },
+                                                    )
+                                                }
+                                                state.displayModes.take(10).forEach { mode ->
+                                                    FrostedKeyPill(
+                                                        label = "${mode.width}×${mode.height}",
+                                                        active = mode.width == physW && mode.height == physH,
+                                                        onClick = {
+                                                            viewModel.setRemoteDisplayMode(
+                                                                mode.width,
+                                                                mode.height,
+                                                                mode.refreshHz,
+                                                            )
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "bitrate" -> {
+                                        var sliderMbps by remember(state.bitrateKbps) {
+                                            mutableFloatStateOf((state.bitrateKbps / 1000f).coerceIn(2f, 100f))
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            FrostedKeyPill(
+                                                label = "自适应 ABR",
+                                                active = state.bitrateMode != "fixed",
+                                                monospace = false,
+                                                onClick = { viewModel.setRemoteBitrate(state.bitrateKbps, fixedMode = false) },
+                                            )
+                                            FrostedKeyPill(
+                                                label = "固定码率",
+                                                active = state.bitrateMode == "fixed",
+                                                monospace = false,
+                                                onClick = { viewModel.setRemoteBitrate(state.bitrateKbps, fixedMode = true) },
+                                            )
+                                        }
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            listOf(
+                                                4000 to "4M",
+                                                8000 to "8M",
+                                                15000 to "15M",
+                                                20000 to "20M",
+                                                35000 to "35M",
+                                                50000 to "50M",
+                                            ).forEach { (kbps, tag) ->
+                                                FrostedKeyPill(
+                                                    label = tag,
+                                                    active = (state.bitrateKbps / 1000) == (kbps / 1000),
+                                                    onClick = {
+                                                        sliderMbps = kbps / 1000f
+                                                        viewModel.setRemoteBitrate(kbps, state.bitrateMode == "fixed")
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = if (state.bitrateMode == "fixed") "固定目标" else "码率上限",
+                                                color = Color.White.copy(alpha = 0.72f),
+                                                fontSize = 10.sp,
+                                            )
+                                            val rxSuffix = if (state.stats.rxBitrateKbps > 0) {
+                                                " · 实时 ${"%.1f".format(state.stats.rxBitrateKbps / 1000f)}M"
+                                            } else {
+                                                ""
+                                            }
+                                            Text(
+                                                text = "${sliderMbps.roundToInt()} Mbps$rxSuffix",
+                                                color = Color.White,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                        }
+                                        Slider(
+                                            value = sliderMbps,
+                                            onValueChange = { sliderMbps = it },
+                                            onValueChangeFinished = {
+                                                viewModel.setRemoteBitrate(
+                                                    sliderMbps.roundToInt() * 1000,
+                                                    state.bitrateMode == "fixed",
+                                                )
                                             },
+                                            valueRange = 2f..100f,
+                                            steps = 97,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = Color(0xFF0A84FF),
+                                                activeTrackColor = Color(0xFF0A84FF),
+                                                inactiveTrackColor = Color.White.copy(alpha = 0.22f),
+                                            ),
+                                            modifier = Modifier.fillMaxWidth().height(26.dp),
                                         )
                                     }
-                                    "display" -> state.displays.forEach { disp ->
-                                        val label = "屏${disp.index + 1}" + if (disp.primary) " 主屏" else ""
-                                        FrostedKeyPill(
-                                            label = label,
-                                            active = disp.index == state.activeDisplayIndex,
-                                            monospace = false,
-                                            onClick = {
-                                                inlineSection = ""
-                                                viewModel.selectDisplay(disp.index)
-                                            },
-                                        )
+                                    "display" -> FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        state.displays.forEach { disp ->
+                                            val label = "屏${disp.index + 1}" + if (disp.primary) " 主屏" else ""
+                                            FrostedKeyPill(
+                                                label = label,
+                                                active = disp.index == state.activeDisplayIndex,
+                                                monospace = false,
+                                                onClick = {
+                                                    inlineSection = ""
+                                                    viewModel.selectDisplay(disp.index)
+                                                },
+                                            )
+                                        }
                                     }
-                                    "shortcuts" -> {
+                                    "shortcuts" -> FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
                                         FrostedKeyPill(label = "Alt+Tab", onClick = {
                                             viewModel.sendKeyCombo(HidKeyMap.SC_LALT, HidKeyMap.SC_TAB)
                                             menuOpen = false
@@ -633,7 +936,11 @@ fun SessionScreen(
                                             inlineSection = ""
                                         })
                                         FrostedKeyPill(label = "C-A-Del", onClick = {
-                                            viewModel.sendKeyCombo(HidKeyMap.SC_LCTRL, HidKeyMap.SC_LALT, HidKeyMap.SC_DELETE)
+                                            if (state.stats.remoteCanUnlock) {
+                                                viewModel.sendRemoteCtrlAltDel()
+                                            } else {
+                                                viewModel.sendKeyCombo(HidKeyMap.SC_LCTRL, HidKeyMap.SC_LALT, HidKeyMap.SC_DELETE)
+                                            }
                                             menuOpen = false
                                             inlineSection = ""
                                         })
@@ -772,8 +1079,9 @@ fun SessionScreen(
             onOpenHistory = { showAgentHistoryDialog = true },
             onInputFocusChanged = { focused ->
                 aiInputFocused = focused
-                viewModel.setLocalInputCaptured(showAgentSettingsDialog || focused || kbdInputFocused)
             },
+            onUndoPlaybookToast = { viewModel.undoAgentPlaybookToast() },
+            onDismissPlaybookToast = { viewModel.dismissAgentPlaybookToast() },
         )
 
         // 8) Zone 4: 底部居中透明羽化悬浮字幕（100% 点击穿透）
@@ -894,7 +1202,6 @@ fun SessionScreen(
                                 .focusRequester(kbdFocusRequester)
                                 .onFocusChanged { focusState ->
                                     kbdInputFocused = focusState.isFocused
-                                    viewModel.setLocalInputCaptured(showAgentSettingsDialog || aiInputFocused || focusState.isFocused)
                                 }
                                 .onPreviewKeyEvent { ev ->
                                     if (ev.type == KeyEventType.KeyDown &&
@@ -954,9 +1261,11 @@ fun SessionScreen(
                 saving = state.agentState.savingConfig,
                 onDismiss = {
                     showAgentSettingsDialog = false
-                    viewModel.setLocalInputCaptured(aiInputFocused || kbdInputFocused)
                 },
                 onSave = { req -> viewModel.saveAgentSettings(req) },
+                playbookCount = state.agentState.playbookCount,
+                onClearPlaybook = { viewModel.clearAgentPlaybook() },
+                onResolveSavedChannelKey = { cid -> viewModel.resolveSavedAgentChannelKey(cid) },
             )
         }
 
@@ -974,7 +1283,106 @@ fun SessionScreen(
         }
 
         // 断开远程连接二次确认弹窗（严格对齐桌面 app/CloseRemoteDialog.qml）
-        if (showCloseConfirm) {
+        if (showUnlockDialog) {
+            var secret by remember { mutableStateOf("") }
+            var showSecret by remember { mutableStateOf(false) }
+            var kind by remember { mutableStateOf(state.unlockKind.ifBlank { "password" }) }
+            var saveLocal by remember { mutableStateOf(true) }
+            var unlockInputError by remember { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { showUnlockDialog = false },
+                containerColor = palette.panel,
+                title = { Text("远程锁屏解锁", color = palette.ink, fontWeight = FontWeight.SemiBold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "仅通过 Android Keystore 加密保存在本机，绝不保存在被控端。",
+                            fontSize = 12.sp,
+                            color = palette.muted,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("password" to "系统密码", "pin" to "PIN 码").forEach { (id, label) ->
+                                val selected = kind == id
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) palette.accent.copy(alpha = 0.18f) else palette.inset)
+                                        .border(
+                                            if (selected) 1.5.dp else 1.dp,
+                                            if (selected) palette.accent else palette.line,
+                                            RoundedCornerShape(8.dp),
+                                        )
+                                        .clickable { kind = id }
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(label, fontSize = 12.sp, color = if (selected) palette.accent else palette.ink)
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = secret,
+                            onValueChange = {
+                                secret = it.take(256)
+                                unlockInputError = ""
+                            },
+                            singleLine = true,
+                            label = { Text(if (kind == "pin") "输入 PIN 码" else "输入登录密码") },
+                            visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showSecret = !showSecret }) {
+                                    Icon(
+                                        imageVector = if (showSecret) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                        contentDescription = if (showSecret) "隐藏密码" else "显示密码",
+                                        tint = palette.muted,
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("保存在本机并默认自动解锁", fontSize = 12.sp, color = palette.ink)
+                            Switch(checked = saveLocal, onCheckedChange = { saveLocal = it })
+                        }
+                        if (unlockInputError.isNotEmpty()) {
+                            Text(unlockInputError, fontSize = 12.sp, color = palette.dangerInk)
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = secret.isNotEmpty(),
+                        onClick = {
+                            val utf8Bytes = secret.toByteArray(Charsets.UTF_8).size
+                            if (utf8Bytes > 128) {
+                                unlockInputError = "解锁密码/PIN UTF-8 长度不能超过 128 字节（当前 $utf8Bytes 字节）"
+                                return@Button
+                            }
+                            if (!DeviceHistoryLogic.isValidUnlockSecret(secret)) {
+                                unlockInputError = "解锁密码/PIN 格式无效（不可包含换行或控制字符，且不超过 128 字节）"
+                                return@Button
+                            }
+                            val s = secret
+                            secret = ""
+                            unlockInputError = ""
+                            showUnlockDialog = false
+                            viewModel.unlockRemoteWithSecret(s, kind, saveLocal, saveLocal, false)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
+                    ) { Text("立即解锁") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showUnlockDialog = false }) { Text("取消", color = palette.muted) }
+                },
+            )
+        }
+
+    if (showCloseConfirm) {
             AlertDialog(
                 onDismissRequest = { showCloseConfirm = false },
                 containerColor = palette.panel,

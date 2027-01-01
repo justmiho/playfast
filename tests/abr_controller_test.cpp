@@ -196,6 +196,46 @@ void test_abr_resolution_ceiling_scaling()
     CHECK(clamped <= 2200 && clamped >= 1500);
 }
 
+void test_abr_runtime_reconfigure_mode_and_bitrate()
+{
+    AbrController abr;
+    AbrConfig cfg{};
+    cfg.enabled = true;
+    cfg.min_bitrate_kbps = 1500;
+    cfg.max_bitrate_kbps = 20000;
+    cfg.initial_bitrate_kbps = 20000;
+    abr.reset(cfg, 0);
+
+    // 切换到固定码率 35 Mbps：应立刻更新目标码率并在拥塞反馈下仍锁定 35 Mbps
+    CHECK(abr.reconfigure(false, 35000, false) == 35000);
+    CHECK(!abr.enabled());
+    uint32_t applied = 0;
+    CHECK(abr.take_pending_bitrate(200000, applied) && applied == 35000);
+
+    AbrFeedback fb{};
+    fb.has_abr_telemetry = true;
+    fb.standing_queue_us = 60000;
+    fb.loss_permille = 120;
+    abr.on_feedback(fb, 400000);
+    CHECK(abr.target_bitrate_kbps() == 35000);
+
+    // 中继限速 12 Mbps 仍然封顶保护
+    fb.relay_active = true;
+    fb.max_link_kbps = 12000;
+    abr.on_feedback(fb, 600000);
+    CHECK(abr.target_bitrate_kbps() == 12000);
+
+    // 切回 ABR 自适应上限 50 Mbps（解除中继后）
+    fb.relay_active = false;
+    fb.max_link_kbps = 0;
+    fb.standing_queue_us = 0;
+    fb.loss_permille = 0;
+    abr.on_feedback(fb, 800000);
+    CHECK(abr.reconfigure(true, 50000, false) == 50000);
+    CHECK(abr.enabled());
+    CHECK(abr.take_pending_bitrate(1100000, applied) && applied == 50000);
+}
+
 #if defined(_WIN32)
 void test_real_hw_encoders_zero_idr_dynamic_bitrate()
 {
@@ -339,6 +379,7 @@ int main()
     test_arrival_delay_tracker_clock_offset_immunity();
     test_abr_anti_collapse_and_congestion_response();
     test_abr_resolution_ceiling_scaling();
+    test_abr_runtime_reconfigure_mode_and_bitrate();
 #if defined(_WIN32)
     test_real_hw_encoders_zero_idr_dynamic_bitrate();
 #endif

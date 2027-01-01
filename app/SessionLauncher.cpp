@@ -19,6 +19,17 @@
 
 #include "playfast/core.h"
 
+static_assert(pf::client::kSessionErrInvalidArgument == PF_ERR_INVALID_ARGUMENT
+                  && pf::client::kSessionErrOutOfMemory == PF_ERR_OUT_OF_MEMORY
+                  && pf::client::kSessionErrInternal == PF_ERR_INTERNAL
+                  && pf::client::kSessionErrUnsupported == PF_ERR_UNSUPPORTED
+                  && pf::client::kSessionErrNotFound == PF_ERR_NOT_FOUND
+                  && pf::client::kSessionErrDevice == PF_ERR_DEVICE
+                  && pf::client::kSessionErrConnection == PF_ERR_CONNECTION
+                  && pf::client::kSessionErrAuth == PF_ERR_AUTH
+                  && pf::client::kSessionErrBusy == PF_ERR_BUSY,
+              "client_common session error codes must match playfast/core.h");
+
 #if defined(PF_HAS_WIN_SERVICE)
 #  include "service_ipc.h"
 #endif
@@ -28,6 +39,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QEvent>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHash>
@@ -36,6 +48,7 @@
 #  include <QNetworkInterface>
 #endif
 #include <QMetaObject>
+#include <QPlatformSurfaceEvent>
 #include <QPointer>
 #include <QProcess>
 #include <QRandomGenerator>
@@ -339,11 +352,99 @@ bool detectInstalledBuild()
 }
 #endif
 
+#if defined(_WIN32)
+class CaptureExclusionFilter final : public QObject
+{
+public:
+    explicit CaptureExclusionFilter(QWindow *target)
+        : QObject(target)
+        , m_window(target)
+    {
+        if (m_window) {
+            m_window->installEventFilter(this);
+        }
+    }
+
+    void setExcluded(bool excluded)
+    {
+        m_excluded = excluded;
+        apply();
+    }
+
+    void apply() const
+    {
+        if (!m_window) {
+            return;
+        }
+        const auto wid = m_window->winId();
+        if (wid == 0) {
+            return;
+        }
+        SetWindowDisplayAffinity(reinterpret_cast<HWND>(wid),
+                                 m_excluded ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == m_window && event != nullptr) {
+            if (event->type() == QEvent::PlatformSurface) {
+                const auto *pse = static_cast<QPlatformSurfaceEvent *>(event);
+                if (pse->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
+                    apply();
+                }
+            } else if (event->type() == QEvent::Show) {
+                apply();
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    QPointer<QWindow> m_window;
+    bool m_excluded = false;
+};
+
+bool isWin32HwndOwnedByPlayfast(HWND hwnd)
+{
+    if (hwnd == nullptr) {
+        return false;
+    }
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root == nullptr) {
+        root = hwnd;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(root, &pid);
+    if (pid == GetCurrentProcessId()) {
+        return true;
+    }
+    if (pid == 0) {
+        return false;
+    }
+    HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hproc == nullptr) {
+        return false;
+    }
+    wchar_t pathBuf[MAX_PATH * 2]{};
+    DWORD len = static_cast<DWORD>(std::size(pathBuf));
+    const BOOL ok = QueryFullProcessImageNameW(hproc, 0, pathBuf, &len);
+    CloseHandle(hproc);
+    if (!ok || len == 0) {
+        return false;
+    }
+    const QString exeName = QFileInfo(QString::fromWCharArray(pathBuf, static_cast<int>(len))).fileName();
+    return exeName.compare(QStringLiteral("playfast.exe"), Qt::CaseInsensitive) == 0;
+}
+#endif
+
 } // namespace
 
 SessionLauncher::SessionLauncher(QObject *parent)
     : QObject(parent)
-    , m_agent(new AgentController(this))
+    , m_agent(new AgentController(this, false))
+    , m_localAgent(new AgentController(this, true))
+    , m_localAgentBridge(new LocalAgentBridge(this))
     , m_alive(std::make_shared<std::atomic<bool>>(true))
     , m_postMutex(std::make_shared<std::mutex>())
 {
@@ -354,6 +455,48 @@ SessionLauncher::SessionLauncher(QObject *parent)
         }
         m_activeSessionProcess->write(line);
         return true;
+    });
+    m_localAgent->setSendCallback([this](const QByteArray &line) {
+        if (m_localAgentBridge == nullptr) {
+            return false;
+        }
+        return m_localAgentBridge->sendLine(line);
+    });
+    connect(m_localAgentBridge, &LocalAgentBridge::tunnelMessage, this,
+            [this](quint32 kind, const QByteArray &jsonUtf8) {
+                if (m_localAgent != nullptr) {
+                    m_localAgent->onTunnelMessage(kind, jsonUtf8);
+                }
+            });
+    connect(m_localAgentBridge, &LocalAgentBridge::micError, this, [this]() {
+        if (m_localAgent != nullptr) {
+            m_localAgent->onMicError();
+        }
+    });
+    connect(m_agent, &AgentController::settingsPersisted, this, [this]() {
+        if (m_localAgent != nullptr) {
+            m_localAgent->reloadSettingsFromDisk();
+            emit localAgentOverlayRectChanged();
+        }
+    });
+    connect(m_localAgent, &AgentController::settingsPersisted, this, [this]() {
+        if (m_agent != nullptr) {
+            m_agent->reloadSettingsFromDisk();
+        }
+        emit localAgentOverlayRectChanged();
+    });
+    connect(m_localAgent, &AgentController::settingsChanged, this, &SessionLauncher::localAgentOverlayRectChanged);
+    m_remoteUnlockTimeoutTimer = new QTimer(this);
+    m_remoteUnlockTimeoutTimer->setSingleShot(true);
+    m_remoteUnlockTimeoutTimer->setInterval(12000);
+    connect(m_remoteUnlockTimeoutTimer, &QTimer::timeout, this, [this]() {
+        if (!m_remoteUnlockBusy) {
+            return;
+        }
+        m_remoteUnlockBusy = false;
+        m_remoteUnlockError = true;
+        m_remoteUnlockStatusText = tr("解锁请求超时，请检查被控端版本或网络连接后重试");
+        emit remoteUnlockChanged();
     });
     m_hostPort = PF_DEFAULT_PORT;
     {
@@ -371,7 +514,20 @@ SessionLauncher::SessionLauncher(QObject *parent)
         m_shareClipboard = settings.value(QStringLiteral("host/shareClipboard"), true).toBool();
         m_localInputPreempt = settings.value(QStringLiteral("host/localInputPreempt"), false).toBool();
         m_grabSystemKeysByDefault = settings.value(QStringLiteral("remote/grabSystemKeys"), true).toBool();
+        m_defaultResolutionMode = QString::fromStdString(pf::client::normalize_resolution_mode(
+            settings.value(QStringLiteral("remote/resolutionMode"), QStringLiteral("native")).toString().toStdString()));
+        m_defaultBitrateMode = QString::fromStdString(pf::client::normalize_bitrate_mode(
+            settings.value(QStringLiteral("remote/bitrateMode"), QStringLiteral("auto")).toString().toStdString()));
+        m_defaultBitrateKbps = static_cast<int>(pf::client::clamp_stream_bitrate_kbps(
+            settings.value(QStringLiteral("remote/bitrateKbps"), 20000).toUInt()));
+        m_remoteResolutionMode = m_defaultResolutionMode;
+        m_remoteBitrateMode = m_defaultBitrateMode;
+        m_remoteBitrateKbps = m_defaultBitrateKbps;
         m_remoteSystemKeysGrabbed = m_grabSystemKeysByDefault;
+        m_agentBarEnabled = settings.value(QStringLiteral("agent/barEnabled"), false).toBool();
+        m_agentBarHasCustomPos = settings.value(QStringLiteral("agent/barHasCustomPos"), false).toBool();
+        m_agentBarPosX = settings.value(QStringLiteral("agent/barPosX"), 0).toInt();
+        m_agentBarPosY = settings.value(QStringLiteral("agent/barPosY"), 0).toInt();
         m_serviceOnboardingDismissed = settings.value(QStringLiteral("service/onboardingDismissed"), false).toBool();
         m_serviceOnboardingCompleted = settings.value(QStringLiteral("service/onboardingCompleted"), false).toBool();
     }
@@ -379,6 +535,12 @@ SessionLauncher::SessionLauncher(QObject *parent)
     m_installedBuild = detectInstalledBuild();
 #endif
     m_packages = new PackageManager(m_installedBuild, this);
+    connect(m_packages, &PackageManager::stateChanged, this, [this] {
+        if (agentSupported() && m_agentBarEnabled && !agentInRemoteMode()
+            && (m_packages->aiCoreInstalled() || m_packages->voicePackInstalled())) {
+            syncUnifiedAgentState();
+        }
+    });
     connect(m_packages, &PackageManager::appUpdateChanged, this, &SessionLauncher::updateCheckChanged);
     connect(m_packages, &PackageManager::appUpdateQuitRequested, this, [this] {
         stopActiveSessionProcess(false);
@@ -485,11 +647,18 @@ SessionLauncher::SessionLauncher(QObject *parent)
             startLocalHost();
         }
 #endif
+        if (m_localAgentBridge != nullptr) {
+            m_localAgentBridge->setPreferServicePipe(m_serviceManaged);
+        }
+        syncUnifiedAgentState();
     });
 }
 
 SessionLauncher::~SessionLauncher()
 {
+    if (m_localAgentBridge != nullptr) {
+        m_localAgentBridge->stop();
+    }
     {
         const std::lock_guard<std::mutex> lock(*m_postMutex);
         m_alive->store(false, std::memory_order_release);
@@ -530,8 +699,43 @@ void SessionLauncher::setHostWindow(QQuickWindow *window)
     if (m_hostWindow == window) {
         return;
     }
+    if (m_hostWindow != nullptr) {
+        disconnect(m_hostWindow, &QWindow::screenChanged, this, nullptr);
+    }
+    if (m_trackedScreen != nullptr) {
+        disconnect(m_trackedScreen, &QScreen::geometryChanged, this, nullptr);
+        disconnect(m_trackedScreen, &QScreen::physicalDotsPerInchChanged, this, nullptr);
+        m_trackedScreen = nullptr;
+    }
     m_hostWindow = window;
+    auto bindScreen = [this](QScreen *s) {
+        if (m_trackedScreen != nullptr) {
+            disconnect(m_trackedScreen, &QScreen::geometryChanged, this, nullptr);
+            disconnect(m_trackedScreen, &QScreen::physicalDotsPerInchChanged, this, nullptr);
+        }
+        m_trackedScreen = s;
+        if (m_trackedScreen != nullptr) {
+            connect(m_trackedScreen, &QScreen::geometryChanged, this, [this] {
+                emit hostWindowChanged();
+                emit localAgentOverlayRectChanged();
+            });
+            connect(m_trackedScreen, &QScreen::physicalDotsPerInchChanged, this, [this] {
+                emit hostWindowChanged();
+            });
+        }
+    };
+    if (m_hostWindow != nullptr) {
+        bindScreen(m_hostWindow->screen());
+        connect(m_hostWindow, &QWindow::screenChanged, this, [this, bindScreen](QScreen *nextScreen) {
+            bindScreen(nextScreen);
+            emit hostWindowChanged();
+            emit localAgentOverlayRectChanged();
+        });
+    }
+    m_hostWindowExcludedApplied = false;
+    syncMainWindowCaptureExclusion();
     emit hostWindowChanged();
+    emit localAgentOverlayRectChanged();
 }
 
 void SessionLauncher::setRemoteViewportVisible(bool visible)
@@ -581,6 +785,32 @@ QString SessionLauncher::remoteResolutionText() const
         return QStringLiteral("--");
     }
     return QStringLiteral("%1×%2").arg(m_remoteVideoWidth).arg(m_remoteVideoHeight);
+}
+
+int SessionLauncher::localScreenPhysicalWidth() const
+{
+    QScreen *screen = m_hostWindow ? m_hostWindow->screen() : nullptr;
+    if (screen == nullptr) {
+        screen = QGuiApplication::primaryScreen();
+    }
+    if (screen == nullptr) {
+        return 0;
+    }
+    const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
+    return static_cast<int>(std::lround(static_cast<qreal>(screen->size().width()) * dpr));
+}
+
+int SessionLauncher::localScreenPhysicalHeight() const
+{
+    QScreen *screen = m_hostWindow ? m_hostWindow->screen() : nullptr;
+    if (screen == nullptr) {
+        screen = QGuiApplication::primaryScreen();
+    }
+    if (screen == nullptr) {
+        return 0;
+    }
+    const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
+    return static_cast<int>(std::lround(static_cast<qreal>(screen->size().height()) * dpr));
 }
 
 QString SessionLauncher::remoteLatencyText() const
@@ -654,6 +884,256 @@ void SessionLauncher::selectRemoteFormat(int codec, bool chroma444)
     m_pendingFormatSwitchDeadlineMs = QDateTime::currentMSecsSinceEpoch() + 3000;
     persistRemoteDeviceFormat(codec, chroma444);
     sendEmbeddedCommand(QStringLiteral("SELECT_FORMAT %1 %2\n").arg(codec).arg(chroma444 ? 1 : 0).toLatin1());
+}
+
+void SessionLauncher::setRemoteResolutionMode(const QString &mode)
+{
+    const QString norm = QString::fromStdString(pf::client::normalize_resolution_mode(mode.toStdString()));
+    const bool activeChanged = (m_remoteResolutionMode != norm);
+    m_remoteResolutionMode = norm;
+    if (m_defaultResolutionMode != norm) {
+        m_defaultResolutionMode = norm;
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("remote/resolutionMode"), norm);
+        emit sessionOptionsChanged();
+    }
+    if (activeChanged) {
+        emit remoteStreamConfigChanged();
+    }
+    if (m_hasActiveSession) {
+        sendEmbeddedCommand(QStringLiteral("SET_RES_MODE %1\n").arg(norm).toLatin1());
+    }
+}
+
+void SessionLauncher::setRemoteDisplayMode(int width, int height, int refreshHz)
+{
+    if (!m_hasActiveSession || width < 0 || height < 0 || refreshHz < 0 || ((width == 0) != (height == 0))) {
+        return;
+    }
+    sendEmbeddedCommand(QStringLiteral("SET_DISPLAY_MODE %1 %2 %3\n").arg(width).arg(height).arg(refreshHz).toLatin1());
+}
+
+void SessionLauncher::restoreRemoteDisplayMode()
+{
+    if (!m_hasActiveSession) {
+        return;
+    }
+    sendEmbeddedCommand("SET_DISPLAY_MODE 0 0 0\n");
+}
+
+void SessionLauncher::applySessionBitrateOnly(int clampedKbps, bool fixedMode)
+{
+    const QString nextMode = fixedMode ? QStringLiteral("fixed") : QStringLiteral("auto");
+    const bool activeChanged = (m_remoteBitrateKbps != clampedKbps || m_remoteBitrateMode != nextMode);
+    m_remoteBitrateKbps = clampedKbps;
+    m_remoteBitrateMode = nextMode;
+    if (activeChanged) {
+        emit remoteStreamConfigChanged();
+    }
+    if (m_hasActiveSession) {
+        sendEmbeddedCommand(QStringLiteral("SET_BITRATE %1 %2\n").arg(clampedKbps).arg(fixedMode ? 1 : 0).toLatin1());
+    }
+}
+
+void SessionLauncher::setRemoteBitrate(int bitrateKbps, bool fixedMode)
+{
+    const int clamped = static_cast<int>(
+        pf::client::clamp_stream_bitrate_kbps(bitrateKbps > 0 ? static_cast<uint32_t>(bitrateKbps) : 0u));
+    const QString nextMode = fixedMode ? QStringLiteral("fixed") : QStringLiteral("auto");
+    bool defaultChanged = false;
+    if (m_defaultBitrateKbps != clamped || m_defaultBitrateMode != nextMode) {
+        m_defaultBitrateKbps = clamped;
+        m_defaultBitrateMode = nextMode;
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("remote/bitrateKbps"), clamped);
+        settings.setValue(QStringLiteral("remote/bitrateMode"), nextMode);
+        defaultChanged = true;
+    }
+    if (defaultChanged) {
+        emit sessionOptionsChanged();
+    }
+    applySessionBitrateOnly(clamped, fixedMode);
+}
+
+bool SessionLauncher::remoteHasUnlockSecret() const
+{
+    if (m_remoteSessionDeviceId.isEmpty() || m_activeSessionFingerprint.isEmpty()) {
+        return false;
+    }
+    const auto *dev = m_history.find(m_remoteSessionDeviceId);
+    return dev != nullptr && dev->fingerprint == m_activeSessionFingerprint && dev->hasUnlockSecret();
+}
+
+bool SessionLauncher::remoteAutoUnlockEnabled() const
+{
+    if (m_remoteSessionDeviceId.isEmpty()) {
+        return true;
+    }
+    const auto *dev = m_history.find(m_remoteSessionDeviceId);
+    return dev != nullptr ? dev->autoUnlock : true;
+}
+
+QString SessionLauncher::remoteUnlockKind() const
+{
+    if (m_remoteSessionDeviceId.isEmpty()) {
+        return QStringLiteral("password");
+    }
+    const auto *dev = m_history.find(m_remoteSessionDeviceId);
+    return dev != nullptr ? dev->unlockKind : QStringLiteral("password");
+}
+
+bool SessionLauncher::saveDeviceUnlockCredential(const QString &deviceId, const QString &plainSecret,
+                                                 const QString &unlockKind, bool autoUnlock)
+{
+    if (!m_history.setUnlockCredential(deviceId, plainSecret, unlockKind, autoUnlock)) {
+        return false;
+    }
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_history.save(settings);
+    settings.sync();
+    emit recentDevicesChanged();
+    if (deviceId == m_remoteSessionDeviceId) {
+        emit remoteUnlockChanged();
+    }
+    return true;
+}
+
+bool SessionLauncher::clearDeviceUnlockCredential(const QString &deviceId)
+{
+    if (!m_history.clearUnlockCredential(deviceId)) {
+        return false;
+    }
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_history.save(settings);
+    settings.sync();
+    emit recentDevicesChanged();
+    if (deviceId == m_remoteSessionDeviceId) {
+        emit remoteUnlockChanged();
+    }
+    return true;
+}
+
+void SessionLauncher::sendUnlockPayload(const QString &plainSecret, const QString &unlockKind, bool sendSas)
+{
+    if (!m_hasActiveSession || !m_activeSessionEmbedded) {
+        return;
+    }
+    QByteArray utf8 = plainSecret.toUtf8();
+    const int kindVal = (DeviceHistory::normalizeUnlockKind(unlockKind) == QStringLiteral("pin")) ? 1 : 0;
+    QByteArray hex = utf8.isEmpty() ? QByteArrayLiteral("-") : utf8.toHex();
+    QByteArray cmd = QByteArrayLiteral("UNLOCK ") + QByteArray::number(kindVal) + ' '
+        + (sendSas ? '1' : '0') + ' ' + hex + '\n';
+    sendEmbeddedCommand(cmd);
+    if (!utf8.isEmpty()) std::fill(utf8.begin(), utf8.end(), '\0');
+    if (!hex.isEmpty()) std::fill(hex.begin(), hex.end(), '\0');
+    if (!cmd.isEmpty()) std::fill(cmd.begin(), cmd.end(), '\0');
+}
+
+void SessionLauncher::unlockRemoteNow(bool sendSas)
+{
+    if (!m_hasActiveSession || !m_activeSessionEmbedded || !m_remoteLocked || !m_remoteCanUnlock || m_remoteUnlockBusy) {
+        return;
+    }
+    if (m_remoteSessionDeviceId.isEmpty() || m_activeSessionFingerprint.isEmpty()) {
+        return;
+    }
+    const auto *dev = m_history.find(m_remoteSessionDeviceId);
+    if (dev == nullptr || dev->fingerprint != m_activeSessionFingerprint || !dev->hasUnlockSecret()) {
+        return;
+    }
+    QString secret = dev->unlockSecret();
+    if (secret.isEmpty()) {
+        m_remoteUnlockError = true;
+        m_remoteUnlockStatusText = tr("无法读取本地加密解锁凭据，请重新设置");
+        emit remoteUnlockChanged();
+        return;
+    }
+    m_remoteUnlockBusy = true;
+    m_remoteUnlockError = false;
+    m_remoteUnlockStatusText = tr("正在使用本地凭据解锁远端…");
+    if (m_remoteUnlockTimeoutTimer != nullptr) {
+        m_remoteUnlockTimeoutTimer->start();
+    }
+    emit remoteUnlockChanged();
+    sendUnlockPayload(secret, dev->unlockKind, sendSas);
+    secret.fill(QChar(0));
+}
+
+bool SessionLauncher::unlockRemoteWithSecret(const QString &plainSecret, const QString &unlockKind,
+                                             bool saveToDevice, bool autoUnlock, bool sendSas)
+{
+    QByteArray utf8 = plainSecret.toUtf8();
+    const bool validSecret =
+        pf::client::is_valid_unlock_secret(std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
+    const qsizetype utf8Size = utf8.size();
+    if (!utf8.isEmpty()) {
+        std::fill(utf8.begin(), utf8.end(), '\0');
+    }
+    if (!validSecret) {
+        m_remoteUnlockError = true;
+        if (utf8Size == 0) {
+            m_remoteUnlockStatusText = tr("请输入解锁密码或 PIN 码");
+        } else if (utf8Size > 128) {
+            m_remoteUnlockStatusText = tr("解锁密码长度不能超过 128 字节（UTF-8）");
+        } else {
+            m_remoteUnlockStatusText = tr("解锁密码包含不支持的控制字符，请重新输入");
+        }
+        emit remoteUnlockChanged();
+        return false;
+    }
+
+    const QString normKind = DeviceHistory::normalizeUnlockKind(unlockKind);
+    if (saveToDevice && !m_remoteSessionDeviceId.isEmpty()) {
+        saveDeviceUnlockCredential(m_remoteSessionDeviceId, plainSecret, normKind, autoUnlock);
+    }
+    if (!m_hasActiveSession || !m_remoteLocked || !m_remoteCanUnlock) {
+        m_remoteUnlockError = true;
+        m_remoteUnlockStatusText = tr("当前会话未处于可解锁的锁屏状态");
+        emit remoteUnlockChanged();
+        return false;
+    }
+    if (m_remoteUnlockBusy) {
+        m_remoteUnlockError = true;
+        m_remoteUnlockStatusText = tr("正在解锁中，请稍候…");
+        emit remoteUnlockChanged();
+        return false;
+    }
+    m_autoUnlockAttemptedForLockCycle = true;
+    m_remoteUnlockBusy = true;
+    m_remoteUnlockError = false;
+    m_remoteUnlockStatusText = tr("正在解锁远端…");
+    if (m_remoteUnlockTimeoutTimer != nullptr) {
+        m_remoteUnlockTimeoutTimer->start();
+    }
+    emit remoteUnlockChanged();
+    sendUnlockPayload(plainSecret, normKind, sendSas);
+    return true;
+}
+
+void SessionLauncher::sendRemoteCtrlAltDel()
+{
+    if (!m_hasActiveSession || !m_remoteCanUnlock) {
+        return;
+    }
+    sendUnlockPayload(QString(), QStringLiteral("password"), true);
+}
+
+void SessionLauncher::maybeAutoUnlockRemote()
+{
+    if (!m_hasActiveSession || !m_remoteSessionConnected || !m_remoteLocked || !m_remoteCanUnlock
+        || m_remoteUnlockBusy || m_autoUnlockAttemptedForLockCycle) {
+        return;
+    }
+    if (m_remoteSessionDeviceId.isEmpty() || m_activeSessionFingerprint.isEmpty()) {
+        return;
+    }
+    const auto *dev = m_history.find(m_remoteSessionDeviceId);
+    if (dev == nullptr || dev->fingerprint != m_activeSessionFingerprint || !dev->hasUnlockSecret() || !dev->autoUnlock) {
+        return;
+    }
+    // 单次锁屏周期内仅自动尝试 1 次，防止密码变更时反复错码导致 Windows 账号被锁定。
+    m_autoUnlockAttemptedForLockCycle = true;
+    unlockRemoteNow(false);
 }
 
 void SessionLauncher::setRemoteAudioMuted(bool muted)
@@ -978,6 +1458,131 @@ void SessionLauncher::parseRemoteDisplaysLine(const QByteArray &payload)
     }
 }
 
+void SessionLauncher::parseRemoteDisplayModesLine(const QByteArray &payload)
+{
+    const QStringList tokens = QString::fromUtf8(payload).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    if (tokens.size() < 4) {
+        return;
+    }
+    const bool modified = (tokens[0] == QStringLiteral("1"));
+    bool okOw = false;
+    bool okOh = false;
+    bool okCnt = false;
+    const int origW = tokens[1].toInt(&okOw);
+    const int origH = tokens[2].toInt(&okOh);
+    const int count = tokens[3].toInt(&okCnt);
+    if (!okOw || !okOh || !okCnt || count < 0 || count > static_cast<int>(PF_MAX_DISPLAY_MODES)) {
+        return;
+    }
+    QVariantList nextModes;
+    nextModes.reserve(count);
+    for (int i = 4; i < tokens.size(); ++i) {
+        const QStringList fields = tokens[i].split(QLatin1Char(','));
+        if (fields.size() < 3) {
+            continue;
+        }
+        bool okW = false;
+        bool okH = false;
+        bool okHz = false;
+        const int w = fields[0].toInt(&okW);
+        const int h = fields[1].toInt(&okH);
+        const int hz = fields[2].toInt(&okHz);
+        if (!okW || !okH || !okHz || w <= 0 || h <= 0) {
+            continue;
+        }
+        QVariantMap item;
+        item.insert(QStringLiteral("width"), w);
+        item.insert(QStringLiteral("height"), h);
+        item.insert(QStringLiteral("refreshHz"), hz);
+        item.insert(QStringLiteral("label"),
+                    hz > 0 ? QStringLiteral("%1×%2 · %3Hz").arg(w).arg(h).arg(hz)
+                           : QStringLiteral("%1×%2").arg(w).arg(h));
+        nextModes.push_back(item);
+    }
+    if (nextModes != m_remoteDisplayModes || modified != m_remoteDisplayModeModified
+        || origW != m_remoteOriginalPhysicalWidth || origH != m_remoteOriginalPhysicalHeight) {
+        m_remoteDisplayModes = nextModes;
+        m_remoteDisplayModeModified = modified;
+        m_remoteOriginalPhysicalWidth = origW;
+        m_remoteOriginalPhysicalHeight = origH;
+        emit remoteDisplayModesChanged();
+    }
+}
+
+void SessionLauncher::parseRemoteLockStateLine(const QByteArray &payload)
+{
+    const QStringList tokens = QString::fromUtf8(payload).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    const QHash<QString, QString> kv = parseKeyValues(tokens, 0);
+    if (!kv.contains(QStringLiteral("locked"))) {
+        return;
+    }
+    const bool locked = (kv.value(QStringLiteral("locked")) == QStringLiteral("1"));
+    const bool canUnlock = (kv.value(QStringLiteral("can_unlock")) == QStringLiteral("1"));
+    const bool changed = (locked != m_remoteLocked || canUnlock != m_remoteCanUnlock);
+    m_remoteLocked = locked;
+    m_remoteCanUnlock = canUnlock;
+    if (!locked) {
+        if (m_remoteUnlockTimeoutTimer != nullptr) {
+            m_remoteUnlockTimeoutTimer->stop();
+        }
+        m_autoUnlockAttemptedForLockCycle = false;
+        m_remoteUnlockBusy = false;
+        m_remoteUnlockError = false;
+        m_remoteUnlockStatusText.clear();
+    }
+    if (changed || !locked) {
+        emit remoteUnlockChanged();
+    }
+    if (locked && canUnlock) {
+        maybeAutoUnlockRemote();
+    }
+}
+
+void SessionLauncher::parseRemoteUnlockResultLine(const QByteArray &payload)
+{
+    const QStringList tokens = QString::fromUtf8(payload).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    const QHash<QString, QString> kv = parseKeyValues(tokens, 0);
+    bool okStatus = false;
+    const int st = kv.value(QStringLiteral("status")).toInt(&okStatus);
+    if (!okStatus) {
+        return;
+    }
+    m_remoteUnlockBusy = false;
+    if (m_remoteUnlockTimeoutTimer != nullptr) {
+        m_remoteUnlockTimeoutTimer->stop();
+    }
+    switch (st) {
+    case PF_UNLOCK_STATUS_OK:
+        m_remoteUnlockError = false;
+        m_remoteUnlockStatusText.clear();
+        break;
+    case PF_UNLOCK_STATUS_NOT_LOCKED:
+        m_remoteLocked = false;
+        m_autoUnlockAttemptedForLockCycle = false;
+        m_remoteUnlockError = false;
+        m_remoteUnlockStatusText.clear();
+        break;
+    case PF_UNLOCK_STATUS_UNSUPPORTED:
+        m_remoteUnlockError = true;
+        m_remoteUnlockStatusText = tr("被控端未运行系统服务，无法解锁锁屏桌面");
+        break;
+    case PF_UNLOCK_STATUS_BUSY:
+        m_remoteUnlockBusy = true;
+        m_remoteUnlockError = false;
+        m_remoteUnlockStatusText = tr("正在解锁远端…");
+        if (m_remoteUnlockTimeoutTimer != nullptr) {
+            m_remoteUnlockTimeoutTimer->start();
+        }
+        break;
+    case PF_UNLOCK_STATUS_FAILED:
+    default:
+        m_remoteUnlockError = true;
+        m_remoteUnlockStatusText = tr("解锁未完成，请核对已保存的密码/PIN 或手动点击密码框后重试");
+        break;
+    }
+    emit remoteUnlockChanged();
+}
+
 void SessionLauncher::parseRemoteToolbarLine(const QByteArray &payload)
 {
     const QStringList tokens = QString::fromUtf8(payload).split(QLatin1Char(' '), Qt::SkipEmptyParts);
@@ -1017,8 +1622,33 @@ void SessionLauncher::parseRemoteToolbarLine(const QByteArray &payload)
             telemetryChanged = true;
         }
     }
+    if (kv.contains(QStringLiteral("target_kbps"))) {
+        bool okTk = false;
+        const int tk = kv.value(QStringLiteral("target_kbps")).toInt(&okTk);
+        if (okTk && tk >= 0 && tk != m_remoteTargetBitrateKbps) {
+            m_remoteTargetBitrateKbps = tk;
+            telemetryChanged = true;
+        }
+    }
+    if (kv.contains(QStringLiteral("rx_kbps"))) {
+        bool okRk = false;
+        const int rk = kv.value(QStringLiteral("rx_kbps")).toInt(&okRk);
+        if (okRk && rk >= 0 && rk != m_remoteRxBitrateKbps) {
+            m_remoteRxBitrateKbps = rk;
+            telemetryChanged = true;
+        }
+    }
     if (telemetryChanged) {
         emit remoteTelemetryChanged();
+    }
+    if (kv.contains(QStringLiteral("abr_disabled"))) {
+        const QString modeStr = kv.value(QStringLiteral("abr_disabled")) == QStringLiteral("1")
+            ? QStringLiteral("fixed")
+            : QStringLiteral("auto");
+        if (modeStr != m_remoteBitrateMode) {
+            m_remoteBitrateMode = modeStr;
+            emit remoteStreamConfigChanged();
+        }
     }
 
     bool formatChanged = false;
@@ -1183,17 +1813,291 @@ bool SessionLauncher::agentSupported() const
 #endif
 }
 
+QObject *SessionLauncher::agent() const
+{
+    return agentInRemoteMode() ? static_cast<QObject *>(m_agent) : static_cast<QObject *>(m_localAgent);
+}
+
+bool SessionLauncher::agentInRemoteMode() const
+{
+    return m_hasActiveSession && !m_windowHiddenInTray && !m_windowMinimized;
+}
+
+QString SessionLauncher::activeAgentTargetLabel() const
+{
+    if (!agentInRemoteMode()) {
+        return tr("本机");
+    }
+    if (!m_remoteSessionLabel.isEmpty()) {
+        return m_remoteSessionLabel;
+    }
+    if (!m_remoteSessionTarget.isEmpty()) {
+        return m_remoteSessionTarget;
+    }
+    return tr("远端电脑");
+}
+
+QRect SessionLauncher::localAgentOverlayRect() const
+{
+    const QList<QScreen *> screens = QGuiApplication::screens();
+    QScreen *picked = nullptr;
+    if (m_localAgent != nullptr && !screens.isEmpty()) {
+        const QString target = m_localAgent->displayTarget().trimmed();
+        if (!target.isEmpty() && target.compare(QStringLiteral("auto"), Qt::CaseInsensitive) != 0) {
+            bool okIdx = false;
+            const int oneBased = target.toInt(&okIdx);
+            if (okIdx && oneBased >= 1 && oneBased <= screens.size()) {
+                picked = screens.at(oneBased - 1);
+            } else {
+                for (QScreen *s : screens) {
+                    if (s != nullptr && s->name().compare(target, Qt::CaseInsensitive) == 0) {
+                        picked = s;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (picked == nullptr) {
+        picked = QGuiApplication::primaryScreen();
+    }
+    if (picked == nullptr && !screens.isEmpty()) {
+        picked = screens.first();
+    }
+    return picked != nullptr ? picked->geometry() : QRect(0, 0, 1920, 1080);
+}
+
+void SessionLauncher::setAgentBarEnabled(bool enabled)
+{
+    if (m_agentBarEnabled == enabled) {
+        return;
+    }
+    if (enabled && !agentInRemoteMode()) {
+        rememberPreviousForegroundWindow();
+    }
+    m_agentBarEnabled = enabled;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("agent/barEnabled"), m_agentBarEnabled);
+    }
+    syncUnifiedAgentState();
+}
+
+void SessionLauncher::toggleAgentBar()
+{
+    if (!agentSupported()) {
+        return;
+    }
+    setAgentBarEnabled(!m_agentBarEnabled);
+}
+
+void SessionLauncher::setWindowMinimized(bool minimized)
+{
+    if (m_windowMinimized == minimized) {
+        return;
+    }
+    m_windowMinimized = minimized;
+    syncUnifiedAgentState();
+}
+
+void SessionLauncher::setWindowCaptureExcluded(QWindow *window, bool excluded)
+{
+#if defined(_WIN32)
+    if (window == nullptr) {
+        return;
+    }
+    static constexpr char kFilterName[] = "__pfCaptureExclusionFilter";
+    auto *filter = static_cast<CaptureExclusionFilter *>(
+        window->findChild<QObject *>(QLatin1String(kFilterName), Qt::FindDirectChildrenOnly));
+    if (filter == nullptr) {
+        filter = new CaptureExclusionFilter(window);
+        filter->setObjectName(QLatin1String(kFilterName));
+    }
+    filter->setExcluded(excluded);
+#else
+    Q_UNUSED(window);
+    Q_UNUSED(excluded);
+#endif
+}
+
+void SessionLauncher::rememberPreviousForegroundWindow()
+{
+#if defined(_WIN32)
+    HWND fg = GetForegroundWindow();
+    if (fg != nullptr && !isWin32HwndOwnedByPlayfast(fg)) {
+        m_prevExternalForegroundHwnd = reinterpret_cast<quintptr>(fg);
+    }
+#endif
+}
+
+void SessionLauncher::restorePreviousForegroundWindow()
+{
+#if defined(_WIN32)
+    HWND target = reinterpret_cast<HWND>(m_prevExternalForegroundHwnd);
+    if (target != nullptr && IsWindow(target) && IsWindowVisible(target) && !IsIconic(target)
+        && !isWin32HwndOwnedByPlayfast(target)) {
+        SetForegroundWindow(target);
+    }
+#endif
+}
+
+void SessionLauncher::saveAgentBarPosition(int pillX, int pillY)
+{
+    const bool changed = (!m_agentBarHasCustomPos || m_agentBarPosX != pillX || m_agentBarPosY != pillY);
+    m_agentBarHasCustomPos = true;
+    m_agentBarPosX = pillX;
+    m_agentBarPosY = pillY;
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    settings.setValue(QStringLiteral("agent/barHasCustomPos"), true);
+    settings.setValue(QStringLiteral("agent/barPosX"), pillX);
+    settings.setValue(QStringLiteral("agent/barPosY"), pillY);
+    if (changed) {
+        emit agentBarPosChanged();
+    }
+}
+
+void SessionLauncher::resetAgentBarPosition()
+{
+    if (!m_agentBarHasCustomPos && m_agentBarPosX == 0 && m_agentBarPosY == 0) {
+        return;
+    }
+    m_agentBarHasCustomPos = false;
+    m_agentBarPosX = 0;
+    m_agentBarPosY = 0;
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    settings.setValue(QStringLiteral("agent/barHasCustomPos"), false);
+    settings.remove(QStringLiteral("agent/barPosX"));
+    settings.remove(QStringLiteral("agent/barPosY"));
+    emit agentBarPosChanged();
+}
+
+QRect SessionLauncher::screenBoundsForPoint(int x, int y) const
+{
+    const QList<QScreen *> screens = QGuiApplication::screens();
+    const QPoint pt(x, y);
+    for (QScreen *s : screens) {
+        if (s != nullptr && s->geometry().contains(pt)) {
+            return s->geometry();
+        }
+    }
+    QScreen *primary = QGuiApplication::primaryScreen();
+    if (primary != nullptr) {
+        return primary->geometry();
+    }
+    if (!screens.isEmpty() && screens.first() != nullptr) {
+        return screens.first()->geometry();
+    }
+    return QRect(0, 0, 1920, 1080);
+}
+
+QPoint SessionLauncher::clampAgentBarPosition(int pillX, int pillY, int barWidth, int barHeight) const
+{
+    const int w = std::max(1, barWidth);
+    const int h = std::max(1, barHeight);
+    const QRect bounds = screenBoundsForPoint(pillX + w / 2, pillY + h / 2);
+    constexpr int kMargin = 8;
+    const int minX = bounds.x() + kMargin;
+    const int maxX = std::max(minX, bounds.x() + bounds.width() - w - kMargin);
+    const int minY = bounds.y() + kMargin;
+    const int maxY = std::max(minY, bounds.y() + bounds.height() - h - kMargin);
+    return QPoint(std::clamp(pillX, minX, maxX), std::clamp(pillY, minY, maxY));
+}
+
+void SessionLauncher::syncMainWindowCaptureExclusion()
+{
+#if defined(_WIN32)
+    if (m_hostWindow == nullptr) {
+        return;
+    }
+    // AgentFloatingWindow already excludes its own HWND from capture; never black out the main window
+    // when this PC acts as a controlled host while the local AI bar is enabled.
+    const bool needExclude = m_captureExcluded;
+    if (needExclude == m_hostWindowExcludedApplied) {
+        return;
+    }
+    setWindowCaptureExcluded(m_hostWindow, needExclude);
+    m_hostWindowExcludedApplied = needExclude;
+#endif
+}
+
+void SessionLauncher::syncUnifiedAgentState()
+{
+    if (!agentSupported()) {
+        return;
+    }
+    if (m_localAgentBridge != nullptr) {
+        m_localAgentBridge->setPreferServicePipe(m_serviceManaged);
+    }
+
+    const bool nextRemote = agentInRemoteMode();
+    const bool switchedToRemote = (!m_lastAgentInRemoteMode && nextRemote);
+    const bool switchedToLocal = (m_lastAgentInRemoteMode && !nextRemote);
+    m_lastAgentInRemoteMode = nextRemote;
+
+    if (switchedToRemote) {
+        // 一旦连接远端或切回远控窗口，立刻停止本机 AI 任务与本机麦克风，防止本机串台误操作。
+        if (m_localAgent != nullptr) {
+            if (m_localAgent->liveOn()) {
+                m_localAgent->setLive(false);
+            }
+            m_localAgent->stopTask(true);
+            m_localAgent->setBarVisible(false);
+        }
+        if (m_localAgentBridge != nullptr) {
+            m_localAgentBridge->stopMicrophone();
+        }
+    } else if (switchedToLocal) {
+        // 最小化远控窗口切回本机时，远端运行中的任务可继续在远端后台跑完，仅释放远端语音麦克风。
+        if (m_agent != nullptr) {
+            if (m_agent->liveOn()) {
+                m_agent->setLive(false);
+            }
+            m_agent->setBarVisible(false);
+        }
+    }
+
+    if (nextRemote) {
+        if (m_agent != nullptr) {
+            m_agent->setBarVisible(m_agentBarEnabled);
+        }
+    } else {
+        if (m_agentBarEnabled) {
+            if (m_localAgent != nullptr && !m_localAgentConnected) {
+                m_localAgentConnected = true;
+                m_localAgent->onRemoteConnected();
+            }
+            if (m_localAgentBridge != nullptr) {
+                m_localAgentBridge->ensureConnected();
+            }
+            if (m_localAgent != nullptr) {
+                m_localAgent->setBarVisible(true);
+            }
+        } else {
+            if (m_localAgent != nullptr) {
+                m_localAgent->stopTask(true);
+                m_localAgent->setBarVisible(false);
+                if (m_localAgentConnected) {
+                    m_localAgent->onRemoteDisconnected();
+                    m_localAgentConnected = false;
+                }
+            }
+            if (m_localAgentBridge != nullptr) {
+                m_localAgentBridge->stop();
+            }
+        }
+    }
+
+    syncMainWindowCaptureExclusion();
+    emit activeAgentChanged();
+}
+
 void SessionLauncher::clearActiveSessionState(bool emitClosed)
 {
     if (m_agent) {
         m_agent->onRemoteDisconnected();
     }
-#if defined(_WIN32)
-    if (m_captureExcluded && m_hostWindow) {
-        SetWindowDisplayAffinity(reinterpret_cast<HWND>(m_hostWindow->winId()), WDA_NONE);
-    }
     m_captureExcluded = false;
-#endif
+    syncMainWindowCaptureExclusion();
     m_activeSessionProcess = nullptr;
     m_activeSessionUserClosed.reset();
     m_activeSessionEmbedded = false;
@@ -1203,10 +2107,13 @@ void SessionLauncher::clearActiveSessionState(bool emitClosed)
         || !m_remoteSessionPlatform.isEmpty()
         || !m_remoteSessionStatus.isEmpty() || !m_remoteSessionStats.isEmpty();
     const bool telemetryChanged = (m_remoteVideoWidth != 0 || m_remoteVideoHeight != 0
-                                   || m_remoteLatencyMs >= 0.0 || m_remoteRttMs >= 0.0);
+                                   || m_remoteLatencyMs >= 0.0 || m_remoteRttMs >= 0.0
+                                   || m_remoteTargetBitrateKbps != 0 || m_remoteRxBitrateKbps != 0);
     const bool displaysChanged = (!m_remoteDisplays.isEmpty() || m_remoteActiveDisplayIndex != -1
                                   || m_remoteDisplayCount != 0 || m_remotePhysicalWidth != 0
                                   || m_remotePhysicalHeight != 0);
+    const bool displayModesChanged = (!m_remoteDisplayModes.isEmpty() || m_remoteDisplayModeModified
+                                      || m_remoteOriginalPhysicalWidth != 0 || m_remoteOriginalPhysicalHeight != 0);
     const bool formatChanged = (m_remoteActiveCodec != 0 || m_remoteActiveChroma444
                                 || m_remoteCommonFormatMask != 0 || !m_remoteAvailableFormats.isEmpty());
     const bool connectionChanged = (m_remoteConnectionMode != 0 || m_remoteConnectionSwitching
@@ -1238,6 +2145,24 @@ void SessionLauncher::clearActiveSessionState(bool emitClosed)
     m_remoteVideoHeight = 0;
     m_remotePhysicalWidth = 0;
     m_remotePhysicalHeight = 0;
+    m_remoteTargetBitrateKbps = 0;
+    m_remoteRxBitrateKbps = 0;
+    m_remoteDisplayModes.clear();
+    m_remoteDisplayModeModified = false;
+    m_remoteOriginalPhysicalWidth = 0;
+    m_remoteOriginalPhysicalHeight = 0;
+    if (m_remoteUnlockTimeoutTimer != nullptr) {
+        m_remoteUnlockTimeoutTimer->stop();
+    }
+    m_remoteLocked = false;
+    m_remoteCanUnlock = false;
+    m_remoteUnlockBusy = false;
+    m_remoteUnlockError = false;
+    m_autoUnlockAttemptedForLockCycle = false;
+    m_remoteUnlockStatusText.clear();
+    m_remoteResolutionMode = m_defaultResolutionMode;
+    m_remoteBitrateMode = m_defaultBitrateMode;
+    m_remoteBitrateKbps = m_defaultBitrateKbps;
     m_remoteLatencyMs = -1.0;
     m_remoteRttMs = -1.0;
     m_remoteDisplays.clear();
@@ -1257,6 +2182,11 @@ void SessionLauncher::clearActiveSessionState(bool emitClosed)
     if (displaysChanged) {
         emit remoteDisplaysChanged();
     }
+    if (displayModesChanged) {
+        emit remoteDisplayModesChanged();
+    }
+    emit remoteUnlockChanged();
+    emit remoteStreamConfigChanged();
     if (formatChanged) {
         emit remoteFormatChanged();
     }
@@ -1269,6 +2199,7 @@ void SessionLauncher::clearActiveSessionState(bool emitClosed)
     if (emitClosed) {
         emit remoteSessionClosed();
     }
+    syncUnifiedAgentState();
 }
 
 void SessionLauncher::sendEmbeddedCommand(const QByteArray &line)
@@ -1655,6 +2586,67 @@ void SessionLauncher::setGrabSystemKeysByDefault(bool grab)
     emit sessionOptionsChanged();
     if (m_hasActiveSession) {
         setRemoteSystemKeysGrabbed(grab);
+    }
+}
+
+void SessionLauncher::setDefaultResolutionMode(const QString &mode)
+{
+    const QString norm = QString::fromStdString(pf::client::normalize_resolution_mode(mode.toStdString()));
+    if (m_defaultResolutionMode == norm && (!m_hasActiveSession || m_remoteResolutionMode == norm)) {
+        return;
+    }
+    m_defaultResolutionMode = norm;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("remote/resolutionMode"), norm);
+    }
+    emit sessionOptionsChanged();
+    if (m_hasActiveSession) {
+        setRemoteResolutionMode(norm);
+    } else if (m_remoteResolutionMode != norm) {
+        m_remoteResolutionMode = norm;
+        emit remoteStreamConfigChanged();
+    }
+}
+
+void SessionLauncher::setDefaultBitrateMode(const QString &mode)
+{
+    const QString norm = QString::fromStdString(pf::client::normalize_bitrate_mode(mode.toStdString()));
+    if (m_defaultBitrateMode == norm && (!m_hasActiveSession || m_remoteBitrateMode == norm)) {
+        return;
+    }
+    m_defaultBitrateMode = norm;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("remote/bitrateMode"), norm);
+    }
+    emit sessionOptionsChanged();
+    if (m_hasActiveSession) {
+        applySessionBitrateOnly(m_remoteBitrateKbps, norm == QStringLiteral("fixed"));
+    } else if (m_remoteBitrateMode != norm) {
+        m_remoteBitrateMode = norm;
+        emit remoteStreamConfigChanged();
+    }
+}
+
+void SessionLauncher::setDefaultBitrateKbps(int kbps)
+{
+    const int clamped = static_cast<int>(
+        pf::client::clamp_stream_bitrate_kbps(kbps > 0 ? static_cast<uint32_t>(kbps) : 0u));
+    if (m_defaultBitrateKbps == clamped && (!m_hasActiveSession || m_remoteBitrateKbps == clamped)) {
+        return;
+    }
+    m_defaultBitrateKbps = clamped;
+    {
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        settings.setValue(QStringLiteral("remote/bitrateKbps"), clamped);
+    }
+    emit sessionOptionsChanged();
+    if (m_hasActiveSession) {
+        applySessionBitrateOnly(clamped, m_remoteBitrateMode == QStringLiteral("fixed"));
+    } else if (m_remoteBitrateKbps != clamped) {
+        m_remoteBitrateKbps = clamped;
+        emit remoteStreamConfigChanged();
     }
 }
 
@@ -2253,6 +3245,15 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
     if (!m_grabSystemKeysByDefault) {
         sessionArgs.push_back(QStringLiteral("--no-grab-syskeys"));
     }
+    sessionArgs << QStringLiteral("--res-mode") << m_defaultResolutionMode
+                << QStringLiteral("--bitrate") << QString::number(m_defaultBitrateKbps);
+    if (m_defaultBitrateMode == QStringLiteral("fixed")) {
+        sessionArgs.push_back(QStringLiteral("--no-abr"));
+    }
+    m_remoteResolutionMode = m_defaultResolutionMode;
+    m_remoteBitrateMode = m_defaultBitrateMode;
+    m_remoteBitrateKbps = m_defaultBitrateKbps;
+    emit remoteStreamConfigChanged();
 
     auto *process = new QProcess(this);
     m_sessionProcesses.push_back(process);
@@ -2262,6 +3263,8 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
 
     const auto authenticated = std::make_shared<bool>(false);
     const auto userClosed = std::make_shared<bool>(false);
+    const auto lastErrorCode = std::make_shared<int>(0);
+    const auto lastErrorDetail = std::make_shared<std::string>();
 
     m_activeSessionProcess = process;
     m_activeSessionUserClosed = userClosed;
@@ -2303,12 +3306,27 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
     emit remoteConnectionChanged();
     emit remoteSessionChanged();
     emit remoteSessionStarted();
+    syncUnifiedAgentState();
 
-    const auto readEvents = [this, process, target, code, fingerprint, directIp, authenticated] {
+    const auto readEvents = [this, process, target, code, fingerprint, directIp, authenticated, lastErrorCode,
+                             lastErrorDetail] {
         while (process->canReadLine()) {
             const QByteArray rawLine = process->readLine();
             const QByteArray trimmed = rawLine.trimmed();
             if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (trimmed.startsWith("PF_ERROR ")) {
+                const QByteArray body = trimmed.mid(9);
+                const qsizetype sp = body.indexOf(' ');
+                bool okCode = false;
+                const int errCode = (sp > 0 ? body.left(sp) : body).toInt(&okCode);
+                if (okCode) {
+                    *lastErrorCode = errCode;
+                    if (sp > 0) {
+                        *lastErrorDetail = body.mid(sp + 1).trimmed().toStdString();
+                    }
+                }
                 continue;
             }
             if (!*authenticated && trimmed.startsWith("PF_AUTHENTICATED ")) {
@@ -2350,6 +3368,11 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                             m_remoteSessionDeviceId = authId;
                             m_remoteSessionDirectIp = true;
                         }
+                        if (const auto peer = pf::client::parse_authenticated_event(
+                                std::string_view(trimmed.constData(), static_cast<size_t>(trimmed.size())));
+                            peer.has_value() && !peer->cert_fingerprint.empty()) {
+                            m_activeSessionFingerprint = QString::fromStdString(peer->cert_fingerprint);
+                        }
                         const QString hostName = extractAuthHostName(trimmed);
                         if (!hostName.isEmpty()) {
                             m_remoteSessionLabel = hostName;
@@ -2363,9 +3386,12 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                         }
                         emit remoteConnectionChanged();
                         emit remoteSessionChanged();
+                        emit remoteUnlockChanged();
+                        maybeAutoUnlockRemote();
                         if (m_agent) {
                             m_agent->onRemoteConnected();
                         }
+                        syncUnifiedAgentState();
                     }
                     emit sessionAuthenticated(target);
                 }
@@ -2376,8 +3402,8 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
             }
 #if defined(_WIN32)
             if (trimmed == "PF_LOCAL_PEER" && m_hostWindow && m_activeSessionEmbedded) {
-                m_captureExcluded = SetWindowDisplayAffinity(reinterpret_cast<HWND>(m_hostWindow->winId()),
-                                                             WDA_EXCLUDEFROMCAPTURE) != FALSE;
+                m_captureExcluded = true;
+                syncMainWindowCaptureExclusion();
                 continue;
             }
 #endif
@@ -2401,6 +3427,12 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                 }
             } else if (trimmed.startsWith("PF_DISPLAYS ")) {
                 parseRemoteDisplaysLine(trimmed.mid(12));
+            } else if (trimmed.startsWith("PF_DISPLAY_MODES ")) {
+                parseRemoteDisplayModesLine(trimmed.mid(17));
+            } else if (trimmed.startsWith("PF_LOCK_STATE ")) {
+                parseRemoteLockStateLine(trimmed.mid(14));
+            } else if (trimmed.startsWith("PF_UNLOCK_RESULT ")) {
+                parseRemoteUnlockResultLine(trimmed.mid(17));
             } else if (trimmed.startsWith("PF_TOOLBAR ")) {
                 parseRemoteToolbarLine(trimmed.mid(11));
             } else if (trimmed == "PF_TOGGLE_FULLSCREEN") {
@@ -2475,8 +3507,8 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
     });
     connect(process, &QProcess::finished, this,
             [this, process, target, code, fingerprint, directIp, usedSavedFormat, readEvents, authenticated,
-             userClosed, ignoreSavedFormat, pathOverride,
-             busyRetriesLeft](int exitCode, QProcess::ExitStatus status) {
+             userClosed, ignoreSavedFormat, pathOverride, busyRetriesLeft, lastErrorCode,
+             lastErrorDetail](int exitCode, QProcess::ExitStatus status) {
                 readEvents();
                 m_sessionProcesses.removeOne(process);
                 if (m_activeSessions > 0) {
@@ -2528,30 +3560,35 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                 if (!*userClosed) {
                     if (status == QProcess::CrashExit) {
                         emit sessionError(target, tr("会话进程异常退出"));
-                    } else if (pathOverride != PathOverride::Default && !*authenticated) {
-                        emit sessionError(target,
-                                          pathOverride == PathOverride::ForceRelay
-                                              ? tr("切换到 UDP 中继失败，请稍后重新连接")
-                                              : tr("切回 P2P 直连失败，请稍后重新连接"));
-                    } else if (exitCode == pf::session_exit::busy) {
-                        emit sessionError(target, tr("对方设备正忙，请稍后再连接。无需重新配对。"));
-                    } else if (exitCode == pf::session_exit::auth) {
-                        if (pf::session_exit::clear_code(exitCode, directIp) && !fingerprint.isEmpty()
+                    } else if (exitCode == 0 && *lastErrorCode == 0 && !*authenticated) {
+                        emit sessionError(target, tr("连接已取消"));
+                    } else if (exitCode != 0 || *lastErrorCode < 0) {
+                        pf::client::SessionFailureContext ctx{};
+                        ctx.error_code = *lastErrorCode;
+                        if (ctx.error_code == 0) {
+                            if (exitCode == pf::session_exit::busy) {
+                                ctx.error_code = PF_ERR_BUSY;
+                            } else if (exitCode == pf::session_exit::auth) {
+                                ctx.error_code = PF_ERR_AUTH;
+                            } else if (exitCode == pf::session_exit::unsupported) {
+                                ctx.error_code = PF_ERR_UNSUPPORTED;
+                            } else {
+                                ctx.error_code = PF_ERR_CONNECTION;
+                            }
+                        }
+                        ctx.raw_detail = *lastErrorDetail;
+                        ctx.direct_ip = directIp;
+                        ctx.authenticated = *authenticated;
+                        ctx.path_switching = (pathOverride != PathOverride::Default);
+                        ctx.switching_to_relay = (pathOverride == PathOverride::ForceRelay);
+                        const pf::client::SessionFailureInfo info = pf::client::classify_session_failure(ctx);
+                        if (info.should_invalidate_saved_code && !fingerprint.isEmpty()
                             && m_history.invalidateCode(target, fingerprint, code)) {
                             QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
                             m_history.save(settings);
                         }
-                        emit sessionError(target,
-                                          directIp ? tr("认证失败，请确认伙伴的 IP 地址并重新输入当前的配对码")
-                                                   : tr("认证失败，请确认控制码并重新输入伙伴的当前的配对码"));
-                    } else if (exitCode != 0) {
-                        emit sessionError(target,
-                                          *authenticated
-                                              ? tr("远程会话已断开")
-                                              : (directIp ? tr("未能连接，请确认伙伴的 IP 地址、端口和配对码正确")
-                                                          : tr("未能连接，请确认伙伴的在线、控制码和配对码正确")));
-                    } else if (!*authenticated) {
-                        emit sessionError(target, tr("连接已取消"));
+                        emit sessionError(target, QString::fromUtf8(info.user_message.data(),
+                                                                    static_cast<qsizetype>(info.user_message.size())));
                     }
                 }
                 process->deleteLater();
@@ -2629,6 +3666,9 @@ void SessionLauncher::startServicePollWorker()
                             markServiceOnboardingCompleted();
                             // 停掉用户态 host，避免与 SYSTEM 服务 Worker 抢占同一端口。
                             stopLocalHost();
+                            if (m_localAgentBridge != nullptr) {
+                                m_localAgentBridge->setPreferServicePipe(true);
+                            }
                             // 首次切换至 SYSTEM 服务托管时，在后台轮询线程同步本机自定义中转服务器配置（不阻塞 UI 线程）。
                             if (!m_serverAddress.isEmpty() && !snap.signaling_online) {
                                 {
@@ -2720,6 +3760,9 @@ void SessionLauncher::startServicePollWorker()
                     if (leftManaged) {
                         m_serviceManaged = false;
                         m_hostDesktopName.clear();
+                        if (m_localAgentBridge != nullptr) {
+                            m_localAgentBridge->setPreferServicePipe(false);
+                        }
                         reloadIdentity();
                         if (m_hostEnabled) {
                             startLocalHost();
@@ -2992,6 +4035,7 @@ void SessionLauncher::setWindowHiddenInTray(bool hidden)
     if (!hidden) {
         pollSystemServiceAsync();
     }
+    syncUnifiedAgentState();
 }
 
 #else
@@ -3007,7 +4051,11 @@ void SessionLauncher::dismissServiceOnboarding() {}
 void SessionLauncher::refreshServiceState() {}
 void SessionLauncher::setWindowHiddenInTray(bool hidden)
 {
+    if (m_windowHiddenInTray == hidden) {
+        return;
+    }
     m_windowHiddenInTray = hidden;
+    syncUnifiedAgentState();
 }
 
 #endif

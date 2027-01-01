@@ -11,6 +11,11 @@ QByteArray pairingContext(const QString &id, const QString &fingerprint)
     return (QStringLiteral("playfast/") + id + '/' + fingerprint).toLatin1();
 }
 
+QByteArray unlockContext(const QString &id, const QString &fingerprint)
+{
+    return (QStringLiteral("playfast/unlock/") + id + '/' + fingerprint).toLatin1();
+}
+
 void syncRecordToStore(pf::client::DeviceHistoryStore &store, const QList<DeviceHistory::Device> &devices)
 {
     store.clear();
@@ -25,6 +30,11 @@ void syncRecordToStore(pf::client::DeviceHistoryStore &store, const QList<Device
         rec.preferred_codec = d.preferredCodec.toStdString();
         rec.preferred_chroma_444 = d.preferredChroma444;
         rec.last_direct_address = d.lastDirectAddress.toStdString();
+        rec.encrypted_unlock_secret = d.protectedUnlockSecret.isEmpty()
+            ? (d.sessionOnlyUnlockSecret.isEmpty() ? std::string() : std::string("mem"))
+            : d.protectedUnlockSecret.toBase64().toStdString();
+        rec.unlock_kind = d.unlockKind.toStdString();
+        rec.auto_unlock = d.autoUnlock;
         store.upsert_confirmed(rec, false);
     }
 }
@@ -55,12 +65,34 @@ QString DeviceHistory::normalizeCodec(const QString &raw)
     return QString::fromStdString(pf::client::normalize_codec_name(raw.toStdString()));
 }
 
+QString DeviceHistory::normalizeUnlockKind(const QString &raw)
+{
+    return QString::fromStdString(pf::client::normalize_unlock_kind(raw.toStdString()));
+}
+
 QString DeviceHistory::Device::pairingCode() const
 {
     if (protectedCode.isEmpty())
         return sessionOnlyCode;
     const QString code = QString::fromLatin1(credentialBlob(protectedCode, pairingContext(id, fingerprint), false));
     return DeviceHistory::validCode(code) ? code : QString();
+}
+
+bool DeviceHistory::Device::hasUnlockSecret() const
+{
+    return !protectedUnlockSecret.isEmpty() || !sessionOnlyUnlockSecret.isEmpty();
+}
+
+QString DeviceHistory::Device::unlockSecret() const
+{
+    if (protectedUnlockSecret.isEmpty())
+        return sessionOnlyUnlockSecret;
+    QByteArray plain = credentialBlob(protectedUnlockSecret, unlockContext(id, fingerprint), false);
+    const QString out = QString::fromUtf8(plain);
+    if (!plain.isEmpty()) {
+        std::fill(plain.begin(), plain.end(), '\0');
+    }
+    return pf::client::is_valid_unlock_secret(out.toUtf8().toStdString()) ? out : QString();
 }
 
 bool DeviceHistory::confirm(const QString &expectedId, const QString &code, const QByteArray &event, const QString &expectedFingerprint)
@@ -77,6 +109,10 @@ bool DeviceHistory::confirm(const QString &expectedId, const QString &code, cons
     QString preferredCodec;
     bool preferredChroma444 = false;
     QString lastDirectAddress;
+    QByteArray protectedUnlockSecret;
+    QString sessionOnlyUnlockSecret;
+    QString unlockKind = QStringLiteral("password");
+    bool autoUnlock = true;
     if (const auto *existing = find(expectedId); existing && existing->fingerprint == fingerprint) {
         if (hostName.isEmpty())
             hostName = existing->hostName;
@@ -85,12 +121,17 @@ bool DeviceHistory::confirm(const QString &expectedId, const QString &code, cons
         preferredCodec = existing->preferredCodec;
         preferredChroma444 = existing->preferredChroma444;
         lastDirectAddress = existing->lastDirectAddress;
+        protectedUnlockSecret = existing->protectedUnlockSecret;
+        sessionOnlyUnlockSecret = existing->sessionOnlyUnlockSecret;
+        unlockKind = existing->unlockKind;
+        autoUnlock = existing->autoUnlock;
     }
 
     m_devices.removeIf([&](const Device &device) { return device.id == expectedId; });
     const auto secret = credentialBlob(code.toLatin1(), pairingContext(expectedId, fingerprint), true);
     m_devices.prepend({expectedId, hostName, platform, fingerprint, QDateTime::currentDateTimeUtc(), secret,
-                       secret.isEmpty() ? code : QString(), preferredCodec, preferredChroma444, lastDirectAddress});
+                       secret.isEmpty() ? code : QString(), preferredCodec, preferredChroma444, lastDirectAddress,
+                       protectedUnlockSecret, sessionOnlyUnlockSecret, unlockKind, autoUnlock});
     if (m_devices.size() > static_cast<qsizetype>(pf::client::kMaxSavedDevices))
         m_devices.removeLast();
     syncStore();
@@ -127,6 +168,52 @@ bool DeviceHistory::setDirectAddress(const QString &id, const QString &directAdd
             device.lastDirectAddress = clean;
             syncStore();
             return true;
+        }
+    }
+    return false;
+}
+
+bool DeviceHistory::setUnlockCredential(const QString &id, const QString &plainSecret, const QString &kind,
+                                        bool autoUnlock)
+{
+    const QString normKind = normalizeUnlockKind(kind);
+    for (Device &device : m_devices) {
+        if (device.id == id) {
+            if (!plainSecret.isEmpty()) {
+                QByteArray utf8 = plainSecret.toUtf8();
+                if (!pf::client::is_valid_unlock_secret(std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())))) {
+                    std::fill(utf8.begin(), utf8.end(), '\0');
+                    return false;
+                }
+                const QByteArray enc = credentialBlob(utf8, unlockContext(device.id, device.fingerprint), true);
+                std::fill(utf8.begin(), utf8.end(), '\0');
+                device.protectedUnlockSecret = enc;
+                device.sessionOnlyUnlockSecret = enc.isEmpty() ? plainSecret : QString();
+            } else if (!device.hasUnlockSecret()) {
+                return false;
+            }
+            device.unlockKind = normKind;
+            device.autoUnlock = autoUnlock;
+            syncStore();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DeviceHistory::clearUnlockCredential(const QString &id)
+{
+    for (Device &device : m_devices) {
+        if (device.id == id) {
+            const bool had = device.hasUnlockSecret();
+            device.protectedUnlockSecret.clear();
+            device.sessionOnlyUnlockSecret.clear();
+            device.unlockKind = QStringLiteral("password");
+            device.autoUnlock = true;
+            if (had) {
+                syncStore();
+            }
+            return had;
         }
     }
     return false;
@@ -174,7 +261,10 @@ QVariantList DeviceHistory::model() const
         result.append(QVariantMap{{"deviceId", device.id},
                                   {"hostName", device.hostName},
                                   {"platform", device.platform},
-                                  {"lastConnected", device.lastConnected.toLocalTime()}});
+                                  {"lastConnected", device.lastConnected.toLocalTime()},
+                                  {"hasUnlockSecret", device.hasUnlockSecret()},
+                                  {"unlockKind", device.unlockKind},
+                                  {"autoUnlock", device.autoUnlock}});
     }
     return result;
 }
@@ -194,8 +284,12 @@ void DeviceHistory::load(const QSettings &settings)
         const QString preferredCodec = normalizeCodec(row.value("preferredCodec").toString());
         const bool preferredChroma444 = !preferredCodec.isEmpty() && row.value("preferredChroma444").toBool();
         const QString directAddr = row.value("directAddress").toString().trimmed();
+        const QByteArray unlockBlob = row.value("unlockCredential").toByteArray();
+        const QString unlockKind = normalizeUnlockKind(row.value("unlockKind", QStringLiteral("password")).toString());
+        const bool autoUnlock = row.value("autoUnlock", true).toBool();
         m_devices.append({id, hostName, platform, fingerprint, row.value("lastConnected").toDateTime(),
-                          row.value("credential").toByteArray(), {}, preferredCodec, preferredChroma444, directAddr});
+                          row.value("credential").toByteArray(), {}, preferredCodec, preferredChroma444, directAddr,
+                          unlockBlob, {}, unlockKind, autoUnlock});
         if (m_devices.size() == static_cast<qsizetype>(pf::client::kMaxSavedDevices))
             break;
     }
@@ -218,6 +312,11 @@ void DeviceHistory::save(QSettings &settings) const
         }
         if (!device.lastDirectAddress.isEmpty()) {
             row.insert(QStringLiteral("directAddress"), device.lastDirectAddress);
+        }
+        if (!device.protectedUnlockSecret.isEmpty()) {
+            row.insert(QStringLiteral("unlockCredential"), device.protectedUnlockSecret);
+            row.insert(QStringLiteral("unlockKind"), device.unlockKind);
+            row.insert(QStringLiteral("autoUnlock"), device.autoUnlock);
         }
         entries.append(row);
     }
