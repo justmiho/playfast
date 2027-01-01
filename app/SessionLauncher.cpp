@@ -489,6 +489,12 @@ SessionLauncher::SessionLauncher(QObject *parent)
         emit localAgentOverlayRectChanged();
     });
     connect(m_localAgent, &AgentController::settingsChanged, this, &SessionLauncher::localAgentOverlayRectChanged);
+    connect(this, &SessionLauncher::hostStatusChanged, this, [this]() {
+        const bool inboundConnected = (m_hostState == QStringLiteral("connected"));
+        if (inboundConnected != m_lastHostInboundConnected) {
+            syncUnifiedAgentState();
+        }
+    });
     m_remoteUnlockTimeoutTimer = new QTimer(this);
     m_remoteUnlockTimeoutTimer->setSingleShot(true);
     m_remoteUnlockTimeoutTimer->setInterval(12000);
@@ -2045,9 +2051,28 @@ void SessionLauncher::syncUnifiedAgentState()
     }
 
     const bool nextRemote = agentInRemoteMode();
+    const bool inboundHostConnected = (m_hostState == QStringLiteral("connected"));
     const bool switchedToRemote = (!m_lastAgentInRemoteMode && nextRemote);
     const bool switchedToLocal = (m_lastAgentInRemoteMode && !nextRemote);
     m_lastAgentInRemoteMode = nextRemote;
+    m_lastHostInboundConnected = inboundHostConnected;
+
+    auto stopLocalAgentAndBridge = [this]() {
+        if (m_localAgent != nullptr) {
+            if (m_localAgent->liveOn()) {
+                m_localAgent->setLive(false);
+            }
+            m_localAgent->stopTask(true);
+            m_localAgent->setBarVisible(false);
+            if (m_localAgentConnected) {
+                m_localAgent->onRemoteDisconnected();
+                m_localAgentConnected = false;
+            }
+        }
+        if (m_localAgentBridge != nullptr) {
+            m_localAgentBridge->stop();
+        }
+    };
 
     if (switchedToRemote) {
         // 一旦连接远端或切回远控窗口，立刻停止本机 AI 任务与本机麦克风，防止本机串台误操作。
@@ -2072,11 +2097,19 @@ void SessionLauncher::syncUnifiedAgentState()
     }
 
     if (nextRemote) {
+        if (inboundHostConnected) {
+            // 环回自控或同时作为被控端时，释放本机 Python 桥接与麦克风，避免双实例并存。
+            stopLocalAgentAndBridge();
+        }
         if (m_agent != nullptr) {
             m_agent->setBarVisible(m_agentBarEnabled);
         }
     } else {
-        if (m_agentBarEnabled) {
+        // 本机正被远控端接管时，自动隐藏本机 AI 悬浮条并释放本机 Python 桥接与麦克风：
+        //   1) 防止远控点击画面误触本机 AI 悬浮条或开启本机麦克风；
+        //   2) 避免同时常驻本机 + 远控两份 Python 进程争抢资源及并发写同一 runs/desktop 日志。
+        const bool localAgentAllowed = m_agentBarEnabled && !inboundHostConnected;
+        if (localAgentAllowed) {
             if (m_localAgent != nullptr && !m_localAgentConnected) {
                 m_localAgentConnected = true;
                 m_localAgent->onRemoteConnected();
@@ -2088,17 +2121,7 @@ void SessionLauncher::syncUnifiedAgentState()
                 m_localAgent->setBarVisible(true);
             }
         } else {
-            if (m_localAgent != nullptr) {
-                m_localAgent->stopTask(true);
-                m_localAgent->setBarVisible(false);
-                if (m_localAgentConnected) {
-                    m_localAgent->onRemoteDisconnected();
-                    m_localAgentConnected = false;
-                }
-            }
-            if (m_localAgentBridge != nullptr) {
-                m_localAgentBridge->stop();
-            }
+            stopLocalAgentAndBridge();
         }
     }
 

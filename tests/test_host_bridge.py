@@ -3612,6 +3612,122 @@ def main() -> int:
                 assert rpc_sent[0][0] == hb.MSG_RPC_RESPONSE
                 assert rpc_sent[0][1]["id"] == 77 and rpc_sent[0][1]["status"] == 502
                 assert rpc_sent[0][1]["body"]["error"] == "rpc_response_too_large"
+
+                # 17. VAD/ASR memory & CPU explosion guards (lazy prewarm, bounded VAD, clamped ASR, lazy Silero)
+                import plugins.runtime_guards as rg_mod
+                import skydive_agent.audio.asr as asr_mod
+                import skydive_agent.audio.vad as vad_mod
+                from skydive_agent.config import ASRConfig, VADConfig
+
+                # 17a. Lazy local ASR prewarm skips loading until voice/audio activates it.
+                loaded_calls: list[int] = []
+                local_asr = asr_mod.LocalSenseVoiceASR(ASRConfig(mode="local"), auto_download=False)
+                local_asr._ensure_loaded_sync = lambda: loaded_calls.append(1) or object()
+                dyn_asr = asr_mod.DynamicASR(ASRConfig(mode="local"), local_asr=local_asr)
+                await dyn_asr.prewarm()
+                await local_asr.prewarm()
+                assert loaded_calls == [], f"Expected lazy prewarm to defer SenseVoice load, got {loaded_calls}"
+
+                fake_voice_bridge = types.SimpleNamespace(
+                    app=types.SimpleNamespace(state=types.SimpleNamespace(runtime=types.SimpleNamespace(asr=dyn_asr))),
+                    session=types.SimpleNamespace(runtime=types.SimpleNamespace(asr=dyn_asr)),
+                    _pf_voice_activated=False,
+                )
+                consumed = await rg_mod.RuntimeGuardsPlugin().on_client_ws_message(
+                    fake_voice_bridge, "live.start", {}, '{"type":"live.start","data":{}}'
+                )
+                assert consumed is False
+                assert fake_voice_bridge._pf_voice_activated is True
+                await dyn_asr.prewarm()
+                assert len(loaded_calls) == 1, f"Expected prewarm after live.start, got {loaded_calls}"
+
+                # 17b. EnergyVAD and SileroVAD cap utterance duration at MAX_VAD_UTTERANCE_MS and suppress partials > MAX_VAD_PARTIAL_MS.
+                loud_1s = (b"\x00\x30") * 16000  # 1s of loud 16kHz PCM16 (~-8 dBFS)
+                evad = vad_mod.EnergyVAD(VADConfig(backend="energy", sample_rate=16000, speech_dbfs=-50.0))
+                evad_events: list[Any] = []
+                for _ in range(30):
+                    evad_events.extend(evad.feed(loud_1s))
+                evad_ends = [e for e in evad_events if e.kind == "speech_end"]
+                evad_partials = [e for e in evad_events if e.kind == "speech_partial"]
+                assert len(evad_ends) >= 1, "Expected EnergyVAD to force-flush continuous speech at MAX_VAD_UTTERANCE_MS"
+                assert all(e.duration_ms <= rg_mod.MAX_VAD_UTTERANCE_MS + 1050.0 for e in evad_ends)
+                assert all(e.duration_ms <= rg_mod.MAX_VAD_PARTIAL_MS + 1.0 for e in evad_partials), (
+                    f"Partial exceeded cap: {[e.duration_ms for e in evad_partials[-3:]]}"
+                )
+
+                svad = vad_mod.SileroVAD(VADConfig(backend="silero", sample_rate=16000), prob_fn=lambda _w: 0.99)
+                svad_events = svad.feed(loud_1s * 30)  # Single 30s oversized feed must still segment!
+                svad_ends = [e for e in svad_events if e.kind == "speech_end"]
+                svad_partials = [e for e in svad_events if e.kind == "speech_partial"]
+                assert len(svad_ends) >= 1, "Expected SileroVAD to segment single oversized continuous feed"
+                assert all(e.duration_ms <= rg_mod.MAX_VAD_UTTERANCE_MS + 1050.0 for e in svad_ends)
+                assert all(e.duration_ms <= rg_mod.MAX_VAD_PARTIAL_MS + 1.0 for e in svad_partials)
+
+                # 17c. LocalSenseVoiceASR._transcribe_sync clamps oversized (>30s) audio before decoding.
+                seen_sample_counts: list[int] = []
+
+                class _FakeStream:
+                    def __init__(self) -> None:
+                        self.result = types.SimpleNamespace(text="ok")
+
+                    def accept_waveform(self, rate: int, samples: Any) -> None:
+                        seen_sample_counts.append(int(len(samples)))
+
+                class _FakeRec:
+                    def create_stream(self) -> _FakeStream:
+                        return _FakeStream()
+
+                    def decode_stream(self, stream: _FakeStream) -> None:
+                        pass
+
+                clamp_asr = asr_mod.LocalSenseVoiceASR(ASRConfig(mode="local"), auto_download=False)
+                clamp_asr._ensure_loaded_sync = lambda: _FakeRec()
+                out_txt = clamp_asr._transcribe_sync(b"\x01\x00" * (16000 * 120), 16000)
+                assert out_txt == "ok"
+                assert seen_sample_counts == [int(16000 * rg_mod.MAX_LOCAL_ASR_SECONDS)], seen_sample_counts
+
+                # 17d. _LazySileroScorer defers init until score(), uses sherpa_onnx.VadModel with 64-sample context.
+                sherpa_calls: list[int] = []
+                sherpa_resets: list[int] = []
+
+                class _FakeSherpaVadModel:
+                    def window_size(self) -> int:
+                        return 576
+
+                    def is_speech(self, inp: Any) -> bool:
+                        sherpa_calls.append(int(len(inp)))
+                        return float(inp[-1]) > 0.1
+
+                    def reset(self) -> None:
+                        sherpa_resets.append(1)
+
+                fake_sherpa_mod = types.SimpleNamespace(
+                    SileroVadModelConfig=lambda **kw: kw,
+                    VadModelConfig=lambda **kw: kw,
+                    VadModel=types.SimpleNamespace(create=lambda _cfg: _FakeSherpaVadModel()),
+                )
+
+                def _failing_ort(_path: Any, _sr: int) -> Any:
+                    raise ModuleNotFoundError("No module named 'onnxruntime'")
+
+                lazy_cls = rg_mod._make_lazy_silero_scorer_cls(_failing_ort, vad_mod.rms_dbfs)
+                scorer = lazy_cls(Path("silero_vad.onnx"), 16000)
+                assert scorer._initialized is False
+                prev_sherpa = sys.modules.get("sherpa_onnx")
+                sys.modules["sherpa_onnx"] = fake_sherpa_mod  # type: ignore[assignment]
+                try:
+                    p_quiet = scorer.score(b"\x00\x00" * 512)
+                    p_loud = scorer.score(b"\x00\x30" * 512)
+                    scorer.reset_states()
+                finally:
+                    if prev_sherpa is None:
+                        sys.modules.pop("sherpa_onnx", None)
+                    else:
+                        sys.modules["sherpa_onnx"] = prev_sherpa
+                assert scorer._backend == "sherpa"
+                assert sherpa_calls == [576, 576], sherpa_calls
+                assert p_quiet == 0.0 and p_loud == 1.0
+                assert len(sherpa_resets) == 1
             finally:
                 pb_plugin.on_bridge_stop(pb_bridge)
                 hb.DEFAULT_PLUGIN_MANAGER.active_bridge = prev_mgr_b

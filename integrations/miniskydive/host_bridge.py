@@ -53,7 +53,7 @@ from plugins.roi_zoom import (
     remap_point_between_frames,
     sanitize_roi_exec_frame,
 )
-from plugins.runtime_guards import RuntimeGuardsPlugin, sanitize_no_proxy_env
+from plugins.runtime_guards import RuntimeGuardsPlugin, enable_local_asr_prewarm, sanitize_no_proxy_env
 from plugins.win_desktop import (
     WinDesktopPlugin,
     rewrite_playfast_uipi_error as _rewrite_playfast_uipi_error,
@@ -955,6 +955,7 @@ class HostBridge:
 
         if kind == MSG_WS_AUDIO:
             if self.ws is not None and payload:
+                enable_local_asr_prewarm(self)
                 self.audio_seq += 1
                 pkt = MEDIA_HEADER.pack(2, time.monotonic() - self.t0, self.audio_seq) + payload
                 await self.ws.push_bytes(pkt)
@@ -1023,6 +1024,9 @@ class HostBridge:
             models_dir = self.voice_pack_dir / "models"
             if models_dir.is_dir():
                 cfg.asr.local_model_dir = str(models_dir)
+                silero_model = models_dir / "silero_vad.onnx"
+                if silero_model.is_file():
+                    cfg.vad.silero_model_path = str(silero_model)
         cfg.llm.api_key_value = ""
         cfg.llm.api_key_cleared = True
 

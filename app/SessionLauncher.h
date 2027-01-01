@@ -579,6 +579,7 @@ private:
     int m_agentBarPosY = 0;
     bool m_agentBarCompactOrb = false;
     bool m_lastAgentInRemoteMode = false;
+    bool m_lastHostInboundConnected = false;
     bool m_localAgentConnected = false;
     bool m_hostWindowExcludedApplied = false;
     quintptr m_prevExternalForegroundHwnd = 0;
