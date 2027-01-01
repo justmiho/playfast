@@ -17,7 +17,7 @@ target_include_directories(playfast_service_ipc PUBLIC
 target_link_libraries(playfast_service_ipc PRIVATE advapi32 crypt32)
 
 add_library(playfast_service SHARED main.cpp)
-target_link_libraries(playfast_service PRIVATE playfast_service_ipc advapi32 wtsapi32 userenv)
+target_link_libraries(playfast_service PRIVATE playfast_service_ipc advapi32 wtsapi32 userenv ole32 oleaut32)
 target_compile_definitions(playfast_service PRIVATE PF_SERVICE_BUILDING)
 set_target_properties(playfast_service PROPERTIES
     C_VISIBILITY_PRESET hidden

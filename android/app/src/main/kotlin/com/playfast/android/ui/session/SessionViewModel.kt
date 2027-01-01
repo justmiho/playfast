@@ -23,6 +23,7 @@ import com.playfast.android.data.AppUpdateUiState
 import com.playfast.android.data.DeviceHistoryRepository
 import com.playfast.android.data.ManifestCheckResult
 import com.playfast.android.data.SavedDevice
+import com.playfast.android.data.ServerAddressParser
 import com.playfast.android.data.ServerPreferencesRepository
 import java.io.File
 import java.util.concurrent.CancellationException
@@ -336,20 +337,70 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         customKey: String,
         clearCustom: Boolean,
         forceRelay: Boolean,
-    ) {
+    ): String {
         val cur = prefsRepo.load()
-        val hasServerAfter = !clearCustom && (hasBuiltinServer || customAddr.isNotBlank())
+        val trimmedAddr = customAddr.trim()
+        val trimmedKey = customKey.trim()
+
+        if (clearCustom || trimmedAddr.isEmpty()) {
+            if (!clearCustom && trimmedKey.isNotEmpty()) {
+                return "请输入服务器地址"
+            }
+            val next = prefsRepo.save(
+                serverMode = if (hasBuiltinServer) cur.serverMode else false,
+                customAddressOrBundle = "",
+                plainCustomKey = "",
+                clearCustomServer = true,
+                forceRelay = forceRelay,
+                defaultTouchpadMode = cur.defaultTouchpadMode,
+                defaultMuted = cur.defaultMuted,
+                themeMode = cur.themeMode,
+            )
+            _homeState.update { it.copy(serverPrefs = next, errorMessage = "") }
+            return ""
+        }
+
+        val (embeddedKey, parsedAddr) = ServerAddressParser.splitKeyAndAddress(trimmedAddr)
+        if (parsedAddr.isEmpty() || parsedAddr.any { it == '@' || it.code <= 0x20 || it.code == 0x7F }) {
+            return "请检查服务器地址格式（示例：host:36881）"
+        }
+        if (embeddedKey.isNotEmpty() && trimmedKey.isNotEmpty() && embeddedKey != trimmedKey) {
+            return "地址中附带的密钥与下方填写的服务器 KEY 不一致"
+        }
+        val effectivePlainKey = embeddedKey.ifEmpty { trimmedKey }
+        if (effectivePlainKey.isNotEmpty()) {
+            if (!ServerAddressParser.isValidServerKey(effectivePlainKey)) {
+                return "请检查服务器密钥格式，pfk_ 后应为 32 位字母或数字"
+            }
+        } else {
+            val existingPlain = if (cur.hasCustomServer) prefsRepo.decryptCustomServerKey(cur) else ""
+            if (existingPlain.isEmpty()) {
+                return if (cur.hasCustomServer) {
+                    "原保存的服务器密钥已失效，请重新输入服务器 KEY"
+                } else {
+                    "请输入服务器 KEY（pfk_ 开头）"
+                }
+            }
+            if (!ServerAddressParser.isValidServerKey(existingPlain)) {
+                return "已保存的服务器密钥格式无效，请重新输入（pfk_ 后应为 32 位字母或数字）"
+            }
+        }
+
         val next = prefsRepo.save(
-            serverMode = if (hasServerAfter) cur.serverMode else false,
-            customAddressOrBundle = customAddr,
-            plainCustomKey = customKey,
-            clearCustomServer = clearCustom,
+            serverMode = true,
+            customAddressOrBundle = trimmedAddr,
+            plainCustomKey = trimmedKey,
+            clearCustomServer = false,
             forceRelay = forceRelay,
             defaultTouchpadMode = cur.defaultTouchpadMode,
             defaultMuted = cur.defaultMuted,
             themeMode = cur.themeMode,
         )
+        if (effectivePlainKey.isNotEmpty() && (!next.hasCustomServer || prefsRepo.decryptCustomServerKey(next) != effectivePlainKey)) {
+            return "本地密钥加密保存失败，请重试"
+        }
         _homeState.update { it.copy(serverPrefs = next, errorMessage = "") }
+        return ""
     }
 
     fun setUpdateSource(sourceId: String, customUrl: String = "") {
@@ -817,6 +868,37 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
         val prefs = prefsRepo.load()
         val customKey = if (prefs.hasCustomServer) prefsRepo.decryptCustomServerKey(prefs) else ""
+        if (serverMode) {
+            when {
+                prefs.hasCustomServer && customKey.isEmpty() -> {
+                    _homeState.update {
+                        it.copy(
+                            connecting = false,
+                            errorMessage = "本地加密保存的服务器密钥无法解密，请前往「设置 → 网络」重新输入并保存。",
+                        )
+                    }
+                    return
+                }
+                prefs.hasCustomServer && !ServerAddressParser.isValidServerKey(customKey) -> {
+                    _homeState.update {
+                        it.copy(
+                            connecting = false,
+                            errorMessage = "已保存的服务器密钥格式无效（pfk_ 后应为 32 位字母或数字），请前往「设置 → 网络」重新填写。",
+                        )
+                    }
+                    return
+                }
+                !prefs.hasCustomServer && !hasBuiltinServer -> {
+                    _homeState.update {
+                        it.copy(
+                            connecting = false,
+                            errorMessage = "尚未配置信令中继服务器，请前往「设置 → 网络」填写服务器地址与 KEY。",
+                        )
+                    }
+                    return
+                }
+            }
+        }
         _homeState.update { it.copy(connecting = true, errorMessage = "") }
 
         viewModelScope.launch(Dispatchers.IO) {

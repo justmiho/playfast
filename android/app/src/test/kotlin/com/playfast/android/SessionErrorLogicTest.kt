@@ -95,4 +95,22 @@ class SessionErrorLogicTest {
         assertEquals("配对码错误", valid.userMessage)
         assertTrue(valid.shouldInvalidateSavedCode)
     }
+
+    @Test
+    fun invalidServerKeyAndAddressReportTargetedGuidance() {
+        val badKey = PlayfastClientNative.classifySessionFailure(
+            errorCode = PlayfastNative.PF_ERR_INVALID_ARGUMENT,
+            rawDetail = "missing or invalid server key (expected pfk_ followed by 32 letters or digits)",
+        )
+        assertEquals("invalid_server_key", badKey.category)
+        assertFalse(badKey.shouldInvalidateSavedCode)
+        assertTrue(badKey.userMessage.contains("pfk_"))
+
+        val badAddr = PlayfastClientNative.classifySessionFailure(
+            errorCode = PlayfastNative.PF_ERR_INVALID_ARGUMENT,
+            rawDetail = "invalid server port",
+        )
+        assertEquals("invalid_server_address", badAddr.category)
+        assertTrue(badAddr.userMessage.contains("服务器地址"))
+    }
 }

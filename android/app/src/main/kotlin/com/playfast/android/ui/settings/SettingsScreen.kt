@@ -118,7 +118,7 @@ fun SettingsScreen(
         customKey: String,
         clearCustom: Boolean,
         forceRelay: Boolean,
-    ) -> Unit,
+    ) -> String,
     onSaveAgentSettings: (AgentSettingsSaveRequest) -> Unit,
     onClearAgentPlaybook: () -> Unit = {},
     onResolveSavedAgentChannelKey: (String) -> String = { "" },
@@ -377,7 +377,7 @@ private fun SettingsTabBody(
     onThemeModeChange: (String) -> Unit,
     onUpdateStreamDefaults: (String, String, Int) -> Unit,
     onUpdateControlDefaults: (Boolean, Boolean) -> Unit,
-    onSaveNetworkSettings: (String, String, Boolean, Boolean) -> Unit,
+    onSaveNetworkSettings: (String, String, Boolean, Boolean) -> String,
     onSaveAgentSettings: (AgentSettingsSaveRequest) -> Unit,
     onClearAgentPlaybook: () -> Unit,
     onResolveSavedAgentChannelKey: (String) -> String,
@@ -741,7 +741,7 @@ private fun NetworkSettingsTab(
     prefs: ServerPreferences,
     hasBuiltinServer: Boolean,
     builtinServerAddress: String,
-    onSaveNetworkSettings: (String, String, Boolean, Boolean) -> Unit,
+    onSaveNetworkSettings: (String, String, Boolean, Boolean) -> String,
 ) {
     var addr by remember(prefs.customServerAddress) { mutableStateOf(prefs.customServerAddress) }
     var key by remember { mutableStateOf("") }
@@ -822,18 +822,12 @@ private fun NetworkSettingsTab(
                 onClick = {
                     val trimmedAddr = addr.trim()
                     val trimmedKey = key.trim()
-                    val (embeddedKey, _) = ServerAddressParser.splitKeyAndAddress(trimmedAddr)
-                    if (trimmedAddr.isEmpty() && trimmedKey.isNotEmpty()) {
-                        feedback = "请输入服务器地址"
+                    val err = onSaveNetworkSettings(trimmedAddr, trimmedKey, trimmedAddr.isEmpty(), forceRelay)
+                    if (err.isNotEmpty()) {
+                        feedback = err
                         feedbackTone = palette.warning
                         return@Button
                     }
-                    if (trimmedAddr.isNotEmpty() && trimmedKey.isEmpty() && embeddedKey.isEmpty() && !prefs.hasCustomServer) {
-                        feedback = "请输入服务器 KEY"
-                        feedbackTone = palette.warning
-                        return@Button
-                    }
-                    onSaveNetworkSettings(trimmedAddr, trimmedKey, trimmedAddr.isEmpty(), forceRelay)
                     key = ""
                     feedback = if (trimmedAddr.isEmpty()) "已清除中转服务配置" else "已保存"
                     feedbackTone = palette.success
@@ -853,7 +847,11 @@ private fun NetworkSettingsTab(
             palette = palette,
             onCheckedChange = {
                 forceRelay = it
-                onSaveNetworkSettings(prefs.customServerAddress, "", false, it)
+                val err = onSaveNetworkSettings(prefs.customServerAddress, "", prefs.customServerAddress.isBlank(), it)
+                if (err.isNotEmpty()) {
+                    feedback = err
+                    feedbackTone = palette.warning
+                }
             },
         )
     }

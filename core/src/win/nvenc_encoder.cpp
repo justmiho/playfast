@@ -206,6 +206,18 @@ void fill_bt709_vui(NV_ENC_CONFIG_H264_VUI_PARAMETERS &vui, bool chroma_444)
 
 constexpr size_t kInputSlotCount = 2;
 
+void apply_nvenc_rc_bitrate(NV_ENC_RC_PARAMS &rc, uint32_t avg_bps)
+{
+    // 约 83 ms（5 帧）VBV 弹性窗 + 1.25x 峰值突发：消除连续滚屏密文字时 1 帧默认 VBV 顶爆 QP 导致的块状模糊，
+    // 同时保持足够克制以兼顾公网中继限速与低延迟。
+    const uint64_t peak_bps = std::min<uint64_t>(static_cast<uint64_t>(avg_bps) * 125ull / 100ull, 800'000'000ull);
+    const uint64_t vbv_bits = std::clamp<uint64_t>(static_cast<uint64_t>(avg_bps) / 12ull, 250'000ull, 64'000'000ull);
+    rc.averageBitRate = avg_bps;
+    rc.maxBitRate = static_cast<uint32_t>(peak_bps);
+    rc.vbvBufferSize = static_cast<uint32_t>(vbv_bits);
+    rc.vbvInitialDelay = static_cast<uint32_t>(vbv_bits);
+}
+
 class NvencEncoder final : public VideoEncoder {
 public:
     ~NvencEncoder() override { close(); }
@@ -391,11 +403,12 @@ public:
                                  500'000ull, 800'000'000ull);
         const uint32_t bitrate_bps = static_cast<uint32_t>(bps64);
         enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-        enc_cfg.rcParams.averageBitRate = bitrate_bps;
-        enc_cfg.rcParams.maxBitRate = bitrate_bps;
+        apply_nvenc_rc_bitrate(enc_cfg.rcParams, bitrate_bps);
         enc_cfg.rcParams.enableLookahead = 0;
         enc_cfg.rcParams.zeroReorderDelay = 1;
         enc_cfg.rcParams.lowDelayKeyFrameScale = 2;
+        enc_cfg.rcParams.enableAQ = 1;
+        enc_cfg.rcParams.aqStrength = 2; // 轻度空间自适应量化：优先保护细文字边缘与暗部层次
 
         if (config.codec == PF_CODEC_H264) {
             enc_cfg.profileGUID =
@@ -485,6 +498,11 @@ public:
         init_params_.encodeConfig = &enc_cfg_;
 
         st = fn_.nvEncInitializeEncoder(enc_, &init_params_);
+        if ((st == NV_ENC_ERR_INVALID_PARAM || st == NV_ENC_ERR_UNSUPPORTED_PARAM) && enc_cfg_.rcParams.enableAQ) {
+            enc_cfg_.rcParams.enableAQ = 0;
+            enc_cfg_.rcParams.aqStrength = 0;
+            st = fn_.nvEncInitializeEncoder(enc_, &init_params_);
+        }
         if (st != NV_ENC_SUCCESS) {
             unsupported = (st == NV_ENC_ERR_UNSUPPORTED_PARAM || st == NV_ENC_ERR_UNSUPPORTED_DEVICE);
             error = nvenc_error_string("nvEncInitializeEncoder", st);
@@ -571,6 +589,7 @@ public:
         }
         InputSlot *slot = current_slot_;
         current_slot_ = nullptr;
+        last_encoded_slot_ = slot;
 
         bool idr = request.keyframe || resync_ || references_.empty();
         if (!idr && request.recover) {
@@ -679,6 +698,16 @@ public:
         return true;
     }
 
+    bool repeat_last_frame(const FrameRequest &request, EncodedFrame &out, std::string &error) override
+    {
+        if (enc_ == nullptr || !initialized_ || last_encoded_slot_ == nullptr
+            || last_encoded_slot_->registered == nullptr) {
+            return false;
+        }
+        current_slot_ = last_encoded_slot_;
+        return end_frame(request, out, error);
+    }
+
     uint32_t reference_window() const override { return window_; }
 
     bool can_recover() const override { return invalidation_; }
@@ -691,12 +720,13 @@ public:
         const uint64_t bps64 =
             std::clamp<uint64_t>(static_cast<uint64_t>(bitrate_kbps) * 1000ull, 500'000ull, 800'000'000ull);
         const uint32_t bitrate_bps = static_cast<uint32_t>(bps64);
-        if (enc_cfg_.rcParams.averageBitRate == bitrate_bps && enc_cfg_.rcParams.maxBitRate == bitrate_bps) {
+        NV_ENC_CONFIG next_cfg = enc_cfg_;
+        apply_nvenc_rc_bitrate(next_cfg.rcParams, bitrate_bps);
+        if (enc_cfg_.rcParams.averageBitRate == next_cfg.rcParams.averageBitRate
+            && enc_cfg_.rcParams.maxBitRate == next_cfg.rcParams.maxBitRate
+            && enc_cfg_.rcParams.vbvBufferSize == next_cfg.rcParams.vbvBufferSize) {
             return true;
         }
-        NV_ENC_CONFIG next_cfg = enc_cfg_;
-        next_cfg.rcParams.averageBitRate = bitrate_bps;
-        next_cfg.rcParams.maxBitRate = bitrate_bps;
 
         NV_ENC_RECONFIGURE_PARAMS reconf{};
         reconf.version = NV_ENC_RECONFIGURE_PARAMS_VER;
@@ -767,6 +797,7 @@ private:
     void close()
     {
         current_slot_ = nullptr;
+        last_encoded_slot_ = nullptr;
         if (enc_ != nullptr) {
             if (initialized_ && fn_.nvEncEncodePicture != nullptr) {
                 NV_ENC_PIC_PARAMS eos{};
@@ -815,6 +846,7 @@ private:
     std::array<InputSlot, kInputSlotCount> slots_{};
     size_t next_slot_ = 0;
     InputSlot *current_slot_ = nullptr;
+    InputSlot *last_encoded_slot_ = nullptr;
 
     pf_codec codec_ = PF_CODEC_HEVC;
     bool chroma_444_ = false;

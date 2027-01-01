@@ -27,6 +27,7 @@ target_link_libraries(playfast_installer PRIVATE
     gdi32
     shell32
     ole32
+    oleaut32
     uuid
     dwmapi
     d2d1
@@ -58,6 +59,7 @@ target_link_libraries(playfast_uninstaller PRIVATE
     gdi32
     shell32
     ole32
+    oleaut32
     uuid
     dwmapi
     d2d1

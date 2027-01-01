@@ -33,6 +33,9 @@ static_assert(pf::client::kSessionErrInvalidArgument == PF_ERR_INVALID_ARGUMENT
 #if defined(PF_HAS_WIN_SERVICE)
 #  include "service_ipc.h"
 #endif
+#if defined(_WIN32)
+#  include "../core/src/win/firewall_util.h"
+#endif
 
 #include <QClipboard>
 #include <QCoreApplication>
@@ -528,6 +531,7 @@ SessionLauncher::SessionLauncher(QObject *parent)
         m_agentBarHasCustomPos = settings.value(QStringLiteral("agent/barHasCustomPos"), false).toBool();
         m_agentBarPosX = settings.value(QStringLiteral("agent/barPosX"), 0).toInt();
         m_agentBarPosY = settings.value(QStringLiteral("agent/barPosY"), 0).toInt();
+        m_agentBarCompactOrb = settings.value(QStringLiteral("agent/barCompactOrb"), false).toBool();
         m_serviceOnboardingDismissed = settings.value(QStringLiteral("service/onboardingDismissed"), false).toBool();
         m_serviceOnboardingCompleted = settings.value(QStringLiteral("service/onboardingCompleted"), false).toBool();
     }
@@ -1971,6 +1975,17 @@ void SessionLauncher::resetAgentBarPosition()
     emit agentBarPosChanged();
 }
 
+void SessionLauncher::setAgentBarCompactOrb(bool compact)
+{
+    if (m_agentBarCompactOrb == compact) {
+        return;
+    }
+    m_agentBarCompactOrb = compact;
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    settings.setValue(QStringLiteral("agent/barCompactOrb"), m_agentBarCompactOrb);
+    emit agentBarPosChanged();
+}
+
 QRect SessionLauncher::screenBoundsForPoint(int x, int y) const
 {
     const QList<QScreen *> screens = QGuiApplication::screens();
@@ -2857,6 +2872,14 @@ void SessionLauncher::startLocalHost()
         setHostState(QStringLiteral("error"), tr("找不到可执行程序：%1").arg(QDir::toNativeSeparators(program)));
         return;
     }
+#if defined(_WIN32)
+    // 携带版直接以管理员态运行时自动写入防火墙放行规则（无权限时静默跳过，交由系统防火墙弹窗或系统服务安装流程处理）。
+    static bool s_portableFirewallAttempted = false;
+    if (!s_portableFirewallAttempted) {
+        s_portableFirewallAttempted = true;
+        (void)pf::win::ensure_playfast_firewall_rules(QDir::toNativeSeparators(program).toStdWString());
+    }
+#endif
 
     QStringList args = {
         QStringLiteral("host"),

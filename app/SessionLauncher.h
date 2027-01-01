@@ -154,6 +154,7 @@ class SessionLauncher : public QObject
     Q_PROPERTY(bool agentBarHasCustomPos READ agentBarHasCustomPos NOTIFY agentBarPosChanged)
     Q_PROPERTY(int agentBarPosX READ agentBarPosX NOTIFY agentBarPosChanged)
     Q_PROPERTY(int agentBarPosY READ agentBarPosY NOTIFY agentBarPosChanged)
+    Q_PROPERTY(bool agentBarCompactOrb READ agentBarCompactOrb WRITE setAgentBarCompactOrb NOTIFY agentBarPosChanged)
     Q_PROPERTY(QObject *packages READ packages CONSTANT)
 
 public:
@@ -309,6 +310,8 @@ public:
     bool agentBarHasCustomPos() const { return m_agentBarHasCustomPos; }
     int agentBarPosX() const { return m_agentBarPosX; }
     int agentBarPosY() const { return m_agentBarPosY; }
+    bool agentBarCompactOrb() const { return m_agentBarCompactOrb; }
+    Q_INVOKABLE void setAgentBarCompactOrb(bool compact);
     QObject *packages() const { return m_packages; }
 
     Q_INVOKABLE void connectTo(const QString &host, const QString &accessCode);
@@ -574,6 +577,7 @@ private:
     bool m_agentBarHasCustomPos = false;
     int m_agentBarPosX = 0;
     int m_agentBarPosY = 0;
+    bool m_agentBarCompactOrb = false;
     bool m_lastAgentInRemoteMode = false;
     bool m_localAgentConnected = false;
     bool m_hostWindowExcludedApplied = false;

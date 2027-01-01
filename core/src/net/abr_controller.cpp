@@ -234,8 +234,8 @@ void AbrController::on_feedback(const AbrFeedback &fb, int64_t now_us)
     }
 
     const int64_t base_rtt = min_rtt_us_ > 0 ? min_rtt_us_ : 20000;
-    const uint32_t queue_high_us = static_cast<uint32_t>(std::clamp<int64_t>(base_rtt / 4, 15000, 35000));
-    const uint32_t queue_severe_us = static_cast<uint32_t>(std::clamp<int64_t>(base_rtt / 2, 35000, 80000));
+    const uint32_t queue_high_us = static_cast<uint32_t>(std::clamp<int64_t>(base_rtt / 4, 22000, 38000));
+    const uint32_t queue_severe_us = static_cast<uint32_t>(std::clamp<int64_t>(base_rtt / 2, 42000, 80000));
 
     const bool severe_queue = fb.has_abr_telemetry && fb.standing_queue_us >= queue_severe_us;
     const bool mild_queue = fb.has_abr_telemetry && fb.standing_queue_us >= queue_high_us;
@@ -248,16 +248,20 @@ void AbrController::on_feedback(const AbrFeedback &fb, int64_t now_us)
         consecutive_overuse_ = 0;
     }
 
-    const bool congested = severe_queue || consecutive_overuse_ >= 2 || high_loss;
+    const bool congested = severe_queue || consecutive_overuse_ >= 3 || high_loss;
     if (congested) {
         // 至少间隔 200 ms 才执行下一次乘性降速，防止单次突波连续连砍多次。
         if (now_us - last_decrease_us_ >= 200000) {
             const double factor = (severe_queue || severe_loss) ? 0.78 : 0.85;
             uint32_t next = static_cast<uint32_t>(static_cast<double>(target_kbps_) * factor);
 
-            // 若当前并非静止桌面（发送端确实在消耗码率），参考对端实收速率锚定下降幅度。
+            // 仅在持续满载发送，或存在重度排队/真实丢包时才用对端实收速率锚定下降幅度，
+            // 避免间歇滚屏（滑 200ms 停 300ms）叠加模拟器/系统调度毛刺把 50 Mbps 一刀腰斩。
             const uint32_t tx_kbps = recent_tx_kbps(now_us);
-            if (fb.has_abr_telemetry && fb.rx_rate_kbps > 0 && tx_kbps >= (target_kbps_ * 45u) / 100u) {
+            const bool saturated_tx = tx_kbps >= (target_kbps_ * 70u) / 100u;
+            const bool real_congestion_signal = severe_queue || fb.loss_permille >= 25;
+            if (fb.has_abr_telemetry && fb.rx_rate_kbps > 0
+                && (saturated_tx || (real_congestion_signal && tx_kbps >= (target_kbps_ * 45u) / 100u))) {
                 const uint32_t rx_anchor = static_cast<uint32_t>(static_cast<double>(fb.rx_rate_kbps) * 0.90);
                 next = std::min(next, std::max(config_.min_bitrate_kbps, rx_anchor));
             }

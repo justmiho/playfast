@@ -274,6 +274,8 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeCreateSession(
             effective_addr = std::string(pf::builtin_server_address());
             effective_key = std::string(pf::builtin_server_key());
         } else {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "nativeCreateSession failed: server mode requested but server address/key missing and no builtin server");
             secure_wipe(code);
             secure_wipe(srv_key);
             write_err(PF_ERR_INVALID_ARGUMENT);

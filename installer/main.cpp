@@ -8,6 +8,7 @@
 
 #include "archive_format.h"
 #include "ui_common.h"
+#include "../core/src/win/firewall_util.h"
 
 #include <aclapi.h>
 #include <compressapi.h>
@@ -2051,6 +2052,7 @@ private:
             if (ok) {
                 if (!skip_reg) {
                     register_installation_and_control_panel(target_path, installed_bytes);
+                    pf::win::ensure_playfast_firewall_rules((target_path / L"playfast.exe").wstring());
                 }
                 PostMessageW(notify_hwnd, WM_APP_INSTALL_PROGRESS, 100, 0);
             } else {
@@ -3037,6 +3039,7 @@ int run_silent_install(const InstallerCliOptions &opts)
     }
     if (!opts.no_registry) {
         register_installation_and_control_panel(dst, total_bytes);
+        pf::win::ensure_playfast_firewall_rules((dst / L"playfast.exe").wstring());
     }
     if (!opts.no_shortcuts) {
         create_desktop_shortcut(dst, opts.update_mode);

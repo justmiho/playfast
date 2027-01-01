@@ -260,6 +260,13 @@ Item {
     }
 
     Component {
+        id: captionComponent
+        Client.AgentCaptionWindow {
+            darkMode: true
+        }
+    }
+
+    Component {
         id: historyComponent
         Client.AgentHistoryWindow {
             darkMode: true
@@ -285,23 +292,23 @@ Item {
             win.show()
             wait(50)
 
-            // Verify all 5 right-hand tool icons (Goal + Ink + API + Activity + Settings) have real non-zero layout dimensions!
+            // Verify minimalist 3 right-hand tool icons (Goal + Recent Tasks/History + Toggle Orb)
             const goalBtn = findChild(win, "agentToolGoal")
-            const inkBtn = findChild(win, "agentToolInk")
-            const apiBtn = findChild(win, "agentToolApi")
             const actBtn = findChild(win, "agentToolActivity")
-            const cfgBtn = findChild(win, "agentToolSettings")
+            const orbBtn = findChild(win, "agentToolOrb")
             verify(goalBtn && goalBtn.width >= 28 && goalBtn.height >= 28, "goalBtn collapsed")
-            verify(inkBtn && inkBtn.width >= 28 && inkBtn.height >= 28, "inkBtn collapsed: " + (inkBtn ? inkBtn.width : -1))
-            verify(apiBtn && apiBtn.width >= 28 && apiBtn.height >= 28, "apiBtn collapsed")
             verify(actBtn && actBtn.width >= 28 && actBtn.height >= 28, "actBtn collapsed")
-            verify(cfgBtn && cfgBtn.width >= 28 && cfgBtn.height >= 28, "cfgBtn collapsed")
+            verify(orbBtn && orbBtn.width >= 28 && orbBtn.height >= 28, "orbBtn collapsed")
+            // Redundant legacy toolbar icons removed
+            verify(findChild(win, "agentToolInk") === null)
+            verify(findChild(win, "agentToolApi") === null)
+            verify(findChild(win, "agentToolSettings") === null)
 
             // Goal bar is completely hidden when there is no goal!
             const goalBar = findChild(win, "agentGoalBar")
             verify(goalBar !== null && !goalBar.visible, "Goal bar must stay hidden when no goal exists")
             const baseH = win.height
-            compare(baseH, 54)
+            compare(baseH, win.expandedBarHeight + win.shadowPad * 2)
 
             // Click target button -> opens slim Goal Bar above capsule in input mode
             win.handleGoalButtonClicked()
@@ -338,20 +345,40 @@ Item {
             verify(!goalBar.visible)
             compare(agent.goalText, "")
             compare(win.height, baseH)
-            win.toggleDrawer("api")
-            verify(win.activeDrawer === "api")
-            verify(win.height > baseH)
 
+            // Recent tasks drawer opens with History / Settings / Hide footer links
             win.toggleDrawer("activity")
             verify(win.activeDrawer === "activity")
             verify(win.height > baseH)
+            verify(findChild(win, "agentDrawerHistoryBtn") !== null)
+            verify(findChild(win, "agentDrawerSettingsBtn") !== null)
+            verify(findChild(win, "agentDrawerHideBtn") !== null)
 
-            win.toggleDrawer("ink")
-            verify(win.activeDrawer === "ink")
-            verify(win.height > baseH)
-
-            win.toggleDrawer("ink")
+            win.toggleDrawer("activity")
             compare(win.activeDrawer, "")
+
+            // A+B Hybrid: Toggle to Compact Frosted Floating Orb and back
+            let orbCommitted = null
+            win.compactOrbCommitted.connect(function(c) { orbCommitted = c })
+            const orb = findChild(win, "agentFloatingOrb")
+            const pill = findChild(win, "agentPillBar")
+            verify(orb !== null && pill !== null)
+            verify(!win.compactOrb && pill.visible && !orb.visible)
+
+            win.setCompactOrb(true, false)
+            wait(30)
+            compare(win.compactOrb, true)
+            compare(orbCommitted, true)
+            verify(orb.visible && !pill.visible)
+            compare(win.pillScreenRect.width, win.orbSize)
+            compare(win.pillScreenRect.height, win.orbSize)
+
+            // focusInput() automatically expands Orb back to Spotlight bar
+            win.focusInput()
+            wait(30)
+            compare(win.compactOrb, false)
+            compare(orbCommitted, false)
+            verify(pill.visible && !orb.visible)
 
             // Submit text from input bar
             const draft = findChild(win, "agentDraftInput")
@@ -369,12 +396,12 @@ Item {
             verify(win.showReplyCard)
             verify(replyArea !== null)
             compare(replyArea.text, "✦ AI：已完成测试回复")
-            compare(replyArea.color, Qt.color("#67E8F9"))
+            compare(replyArea.color, Qt.color("#64D2FF"))
 
             agent.replyRole = "user"
             agent.replyText = "打开记事本"
             compare(replyArea.text, "你说：打开记事本")
-            compare(replyArea.color, Qt.color("#FFFFFF"))
+            compare(replyArea.color, Qt.color("#F5F5F7"))
 
             // Playbook undo toast appears cleanly when auto-learned & 1-click undo clears it
             const pbToast = findChild(win, "agentPlaybookToast")
@@ -399,31 +426,40 @@ Item {
             const backend = Qt.createQmlObject('import QtQuick; QtObject { property var agent: null }', stage)
             backend.agent = agent
 
-            // Overlay renders ink, cursor, ripples, caption cleanly
+            // Overlay renders ink, cursor, ripples cleanly; captions live in dedicated click-through AgentCaptionWindow
             const ov = createTemporaryObject(overlayComponent, stage, { agent: agent })
             verify(ov !== null)
             verify((ov.flags & Qt.WindowStaysOnTopHint) === 0, "AgentOverlayWindow must not force global topmost")
             verify(ov.hasVisuals)
+            ov.show()
+            wait(30)
+            ov.close()
+
+            const capWin = createTemporaryObject(captionComponent, stage, {
+                agent: agent,
+                fallbackScreenRect: Qt.rect(0, 0, 1920, 1080)
+            })
+            verify(capWin !== null)
+            verify((capWin.flags & Qt.WindowStaysOnTopHint) === 0, "Remote AgentCaptionWindow must not force global topmost")
+            verify((capWin.flags & Qt.WindowTransparentForInput) !== 0, "Caption window must be click-through")
             agent.captionRole = "ai"
             agent.captionText = "正在点击按钮"
-            ov.show()
+            capWin.show()
             wait(40)
-            const capLbl = findChild(ov, "agentCaptionLabel")
-            const capPill = findChild(ov, "agentCaptionPill")
+            const capLbl = findChild(capWin, "agentCaptionLabel")
+            const capPill = findChild(capWin, "agentCaptionPill")
             verify(capLbl !== null && capPill !== null)
-            compare(capLbl.text, "✦ AI：正在点击按钮")
-            compare(capLbl.color, Qt.color("#67E8F9"))
-            compare(capPill.defaultBottomMargin, 92)
+            compare(capLbl.text, "正在点击按钮")
+            compare(capPill.defaultBottomMargin, 84)
             const yWithoutGoal = capPill.targetY
 
             agent.captionRole = "user"
             agent.captionText = "开始排队"
             agent.goalBarShown = true
-            compare(capLbl.text, "你说：开始排队")
-            compare(capLbl.color, Qt.color("#FFFFFF"))
-            compare(capPill.defaultBottomMargin, 138)
+            compare(capLbl.text, "开始排队")
+            compare(capPill.defaultBottomMargin, 128)
             verify(capPill.targetY < yWithoutGoal)
-            ov.close()
+            capWin.close()
 
             // History window renders tasks and has both WS_SYSMENU titlebar close + in-window close button
             const hist = createTemporaryObject(historyComponent, stage, { agent: agent })
@@ -528,13 +564,14 @@ Item {
             verify((win.flags & Qt.WindowStaysOnTopHint) === 0, "Remote mode must not force global topmost")
             const badge = findChild(win, "agentTargetBadge")
             verify(badge !== null)
+            verify(badge.visible, "Remote mode must show target badge")
             verify(badge.children[0].text.indexOf("X86") >= 0)
 
-            // Switch seamlessly to local desktop mode
+            // Switch seamlessly to local desktop mode (hides redundant local badge for minimalist bar)
             win.localDesktopMode = true
             wait(40)
             verify((win.flags & Qt.WindowStaysOnTopHint) !== 0, "Local desktop mode must stay on top")
-            compare(badge.children[0].text, "本机")
+            verify(!badge.visible, "Local mode must hide redundant target badge")
             compare(lastExcluded, true)
 
             const draft = findChild(win, "agentDraftInput")
@@ -582,10 +619,26 @@ Item {
             agent.replyText = "正在执行中"
             agent.captionText = "点击确认按钮"
 
+            const leftScreen = Qt.rect(-1920, 0, 1920, 1080)
+            const rightScreen = Qt.rect(0, 0, 1920, 1080)
+            const lookupScreen = function(cx, _cy) {
+                return cx < 0 ? leftScreen : rightScreen
+            }
+            const clampPos = function(px, py, w, h) {
+                const b = lookupScreen(px + w * 0.5, py + h * 0.5)
+                const minX = b.x + 8
+                const maxX = Math.max(minX, b.x + b.width - w - 8)
+                const minY = b.y + 8
+                const maxY = Math.max(minY, b.y + b.height - h - 8)
+                return Qt.point(Math.max(minX, Math.min(maxX, px)), Math.max(minY, Math.min(maxY, py)))
+            }
+
             const win = createTemporaryObject(floatingComponent, stage, {
                 agent: agent,
                 localDesktopMode: true,
-                targetBounds: Qt.rect(0, 0, 1920, 1080),
+                targetBounds: rightScreen,
+                screenBoundsLookup: lookupScreen,
+                clampPosLookup: clampPos,
                 hasSavedPos: true,
                 savedPillX: 300,
                 savedPillY: 820
@@ -599,11 +652,11 @@ Item {
             const reply = findChild(win, "agentReplyCard")
             verify(pill !== null && goal !== null && reply !== null)
 
-            // 1. Bottom half: expands UPWARD, input pill stays anchored at (300, 820)
+            // 1. Bottom half on primary (right) monitor: expands UPWARD, input pill stays anchored at (300, 820)
             compare(win.pillX, 300)
             compare(win.pillY, 820)
             compare(win.expandUpward, true)
-            compare(win.y + pill.y, 820)
+            compare(win.pillScreenRect.y, 820)
             verify(goal.y + goal.height < pill.y, "Goal bar must sit above pillBar in lower half")
             verify(reply.y + reply.height < goal.y, "Reply card must sit above goalBar in lower half")
 
@@ -617,23 +670,21 @@ Item {
             compare(win.pillX, 300)
             compare(win.pillY, 820)
 
-            // Overlay caption auto-places ABOVE floating bar stack when expanding upward
-            const ov = createTemporaryObject(overlayComponent, stage, {
+            // Dedicated AgentCaptionWindow auto-places ABOVE floating bar stack when expanding upward
+            const capWin = createTemporaryObject(captionComponent, stage, {
                 agent: agent,
                 localDesktopMode: true,
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
                 floatingBarVisible: true,
                 floatingBarRect: win.floatingScreenRect,
                 floatingPillRect: win.pillScreenRect,
+                floatingScreenRect: win.activeScreenRect,
+                fallbackScreenRect: rightScreen,
                 floatingExpandUpward: win.expandUpward
             })
-            verify(ov !== null)
-            const cap = findChild(ov, "agentCaptionPill")
-            verify(cap !== null)
-            verify(cap.targetY + cap.height <= win.floatingScreenRect.y, "Caption must auto-place above upward floating stack")
+            verify(capWin !== null)
+            verify((capWin.flags & Qt.WindowStaysOnTopHint) !== 0, "Local caption window must stay on top")
+            verify(capWin.targetY + capWin.pillHeight <= win.floatingScreenRect.y,
+                   "Caption must auto-place above upward floating stack")
 
             // 2. Dragged into top half: flips DOWNWARD, input pill stays anchored at (300, 80)
             win.applyClampedPillPos(300, 80)
@@ -641,29 +692,59 @@ Item {
             compare(win.pillX, 300)
             compare(win.pillY, 80)
             compare(win.expandUpward, false)
-            compare(win.y + pill.y, 80)
             compare(pill.y, 0)
             verify(goal.y > pill.y + pill.height, "Goal bar must flip below pillBar in upper half")
             verify(reply.y > goal.y + goal.height, "Reply card must flip below goalBar in upper half")
 
-            ov.floatingBarRect = win.floatingScreenRect
-            ov.floatingPillRect = win.pillScreenRect
-            ov.floatingExpandUpward = win.expandUpward
+            capWin.floatingBarRect = win.floatingScreenRect
+            capWin.floatingPillRect = win.pillScreenRect
+            capWin.floatingScreenRect = win.activeScreenRect
+            capWin.floatingExpandUpward = win.expandUpward
             wait(20)
-            verify(cap.targetY >= win.floatingScreenRect.y + win.floatingScreenRect.height,
+            verify(capWin.targetY >= win.floatingScreenRect.y + win.floatingScreenRect.height,
                    "Caption must auto-place below downward floating stack")
 
-            ov.close()
+            // 3. Multi-monitor regression: drag floating bar onto LEFT monitor (x = -1200, y = 860)
+            //    Caption MUST move onto the left monitor (x < 0), NEVER clamp to bottom-left of right monitor!
+            win.applyClampedPillPos(-1200, 860)
+            wait(30)
+            compare(win.activeScreenRect.x, -1920)
+            capWin.floatingBarRect = win.floatingScreenRect
+            capWin.floatingPillRect = win.pillScreenRect
+            capWin.floatingScreenRect = win.activeScreenRect
+            capWin.floatingExpandUpward = win.expandUpward
+            wait(20)
+            verify(capWin.targetX < 0, "Caption must follow floating bar onto left monitor (got " + capWin.targetX + ")")
+            verify(capWin.targetX >= leftScreen.x + 20 && capWin.targetX + capWin.pillWidth <= leftScreen.x + leftScreen.width - 20,
+                   "Caption must stay clamped inside left monitor")
+            verify(capWin.targetY + capWin.pillHeight <= win.floatingScreenRect.y,
+                   "Caption must float above bar on left monitor")
+
+            // 4. Collapse into Compact Floating Orb on left monitor -> caption STILL follows orb on left monitor!
+            win.setCompactOrb(true, false)
+            wait(20)
+            compare(win.compactOrb, true)
+            compare(win.activeScreenRect.x, -1920)
+            capWin.floatingBarRect = win.floatingScreenRect
+            capWin.floatingPillRect = win.pillScreenRect
+            capWin.floatingScreenRect = win.activeScreenRect
+            capWin.floatingExpandUpward = win.expandUpward
+            wait(20)
+            verify(capWin.targetX < 0, "Caption must keep following compact orb on left monitor")
+            verify(capWin.targetY + capWin.pillHeight <= win.floatingScreenRect.y,
+                   "Caption must sit cleanly above compact orb on left monitor")
+
+            capWin.close()
             win.close()
         }
 
-        function test_secondaryChannelDialectAndFloatingFastPoolSync() {
+        function test_secondaryChannelDialectIsolation() {
             const agent = createTemporaryObject(mockAgentComponent, stage)
             const theme = createTemporaryObject(mockThemeComponent, stage)
             const backend = Qt.createQmlObject('import QtQuick; QtObject { property var agent: null }', stage)
             backend.agent = agent
 
-            // 1. Secondary channel editDialect must not be overwritten by top-level fast brain dialect on settingsChanged
+            // Secondary channel editDialect must not be overwritten by top-level fast brain dialect on settingsChanged
             const panel = createTemporaryObject(settingsPanelComponent, stage, { theme: theme, backend: backend })
             verify(panel !== null)
             waitForRendering(panel)
@@ -673,46 +754,6 @@ Item {
             compare(panel.editDialect, "gemini_live")
             agent.settingsChanged()
             compare(panel.editDialect, "gemini_live")
-
-            // 2. Clicking a fast-brain pool item in AgentFloatingWindow API quick drawer must sync quick form fields
-            const win = createTemporaryObject(floatingComponent, stage, {
-                agent: agent,
-                targetBounds: Qt.rect(0, 0, 1920, 1080)
-            })
-            verify(win !== null)
-            win.show()
-            wait(40)
-
-            win.toggleDrawer("api")
-            wait(30)
-            compare(win.activeDrawer, "api")
-
-            const quickUrl = findChild(win, "agentQuickUrlField")
-            const quickModel = findChild(win, "agentQuickModelField")
-            verify(quickUrl !== null && quickModel !== null)
-            compare(win.quickDialect, "deepseek")
-            compare(quickUrl.text, "https://api.example.invalid/v1")
-            compare(quickModel.text, "gpt-6")
-
-            const orBtn = findChild(win.contentItem, "floatingFastPoolItem-ch_or/claude-sonnet-4")
-            const liveBtn = findChild(win.contentItem, "floatingFastPoolItem-ch_live/gemini-2.0-flash-live-001")
-            verify(orBtn !== null && liveBtn !== null)
-
-            mouseClick(orBtn)
-            wait(20)
-            compare(agent.fastProviderId, "ch_or")
-            compare(win.quickDialect, "deepseek")
-            compare(quickUrl.text, "https://openrouter.ai/api/v1")
-            compare(quickModel.text, "claude-sonnet-4")
-
-            mouseClick(liveBtn)
-            wait(20)
-            compare(agent.fastProviderId, "ch_live")
-            compare(win.quickDialect, "gemini_live")
-            compare(quickUrl.text, "wss://live.example/ws")
-            compare(quickModel.text, "gemini-2.0-flash-live-001")
-
-            win.close()
         }
     }
 }

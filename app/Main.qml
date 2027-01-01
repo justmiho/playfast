@@ -514,14 +514,14 @@ ApplicationWindow {
         }
     }
 
-    // MiniSkydive 同源透明叠加层（本机态铺满本机目标屏并排除截屏；远端态贴合远控视频画面，完全点击穿透）
+    // MiniSkydive 同源透明叠加层（仅绘制屏幕标注、虚拟光标与点击波纹，绑定目标屏/远控画面）
     Loader {
         id: agentOverlayLoader
         active: launcher.agentSupported
             && ((!launcher.agentInRemoteMode && launcher.agentBarEnabled)
                 || (launcher.agentInRemoteMode && root.isRemotePage && launcher.remoteViewportVisible))
             && Boolean(launcher.agent && (launcher.agent.inkItems.length > 0 || launcher.agent.cursorVisible
-                                          || launcher.agent.ripples.length > 0 || launcher.agent.captionText.length > 0))
+                                          || launcher.agent.ripples.length > 0))
         sourceComponent: Component {
             AgentOverlayWindow {
                 id: agentOverlayWin
@@ -529,10 +529,6 @@ ApplicationWindow {
                 transientParent: localDesktopMode ? null : root
                 agent: launcher.agent
                 darkMode: root.isDarkMode
-                floatingBarVisible: Boolean(agentFloatingLoader.item && agentFloatingLoader.item.visible)
-                floatingBarRect: agentFloatingLoader.item ? agentFloatingLoader.item.floatingScreenRect : Qt.rect(0, 0, 0, 0)
-                floatingPillRect: agentFloatingLoader.item ? agentFloatingLoader.item.pillScreenRect : Qt.rect(0, 0, 0, 0)
-                floatingExpandUpward: agentFloatingLoader.item ? agentFloatingLoader.item.expandUpward : true
                 visible: true
                 onCaptureExclusionSyncRequested: (winObj, excluded) => launcher.setWindowCaptureExcluded(winObj, excluded)
 
@@ -579,7 +575,35 @@ ApplicationWindow {
         }
     }
 
-    // MiniSkydive 统一底部悬浮条（未连远端或最小化时控本机，连上远端即原地切换为远端 AI 状态）
+    // 独立点击穿透毛玻璃字幕窗口：始终锚定在悬浮条/悬浮球当前所在的显示器（彻底解决多屏拖动后字幕错位）
+    Loader {
+        id: agentCaptionLoader
+        active: launcher.agentSupported
+            && ((!launcher.agentInRemoteMode && launcher.agentBarEnabled)
+                || (launcher.agentInRemoteMode && root.isRemotePage && launcher.remoteViewportVisible))
+            && Boolean(launcher.agent && launcher.agent.captionText.length > 0)
+        sourceComponent: Component {
+            AgentCaptionWindow {
+                id: agentCaptionWin
+                localDesktopMode: !launcher.agentInRemoteMode
+                transientParent: localDesktopMode ? null : root
+                agent: launcher.agent
+                darkMode: root.isDarkMode
+                floatingBarVisible: Boolean(agentFloatingLoader.item && agentFloatingLoader.item.visible)
+                floatingBarRect: agentFloatingLoader.item ? agentFloatingLoader.item.floatingScreenRect : Qt.rect(0, 0, 0, 0)
+                floatingPillRect: agentFloatingLoader.item ? agentFloatingLoader.item.pillScreenRect : Qt.rect(0, 0, 0, 0)
+                floatingScreenRect: agentFloatingLoader.item ? agentFloatingLoader.item.activeScreenRect : Qt.rect(0, 0, 0, 0)
+                fallbackScreenRect: localDesktopMode
+                    ? launcher.localAgentOverlayRect
+                    : Qt.rect(root.x, root.y, Math.max(1, root.width), Math.max(1, root.height))
+                floatingExpandUpward: agentFloatingLoader.item ? agentFloatingLoader.item.expandUpward : true
+                visible: true
+                onCaptureExclusionSyncRequested: (winObj, excluded) => launcher.setWindowCaptureExcluded(winObj, excluded)
+            }
+        }
+    }
+
+    // MiniSkydive 统一悬浮条 / 悬浮球（未连远端或最小化时控本机，连上远端即原地切换为远端 AI 状态）
     Loader {
         id: agentFloatingLoader
         active: launcher.agentSupported && launcher.agentBarEnabled
@@ -594,6 +618,7 @@ ApplicationWindow {
                 hasSavedPos: launcher.agentBarHasCustomPos
                 savedPillX: launcher.agentBarPosX
                 savedPillY: launcher.agentBarPosY
+                initialCompactOrb: launcher.agentBarCompactOrb
                 screenBoundsLookup: (cx, cy) => launcher.screenBoundsForPoint(cx, cy)
                 clampPosLookup: (px, py, w, h) => launcher.clampAgentBarPosition(px, py, w, h)
                 darkMode: root.isDarkMode
@@ -604,6 +629,7 @@ ApplicationWindow {
                 onRestorePreviousForegroundRequested: launcher.restorePreviousForegroundWindow()
                 onPositionCommitted: (px, py) => launcher.saveAgentBarPosition(px, py)
                 onPositionResetRequested: launcher.resetAgentBarPosition()
+                onCompactOrbCommitted: compact => launcher.setAgentBarCompactOrb(compact)
                 onOpenSettingsRequested: {
                     root.bringToFront()
                     root.openAgentSettings()

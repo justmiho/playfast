@@ -39,6 +39,7 @@ qt_add_qml_module(playfast_ui
         SettingsPage.qml
         AgentSettingsPanel.qml
         AgentFloatingWindow.qml
+        AgentCaptionWindow.qml
         AgentOverlayWindow.qml
         AgentHistoryWindow.qml
         HomeIcon.qml
@@ -82,7 +83,7 @@ if(WIN32)
         target_link_libraries(playfast_ui PRIVATE playfast_service_ipc)
         target_compile_definitions(playfast_ui PRIVATE PF_HAS_WIN_SERVICE=1)
     endif()
-    target_link_libraries(playfast_ui PRIVATE user32 gdi32 shell32 dwmapi comctl32 crypt32 advapi32 iphlpapi ws2_32 ole32 winhttp bcrypt winmm)
+    target_link_libraries(playfast_ui PRIVATE user32 gdi32 shell32 dwmapi comctl32 crypt32 advapi32 iphlpapi ws2_32 ole32 oleaut32 winhttp bcrypt winmm)
 else()
     target_link_libraries(playfast_ui PRIVATE Qt6::Network)
 endif()

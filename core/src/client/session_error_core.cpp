@@ -125,8 +125,20 @@ SessionFailureInfo classify_session_failure(const SessionFailureContext &ctx)
         return info;
     }
 
-    // 7. 参数非法
+    // 7. 参数非法（细分服务器密钥/地址格式错误与通用参数错误）
     if (ctx.error_code == kSessionErrInvalidArgument) {
+        if (contains_ci(d, "server key")) {
+            info.category = "invalid_server_key";
+            info.should_invalidate_saved_code = false;
+            info.user_message = "服务器密钥缺失或格式无效：请前往「设置 → 网络」核对（pfk_ 后应为 32 位字母或数字）。";
+            return info;
+        }
+        if (contains_ci(d, "server address") || contains_ci(d, "server host") || contains_ci(d, "server port")) {
+            info.category = "invalid_server_address";
+            info.should_invalidate_saved_code = false;
+            info.user_message = "服务器地址格式无效：请前往「设置 → 网络」检查地址与端口。";
+            return info;
+        }
         info.category = "invalid_argument";
         info.should_invalidate_saved_code = false;
         info.user_message = "连接参数不正确：请检查控制码/IP 地址、8 位配对码及服务器配置。";

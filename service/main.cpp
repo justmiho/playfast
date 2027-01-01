@@ -20,6 +20,7 @@
 
 #include "service_config.h"
 #include "service_ipc.h"
+#include "../core/src/win/firewall_util.h"
 
 #ifndef NOMINMAX
 #  define NOMINMAX
@@ -429,6 +430,7 @@ int cmd_install(const std::string &data_dir, const std::string &seed_dir, bool s
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
+    (void)pf::win::ensure_playfast_firewall_rules(exe);
     std::fprintf(stdout, "PlayfastService installed successfully.\n");
     if (start_after) {
         if (existed) {
@@ -486,6 +488,7 @@ int cmd_uninstall()
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
+    pf::win::remove_playfast_firewall_rules(current_executable_path());
     std::fprintf(stdout, "PlayfastService uninstalled.\n");
     return 0;
 }
@@ -731,6 +734,7 @@ void WINAPI scm_service_main(DWORD /*argc*/, LPWSTR * /*argv*/)
 
     set_scm_state(SERVICE_START_PENDING, NO_ERROR, 5000);
     g_scm.wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    (void)pf::win::ensure_playfast_firewall_rules(current_executable_path());
     set_scm_state(SERVICE_RUNNING);
 
     WorkerProcess worker{};

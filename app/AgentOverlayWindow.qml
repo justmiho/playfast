@@ -1,18 +1,14 @@
 import QtQuick
 import QtQuick.Controls
 
-// Click-through full-viewport overlay for upstream MiniSkydive ink annotations,
-// Virtual AI Cursor, click ripples, and bottom reply captions.
+// Click-through target-display overlay strictly for screen-space visuals:
+// ink annotations, Virtual AI Cursor, and click ripples (subtitles live in AgentCaptionWindow).
 Window {
     id: overlay
     objectName: "agentOverlayWindow"
     required property var agent
     required property bool darkMode
     property bool localDesktopMode: false
-    property bool floatingBarVisible: false
-    property rect floatingBarRect: Qt.rect(0, 0, 0, 0)
-    property rect floatingPillRect: Qt.rect(0, 0, 0, 0)
-    property bool floatingExpandUpward: true
     signal captureExclusionSyncRequested(var windowObj, bool excluded)
 
     // Remote mode: owned by main window via transientParent.
@@ -38,7 +34,6 @@ Window {
             agent.inkItems.length > 0
             || agent.cursorVisible
             || agent.ripples.length > 0
-            || agent.captionText.length > 0
         )
     )
 
@@ -186,118 +181,6 @@ Window {
                 font.pixelSize: 11
                 font.weight: Font.DemiBold
             }
-        }
-    }
-
-    // Auto-positioned Frameless Subtitle ("你说：..." vs "✦ AI：..."), anchored relative to the floating input bar
-    Item {
-        id: captionPill
-        objectName: "agentCaptionPill"
-        visible: Boolean(overlay.agent && overlay.agent.captionText.length > 0)
-        width: Math.min(720, Math.max(160, overlay.width - 56))
-        height: capLabel.implicitHeight + 8
-
-        readonly property int defaultBottomMargin: (overlay.agent && overlay.agent.goalBarShown) ? 138 : 92
-        readonly property bool useAnchorLayout: overlay.floatingBarVisible && overlay.floatingBarRect.width > 0
-        readonly property real barLocalTop: overlay.floatingBarRect.y - overlay.y
-        readonly property real barLocalBottom: barLocalTop + overlay.floatingBarRect.height
-        readonly property real pillLocalCenterX: (overlay.floatingPillRect.width > 0
-            ? (overlay.floatingPillRect.x + overlay.floatingPillRect.width * 0.5)
-            : (overlay.floatingBarRect.x + overlay.floatingBarRect.width * 0.5)) - overlay.x
-
-        readonly property real targetX: {
-            const minX = 24
-            const maxX = Math.max(minX, overlay.width - width - 24)
-            if (!useAnchorLayout) {
-                return Math.round((overlay.width - width) * 0.5)
-            }
-            return Math.max(minX, Math.min(maxX, Math.round(pillLocalCenterX - width * 0.5)))
-        }
-        readonly property real targetY: {
-            const minY = 16
-            const maxY = Math.max(minY, overlay.height - height - 16)
-            if (!useAnchorLayout) {
-                return Math.max(minY, Math.round(overlay.height - height - defaultBottomMargin))
-            }
-            const aboveY = Math.round(barLocalTop - height - 14)
-            const belowY = Math.round(barLocalBottom + 14)
-            if (overlay.floatingExpandUpward) {
-                if (aboveY >= minY) return Math.min(maxY, aboveY)
-                return Math.max(minY, Math.min(maxY, belowY))
-            } else {
-                if (belowY + height <= overlay.height - 16) return Math.max(minY, belowY)
-                return Math.max(minY, Math.min(maxY, aboveY))
-            }
-        }
-
-        x: targetX
-        y: targetY
-        Behavior on y {
-            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
-        }
-
-        readonly property string capRole: (overlay.agent && overlay.agent.captionRole !== undefined && String(overlay.agent.captionRole).length > 0)
-                                          ? String(overlay.agent.captionRole)
-                                          : "ai"
-        readonly property color userInk: "#FFFFFF"
-        readonly property color aiInk: "#67E8F9"
-        readonly property color warnInk: "#FBBF24"
-        readonly property color roleInk: capRole === "warning" ? warnInk : (capRole === "user" ? userInk : aiInk)
-        readonly property string rolePrefix: capRole === "warning" ? "⚠ " : (capRole === "user" ? qsTr("你说：") : "✦ AI：")
-        readonly property string fullText: (overlay.agent && overlay.agent.captionText.length > 0) ? (rolePrefix + overlay.agent.captionText) : ""
-
-        transform: Translate { id: capSlide; y: 0 }
-
-        property int seenSeq: -1
-        readonly property int currentSeq: (overlay.agent && overlay.agent.captionSeq !== undefined) ? overlay.agent.captionSeq : 0
-        onCurrentSeqChanged: {
-            if (visible && currentSeq !== seenSeq) {
-                seenSeq = currentSeq
-                capEnterAnim.restart()
-            }
-        }
-        onVisibleChanged: if (visible) capEnterAnim.restart()
-
-        ParallelAnimation {
-            id: capEnterAnim
-            NumberAnimation { target: captionPill; property: "opacity"; from: 0.25; to: 1.0; duration: 160; easing.type: Easing.OutCubic }
-            NumberAnimation { target: capSlide; property: "y"; from: 6; to: 0; duration: 160; easing.type: Easing.OutCubic }
-        }
-
-        // Soft drop-shadow pass for subtitle legibility over bright/white desktop content
-        Label {
-            x: capLabel.x
-            y: capLabel.y + 1.5
-            width: capLabel.width
-            text: captionPill.fullText
-            textFormat: Text.PlainText
-            horizontalAlignment: Text.AlignHCenter
-            color: "#AD000000"
-            style: Text.Outline
-            styleColor: "#AD000000"
-            font.pixelSize: 16
-            font.weight: Font.Medium
-            wrapMode: Text.Wrap
-            maximumLineCount: 6
-            elide: Text.ElideRight
-        }
-
-        Label {
-            id: capLabel
-            objectName: "agentCaptionLabel"
-            anchors.centerIn: parent
-            width: parent.width
-            text: captionPill.fullText
-            textFormat: Text.PlainText
-            horizontalAlignment: Text.AlignHCenter
-            color: captionPill.roleInk
-            style: Text.Outline
-            styleColor: "#E607090D"
-            font.pixelSize: 16
-            font.weight: Font.Medium
-            wrapMode: Text.Wrap
-            maximumLineCount: 6
-            elide: Text.ElideRight
         }
     }
 }

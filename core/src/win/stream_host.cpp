@@ -1135,6 +1135,10 @@ private:
         uint64_t send_failures = 0;
         int64_t last_view_rebuild_us = 0;
         int64_t next_capture_us = 0;
+        static constexpr int64_t kStaticRefineDelayUs = 140000; // 动态停止 140 ms 后补 1 帧低 QP 锐化 P 帧
+        int64_t last_motion_encoded_us = 0;
+        uint32_t motion_burst_frames = 0;
+        bool static_refine_pending = false;
         int64_t first_encoded_us = 0;
         // 控制端的求救，留到真的编出一帧为止。
         bool want_keyframe = false;
@@ -1253,6 +1257,10 @@ private:
                 frame_index = 0;
                 next_capture_us = 0;
                 first_encoded_us = 0;
+                last_motion_encoded_us = 0;
+                motion_burst_frames = 0;
+                static_refine_pending = false;
+                refine_requested_.store(false, std::memory_order_release);
                 last_view_rebuild_us = 0;
                 {
                     // 帧序号要从头数了，旧流里留着的帧不能再拿来应付重传。
@@ -1441,6 +1449,13 @@ private:
                 }
             }
 
+            if (refine_requested_.exchange(false, std::memory_order_acq_rel) && frame_index > 0) {
+                static_refine_pending = true;
+                if (last_motion_encoded_us == 0) {
+                    last_motion_encoded_us = now_us() - kStaticRefineDelayUs;
+                }
+            }
+
             CapturedFrame captured;
             const DxgiCapture::Status status = capture_->acquire(acquire_wait_ms, captured);
             if (capture_->desktop_inaccessible()) {
@@ -1466,26 +1481,30 @@ private:
                 fail(capture_->last_error());
                 break;
             }
-            if (status == DxgiCapture::Status::cursor_only) {
-                if (capture_->has_cursor()) {
+            bool use_static_repeat = false;
+            if (status == DxgiCapture::Status::cursor_only || status == DxgiCapture::Status::timeout) {
+                if (status == DxgiCapture::Status::cursor_only && capture_->has_cursor()) {
                     publish_cursor(capture_->cursor());
                 }
-                if (want_keyframe || want_recover || refresh_.load() != 0) {
-                    capture_->restart();
-                }
-                continue;
-            }
-            if (status == DxgiCapture::Status::timeout) {
                 // 屏幕没动，但对面在等一帧解得了的画面：重建 duplication，下一次就能拿到一张完整的当前画面。
                 if (want_keyframe || want_recover || refresh_.load() != 0) {
                     capture_->restart();
+                    continue;
                 }
-                continue;
+                // 动态（滚动/拖动）停止满 140 ms 后，利用已恢复满额的 VBV 补编 1 帧低 QP 锐化 P 帧，消除残留糊字。
+                if (static_refine_pending && encoder_ != nullptr && frame_index > 0
+                    && now_us() - last_motion_encoded_us >= kStaticRefineDelayUs) {
+                    static_refine_pending = false;
+                    motion_burst_frames = 0;
+                    use_static_repeat = true;
+                } else {
+                    continue;
+                }
             }
-            if (captured.cursor_changed && capture_->has_cursor()) {
+            if (!use_static_repeat && captured.cursor_changed && capture_->has_cursor()) {
                 publish_cursor(capture_->cursor());
             }
-            {
+            if (!use_static_repeat) {
                 const RECT live_rect = capture_->output_rect();
                 bool rect_changed = false;
                 {
@@ -1511,38 +1530,42 @@ private:
             // 允许定时器的毫秒级舍入，但不为长时间静止的桌面累积补帧额度。
             next_capture_us = std::max(next_capture_us, captured_us - 1000) + kFrameIntervalUs;
 
-            // 被控端桌面物理分辨率变了，或首帧采集期间刚收到初始视口尺寸：立即按最新目标编码分辨率重建管线。
-            bool first_frame_view_arrived = false;
-            if (frame_index == 0) {
-                const std::lock_guard<std::mutex> lock(mutex_);
-                if (client_.active && client_generation_ == seen_generation && view_size_pending_) {
-                    view_size_pending_ = false;
-                    first_frame_view_arrived = true;
-                }
-            }
-            const bool physical_size_changed =
-                (capture_->width() != pipeline_capture_width_ || capture_->height() != pipeline_capture_height_);
-            if (physical_size_changed || first_frame_view_arrived) {
-                if (physical_size_changed) {
-                    display_list_dirty_.store(true, std::memory_order_release);
-                    display_modes_dirty_.store(true, std::memory_order_release);
-                }
-                uint32_t next_w = 0;
-                uint32_t next_h = 0;
-                uint32_t next_kbps = 0;
-                resolve_pipeline_target(capture_->width(), capture_->height(), next_w, next_h, next_kbps);
-                if (physical_size_changed || next_w != pipeline_width_ || next_h != pipeline_height_) {
-                    log(PF_LOG_INFO, "host: rebuilding encoder for physical %ux%u -> encoded %ux%u @ %u kbps",
-                        capture_->width(), capture_->height(), next_w, next_h, next_kbps);
-                    if (build_pipeline_adaptive(capture_->width(), capture_->height(), next_w, next_h, codec_,
-                                                chroma_444_, next_kbps, error)
-                        != PF_OK) {
-                        capture_->release_frame();
-                        fail(error);
-                        break;
+            if (!use_static_repeat) {
+                // 被控端桌面物理分辨率变了，或首帧采集期间刚收到初始视口尺寸：立即按最新目标编码分辨率重建管线。
+                bool first_frame_view_arrived = false;
+                if (frame_index == 0) {
+                    const std::lock_guard<std::mutex> lock(mutex_);
+                    if (client_.active && client_generation_ == seen_generation && view_size_pending_) {
+                        view_size_pending_ = false;
+                        first_frame_view_arrived = true;
                     }
-                    want_keyframe = true;
-                    want_recover = false;
+                }
+                const bool physical_size_changed =
+                    (capture_->width() != pipeline_capture_width_ || capture_->height() != pipeline_capture_height_);
+                if (physical_size_changed || first_frame_view_arrived) {
+                    if (physical_size_changed) {
+                        display_list_dirty_.store(true, std::memory_order_release);
+                        display_modes_dirty_.store(true, std::memory_order_release);
+                    }
+                    uint32_t next_w = 0;
+                    uint32_t next_h = 0;
+                    uint32_t next_kbps = 0;
+                    resolve_pipeline_target(capture_->width(), capture_->height(), next_w, next_h, next_kbps);
+                    if (physical_size_changed || next_w != pipeline_width_ || next_h != pipeline_height_) {
+                        log(PF_LOG_INFO, "host: rebuilding encoder for physical %ux%u -> encoded %ux%u @ %u kbps",
+                            capture_->width(), capture_->height(), next_w, next_h, next_kbps);
+                        if (build_pipeline_adaptive(capture_->width(), capture_->height(), next_w, next_h, codec_,
+                                                    chroma_444_, next_kbps, error)
+                            != PF_OK) {
+                            capture_->release_frame();
+                            fail(error);
+                            break;
+                        }
+                        want_keyframe = true;
+                        want_recover = false;
+                        static_refine_pending = false;
+                        motion_burst_frames = 0;
+                    }
                 }
             }
 
@@ -1554,16 +1577,19 @@ private:
                 }
             }
 
-            ID3D11Texture2D *target = nullptr;
-            if (!encoder_->begin_frame(target, error)
-                || !converter_->convert(captured.texture.Get(), target, error, encoder_->has_fixed_input_pool())) {
+            int64_t converted_us = captured_us;
+            if (!use_static_repeat) {
+                ID3D11Texture2D *target = nullptr;
+                if (!encoder_->begin_frame(target, error)
+                    || !converter_->convert(captured.texture.Get(), target, error, encoder_->has_fixed_input_pool())) {
+                    capture_->release_frame();
+                    fail(error);
+                    break;
+                }
+                captured.texture.Reset();
                 capture_->release_frame();
-                fail(error);
-                break;
+                converted_us = now_us();
             }
-            captured.texture.Reset();
-            capture_->release_frame();
-            const int64_t converted_us = now_us();
 
             if (const uint64_t refresh = refresh_.exchange(0); refresh != 0) {
                 if ((refresh & kRefreshRecover) == 0) {
@@ -1579,7 +1605,17 @@ private:
             request.keyframe = want_keyframe;
             request.recover = want_recover;
             request.last_good = recover_from;
-            if (!encoder_->end_frame(request, encoded, error)) {
+            if (use_static_repeat) {
+                if (!encoder_->repeat_last_frame(request, encoded, error)) {
+                    if (!error.empty()) {
+                        fail(error);
+                        break;
+                    }
+                    // 编码器未实现显存复用补帧（如 AMF/VPL），回退至重启 DXGI 采集补编 1 帧。
+                    capture_->restart();
+                    continue;
+                }
+            } else if (!encoder_->end_frame(request, encoded, error)) {
                 fail(error);
                 break;
             }
@@ -1591,6 +1627,17 @@ private:
             const int64_t encoded_us = now_us();
             if (first_encoded_us == 0) {
                 first_encoded_us = encoded_us;
+            }
+            if (!use_static_repeat) {
+                if (last_motion_encoded_us != 0 && (encoded_us - last_motion_encoded_us) <= 250000) {
+                    ++motion_burst_frames;
+                    if (motion_burst_frames >= 2) {
+                        static_refine_pending = true;
+                    }
+                } else {
+                    motion_burst_frames = 1;
+                }
+                last_motion_encoded_us = encoded_us;
             }
 
             const uint32_t index = frame_index++;
@@ -2210,8 +2257,12 @@ private:
             const std::lock_guard<std::mutex> abr_lock(abr_mutex_);
             applied_target = abr_.reconfigure(effective_abr, max_kbps, false);
         }
-        current_target_bitrate_kbps_.store(applied_target, std::memory_order_relaxed);
+        const uint32_t prev_target = current_target_bitrate_kbps_.exchange(applied_target, std::memory_order_relaxed);
         pending_abr_bitrate_kbps_.store(applied_target, std::memory_order_release);
+        if (applied_target > prev_target) {
+            // 用户主动调高码率时，请求对静止桌面补发 1 帧低 QP 锐化帧，立刻体现新码率清晰度。
+            refine_requested_.store(true, std::memory_order_release);
+        }
         log(PF_LOG_INFO, "host: remote bitrate updated to %u kbps (effective %u kbps, abr=%s)", req_kbps,
             applied_target, effective_abr ? "on" : "fixed");
     }
@@ -3052,6 +3103,7 @@ private:
     net::AbrController abr_;
     std::atomic<uint32_t> pending_abr_bitrate_kbps_{0};
     std::atomic<uint32_t> current_target_bitrate_kbps_{kDefaultBitrateKbps};
+    std::atomic<bool> refine_requested_{false};
     net::HostSignalingAgent signaling_;
     pf_codec pinned_codec_ = static_cast<pf_codec>(0);
     pf_chroma host_chroma_ = PF_CHROMA_420;

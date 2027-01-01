@@ -87,7 +87,14 @@ class ServerPreferencesRepository(context: Context) {
         val effectivePlainKey = if (clearCustomServer) "" else embeddedKey.ifEmpty { plainCustomKey.trim() }
         val encKey = when {
             clearCustomServer -> ""
-            effectivePlainKey.isNotEmpty() -> KeystoreCrypto.encrypt(effectivePlainKey)
+            effectivePlainKey.isNotEmpty() -> {
+                val encrypted = KeystoreCrypto.encrypt(effectivePlainKey)
+                if (encrypted.isEmpty()) {
+                    // Keystore 加密异常时不覆盖原有配置，交由上层提示重试。
+                    return current
+                }
+                encrypted
+            }
             effectiveAddr.isNotEmpty() -> current.encryptedCustomServerKey
             else -> ""
         }

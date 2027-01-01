@@ -582,6 +582,22 @@ int main()
             CHECK(disc.category == "host_disconnected");
             CHECK(disc.user_message.find("对方主动断开") != std::string::npos);
         }
+
+        // 8j. Invalid server key / server address detail gives targeted guidance
+        {
+            SessionFailureContext ctx{};
+            ctx.error_code = kSessionErrInvalidArgument;
+            ctx.raw_detail = "missing or invalid server key (expected pfk_ followed by 32 letters or digits)";
+            const auto bad_key = classify_session_failure(ctx);
+            CHECK(bad_key.category == "invalid_server_key");
+            CHECK(!bad_key.should_invalidate_saved_code);
+            CHECK(bad_key.user_message.find("pfk_") != std::string::npos);
+
+            ctx.raw_detail = "invalid server port";
+            const auto bad_addr = classify_session_failure(ctx);
+            CHECK(bad_addr.category == "invalid_server_address");
+            CHECK(bad_addr.user_message.find("服务器地址") != std::string::npos);
+        }
     }
 
     // 9. Multi-Channel Model Pool (DSH paradigm), Heterogeneous Fast/Slow Dual-Brain & Playbook Reducer

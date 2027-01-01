@@ -74,6 +74,16 @@ public:
     // 万一编码器这次没吐数据，返回 true 且 out.data 为空（这一帧的编号可以留给下一帧用）。
     virtual bool end_frame(const FrameRequest &request, EncodedFrame &out, std::string &error) = 0;
 
+    // 停动后零显存拷贝静态锐化补帧：复用编码器内部保留的上一帧已转换显存表面直接补编 1 帧低 QP P 帧。
+    // 默认返回 false，由调用方按需回退到重新采集。
+    virtual bool repeat_last_frame(const FrameRequest &request, EncodedFrame &out, std::string &error)
+    {
+        (void)request;
+        (void)out;
+        (void)error;
+        return false;
+    }
+
     // 实际的参考帧窗口：解码端最多要同时留着这么多帧。
     virtual uint32_t reference_window() const = 0;
 

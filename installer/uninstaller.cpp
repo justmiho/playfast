@@ -9,6 +9,7 @@
 
 #include "archive_format.h"
 #include "ui_common.h"
+#include "../core/src/win/firewall_util.h"
 
 #include <sddl.h>
 #include <shobjidl.h>
@@ -941,6 +942,9 @@ bool perform_uninstall(const fs::path &target_dir,
 
     if (clean_registry_and_shortcuts || !override_shortcut_dirs.empty()) {
         cleanup_playfast_shortcuts(target_dir, override_shortcut_dirs, extra_shortcut_dirs);
+    }
+    if (clean_registry_and_shortcuts) {
+        pf::win::remove_playfast_firewall_rules((target_dir / L"playfast.exe").wstring());
     }
     on_progress(12);
 

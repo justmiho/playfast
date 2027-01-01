@@ -49,6 +49,7 @@ QtObject {
     property bool agentBarHasCustomPos: false
     property int agentBarPosX: 0
     property int agentBarPosY: 0
+    property bool agentBarCompactOrb: false
     property bool serviceOnboardingDismissed: false
     property bool serviceOnboardingCompleted: false
     readonly property bool serviceOnboardingVisible: serviceSupported && !installedBuild && !serviceManaged
@@ -180,6 +181,7 @@ QtObject {
     function restorePreviousForegroundWindow() {}
     function saveAgentBarPosition(px, py) { agentBarHasCustomPos = true; agentBarPosX = px; agentBarPosY = py }
     function resetAgentBarPosition() { agentBarHasCustomPos = false; agentBarPosX = 0; agentBarPosY = 0 }
+    function setAgentBarCompactOrb(compact) { agentBarCompactOrb = Boolean(compact) }
     function screenBoundsForPoint(x, y) { return localAgentOverlayRect }
     function clampAgentBarPosition(px, py, w, h) { return Qt.point(px, py) }
 }

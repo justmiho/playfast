@@ -236,6 +236,43 @@ void test_abr_runtime_reconfigure_mode_and_bitrate()
     CHECK(abr.take_pending_bitrate(1100000, applied) && applied == 50000);
 }
 
+void test_abr_lan_burst_scroll_jitter_immunity()
+{
+    AbrController abr;
+    AbrConfig cfg{};
+    cfg.enabled = true;
+    cfg.min_bitrate_kbps = 1500;
+    cfg.max_bitrate_kbps = 50000;
+    cfg.initial_bitrate_kbps = 50000;
+    abr.reset(cfg, 0);
+
+    // 模拟本机/局域网 50 Mbps 下间歇滚动：偶发 1..2 次 20~28 ms 调度抖动、零丢包、半满载突波，
+    // ABR 绝不能把 50 Mbps 误砍到 19 Mbps。
+    int64_t t = 0;
+    for (int burst = 0; burst < 6; ++burst) {
+        for (int i = 0; i < 2; ++i) {
+            t += 100000;
+            abr.on_frame_encoded(140000, t); // 约 ~24 Mbps 间歇滚屏突波（<70% 满载）
+            AbrFeedback fb{};
+            fb.has_abr_telemetry = true;
+            fb.standing_queue_us = 26000; // 26 ms 瞬态 VM 调度抖动
+            fb.rx_rate_kbps = 21000;
+            fb.loss_permille = 0;
+            fb.rtt_us = 1000;
+            abr.on_feedback(fb, t);
+        }
+        t += 100000;
+        AbrFeedback calm{};
+        calm.has_abr_telemetry = true;
+        calm.standing_queue_us = 2000;
+        calm.rx_rate_kbps = 18000;
+        calm.loss_permille = 0;
+        calm.rtt_us = 1000;
+        abr.on_feedback(calm, t);
+    }
+    CHECK(abr.target_bitrate_kbps() == 50000);
+}
+
 #if defined(_WIN32)
 void test_real_hw_encoders_zero_idr_dynamic_bitrate()
 {
@@ -364,6 +401,20 @@ void test_real_hw_encoders_zero_idr_dynamic_bitrate()
                         static_cast<double>(bytes_at_20m) / (6.0 * 1024.0));
             CHECK(unexpected_idrs == 0);
             CHECK(bytes_at_20m > bytes_at_2m);
+
+            // 验证零拷贝静态锐化补帧（repeat_last_frame）不会触发意外 IDR 且可正常解码。
+            FrameRequest ref_req{};
+            ref_req.id = 40;
+            ref_req.keyframe = false;
+            EncodedFrame ref_ef{};
+            if (enc->repeat_last_frame(ref_req, ref_ef, err)) {
+                CHECK(!ref_ef.data.empty());
+                CHECK(!ref_ef.keyframe);
+                DecodedFrame ref_df{};
+                bool ref_got = false;
+                CHECK(dec->decode(ref_ef.data.data(), ref_ef.data.size(), 40, ref_df, ref_got, err));
+                CHECK(ref_got);
+            }
             ++tested_encoders;
         }
     }
@@ -380,6 +431,7 @@ int main()
     test_abr_anti_collapse_and_congestion_response();
     test_abr_resolution_ceiling_scaling();
     test_abr_runtime_reconfigure_mode_and_bitrate();
+    test_abr_lan_burst_scroll_jitter_immunity();
 #if defined(_WIN32)
     test_real_hw_encoders_zero_idr_dynamic_bitrate();
 #endif
