@@ -348,14 +348,55 @@ std::wstring quote_win_arg(const std::wstring &arg)
 bool is_process_elevated()
 {
     HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token)) {
         return false;
     }
+
+    bool elevated = false;
     TOKEN_ELEVATION elev{};
     DWORD ret_len = 0;
-    const BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret_len);
+    if (GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret_len) && elev.TokenIsElevated != 0) {
+        alignas(TOKEN_MANDATORY_LABEL) unsigned char il_buf[256]{};
+        DWORD il_len = sizeof(il_buf);
+        if (GetTokenInformation(token, TokenIntegrityLevel, il_buf, il_len, &il_len)
+            && il_len >= sizeof(TOKEN_MANDATORY_LABEL)) {
+            const auto *tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL *>(il_buf);
+            if (tml->Label.Sid != nullptr && IsValidSid(tml->Label.Sid)) {
+                const PUCHAR sub_count_ptr = GetSidSubAuthorityCount(tml->Label.Sid);
+                if (sub_count_ptr != nullptr && *sub_count_ptr > 0) {
+                    const DWORD il_rid = *GetSidSubAuthority(tml->Label.Sid, static_cast<DWORD>(*sub_count_ptr - 1));
+                    if (il_rid >= SECURITY_MANDATORY_HIGH_RID) {
+                        HANDLE imp_token = nullptr;
+                        if (DuplicateToken(token, SecurityImpersonation, &imp_token)) {
+                            SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+                            PSID admin_sid = nullptr;
+                            BOOL is_admin = FALSE;
+                            if (AllocateAndInitializeSid(&nt_authority,
+                                                         2,
+                                                         SECURITY_BUILTIN_DOMAIN_RID,
+                                                         DOMAIN_ALIAS_RID_ADMINS,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         &admin_sid)) {
+                                if (CheckTokenMembership(imp_token, admin_sid, &is_admin) && is_admin != FALSE) {
+                                    elevated = true;
+                                }
+                                FreeSid(admin_sid);
+                            }
+                            CloseHandle(imp_token);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     CloseHandle(token);
-    return ok != FALSE && elev.TokenIsElevated != 0;
+    return elevated;
 }
 
 void clear_readonly_recursive(const fs::path &root)

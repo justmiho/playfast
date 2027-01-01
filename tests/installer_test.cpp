@@ -14,6 +14,7 @@
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <sddl.h>
 
 #include <cmath>
 #include <cstdio>
@@ -91,6 +92,84 @@ int run_process_wait(const fs::path &exe, const std::wstring &args, DWORD timeou
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hProcess);
     return static_cast<int>(exit_code);
+}
+
+void enable_impersonate_privilege()
+{
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        return;
+    }
+    LUID luid{};
+    if (LookupPrivilegeValueW(nullptr, SE_IMPERSONATE_NAME, &luid)) {
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    }
+    CloseHandle(tok);
+}
+
+int run_process_with_token_wait(HANDLE tok, const fs::path &exe, const std::wstring &args, DWORD timeout_ms = 15000)
+{
+    std::wstring cmd = quote_arg(exe.wstring());
+    if (!args.empty()) {
+        cmd += L" ";
+        cmd += args;
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessWithTokenW(
+            tok, 0, exe.c_str(), cmd.data(), CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        std::fprintf(stderr, "CreateProcessWithTokenW failed: %lu\n", static_cast<unsigned long>(GetLastError()));
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, timeout_ms);
+    if (wait_rc != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 99);
+        CloseHandle(pi.hProcess);
+        std::fprintf(stderr, "Token process timed out\n");
+        return -2;
+    }
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
+
+int run_verify_elevation_with_integrity(HANDLE self_tok, const fs::path &installer_stub, const wchar_t *sid_str)
+{
+    HANDLE dup_tok = nullptr;
+    if (!DuplicateTokenEx(self_tok, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &dup_tok)) {
+        std::fprintf(stderr, "DuplicateTokenEx failed: %lu\n", static_cast<unsigned long>(GetLastError()));
+        return -1;
+    }
+    PSID il_sid = nullptr;
+    if (!ConvertStringSidToSidW(sid_str, &il_sid)) {
+        CloseHandle(dup_tok);
+        std::fprintf(stderr, "ConvertStringSidToSidW failed: %lu\n", static_cast<unsigned long>(GetLastError()));
+        return -1;
+    }
+    TOKEN_MANDATORY_LABEL tml{};
+    tml.Label.Sid = il_sid;
+    tml.Label.Attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
+    const DWORD len = static_cast<DWORD>(sizeof(tml) + GetLengthSid(il_sid));
+    const BOOL set_ok = SetTokenInformation(dup_tok, TokenIntegrityLevel, &tml, len);
+    const DWORD set_err = set_ok ? ERROR_SUCCESS : GetLastError();
+    LocalFree(il_sid);
+    if (!set_ok) {
+        CloseHandle(dup_tok);
+        std::fprintf(stderr, "SetTokenInformation(TokenIntegrityLevel) failed: %lu\n", static_cast<unsigned long>(set_err));
+        return -1;
+    }
+    const int rc = run_process_with_token_wait(dup_tok, installer_stub, L"--verify-elevation");
+    CloseHandle(dup_tok);
+    return rc;
 }
 
 struct FindWndCtx {
@@ -546,6 +625,81 @@ int wmain(int argc, wchar_t **argv)
         if (!staging_deleted) {
             std::fprintf(stderr, "Temporary update staging directory was not cleaned up after silent upgrade\n");
             return 33;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. 提权判定回归测试：覆盖 Edge 下载直开（TokenIsElevated=1 + Low-IL）、
+    //    Medium-IL 与禁用 BUILTIN\Administrators 组的受限令牌场景
+    // -----------------------------------------------------------------------
+    {
+        const int self_elev = run_process_wait(installer_stub, L"--verify-elevation");
+        if (self_elev == 10) {
+            // 普通非管理员运行环境：直接确认未误判为已提权
+        } else if (self_elev == 0) {
+            enable_impersonate_privilege();
+            HANDLE self_tok = nullptr;
+            if (!OpenProcessToken(GetCurrentProcess(),
+                                  TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID
+                                      | TOKEN_ASSIGN_PRIMARY,
+                                  &self_tok)) {
+                std::fprintf(stderr, "OpenProcessToken failed: %lu\n", static_cast<unsigned long>(GetLastError()));
+                return 34;
+            }
+            const int low_rc = run_verify_elevation_with_integrity(self_tok, installer_stub, L"S-1-16-4096");
+            if (low_rc != 10) {
+                CloseHandle(self_tok);
+                std::fprintf(stderr, "Low-IL token (Edge download scenario) misclassified as elevated (rc=%d)\n",
+                             low_rc);
+                return 35;
+            }
+            const int med_rc = run_verify_elevation_with_integrity(self_tok, installer_stub, L"S-1-16-8192");
+            if (med_rc != 10) {
+                CloseHandle(self_tok);
+                std::fprintf(stderr, "Medium-IL token misclassified as elevated (rc=%d)\n", med_rc);
+                return 36;
+            }
+
+            SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+            PSID admin_sid = nullptr;
+            if (!AllocateAndInitializeSid(&nt_authority,
+                                          2,
+                                          SECURITY_BUILTIN_DOMAIN_RID,
+                                          DOMAIN_ALIAS_RID_ADMINS,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          &admin_sid)) {
+                CloseHandle(self_tok);
+                std::fprintf(stderr, "AllocateAndInitializeSid failed: %lu\n", static_cast<unsigned long>(GetLastError()));
+                return 37;
+            }
+            SID_AND_ATTRIBUTES admin_deny{};
+            admin_deny.Sid = admin_sid;
+            admin_deny.Attributes = 0;
+            HANDLE restricted_tok = nullptr;
+            const BOOL r_ok =
+                CreateRestrictedToken(self_tok, DISABLE_MAX_PRIVILEGE, 1, &admin_deny, 0, nullptr, 0, nullptr, &restricted_tok);
+            const DWORD r_err = r_ok ? ERROR_SUCCESS : GetLastError();
+            FreeSid(admin_sid);
+            CloseHandle(self_tok);
+            if (!r_ok) {
+                std::fprintf(stderr, "CreateRestrictedToken failed: %lu\n", static_cast<unsigned long>(r_err));
+                return 38;
+            }
+            const int restr_rc = run_process_with_token_wait(restricted_tok, installer_stub, L"--verify-elevation");
+            CloseHandle(restricted_tok);
+            if (restr_rc != 10) {
+                std::fprintf(stderr, "Restricted token (Admins deny-only) misclassified as elevated (rc=%d)\n",
+                             restr_rc);
+                return 39;
+            }
+        } else {
+            std::fprintf(stderr, "Unexpected --verify-elevation exit code: %d\n", self_elev);
+            return 40;
         }
     }
 

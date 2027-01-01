@@ -1507,6 +1507,12 @@ private:
         const fs::path target_path = fs::path(target_dir_).lexically_normal();
         if (needs_elevation_for_uninstall(
                 target_path, delete_user_files_, override_user_data_dirs_, extra_user_data_dirs_)) {
+            if (auto_start_) {
+                auto_start_ = false;
+                error_msg_ = L"未能获取管理员高完整性权限，请从资源管理器右键卸载程序选择“以管理员身份运行”。";
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
             if (relaunch_elevated_autouninstall()) {
                 return;
             }

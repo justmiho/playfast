@@ -1255,6 +1255,7 @@ struct InstallerCliOptions {
     bool auto_install = false;
     bool close_running = false;
     bool verify_window = false;
+    bool verify_elevation = false;
     bool update_mode = false;
     bool relaunch = false;
     bool no_ui = false;
@@ -1940,15 +1941,6 @@ private:
 
     void proceed_with_installation(const fs::path &target_path)
     {
-        const RunningPlayfastState still_running = inspect_running_playfast(target_path, watch_process_name_);
-        if (!is_process_elevated() && still_running.needs_elevation_to_stop) {
-            if (relaunch_elevated_autoinstall(target_path.wstring(), true)) {
-                return;
-            }
-            restore_ready_state_with_error(L"关闭正在运行的 playfast 后台服务需要管理员权限，已取消授权。");
-            return;
-        }
-
         ArchiveTrailer dummy_tr{};
         if (!probe_embedded_archive(exe_path_, dummy_tr)) {
             if (close_running_confirmed_) {
@@ -1958,21 +1950,61 @@ private:
             return;
         }
 
+        const bool elevated = is_process_elevated();
+        const auto fail_already_autostart = [this]() {
+            auto_start_ = false;
+            restore_ready_state_with_error(
+                L"未能获取管理员高完整性权限，请从资源管理器右键安装包选择“以管理员身份运行”。");
+        };
+
+        const RunningPlayfastState still_running = inspect_running_playfast(target_path, watch_process_name_);
+        if (!elevated && still_running.needs_elevation_to_stop) {
+            if (auto_start_) {
+                fail_already_autostart();
+                return;
+            }
+            if (relaunch_elevated_autoinstall(target_path.wstring(), true)) {
+                return;
+            }
+            restore_ready_state_with_error(L"关闭正在运行的 playfast 后台服务需要管理员权限，已取消授权。");
+            return;
+        }
+
+        // 正式安装（非 --no-registry 沙盒测试）默认自动安装并启动 PlayfastService，需要管理员权限。
+        // 在未提权/低完整性阶段只做路径与根盘符校验，待高完整性子进程再去创建和探测目标目录。
+        const bool need_service_elevation = !no_registry_;
+        if (!elevated && need_service_elevation) {
+            std::error_code root_ec;
+            if (!target_path.is_absolute() || !target_path.has_root_name()
+                || !fs::is_directory(target_path.root_path(), root_ec)) {
+                restore_ready_state_with_error(L"安装路径无效或磁盘不存在，请重新选择安装路径。");
+                return;
+            }
+            if (auto_start_) {
+                fail_already_autostart();
+                return;
+            }
+            if (relaunch_elevated_autoinstall(target_path.wstring(), close_running_confirmed_)) {
+                return;
+            }
+            restore_ready_state_with_error(L"安装并启用 PlayfastService 系统后台服务需要管理员权限，已取消授权。");
+            return;
+        }
+
         const WriteProbeResult probe = probe_directory_writable(target_path);
         if (probe == WriteProbeResult::InvalidPath) {
             restore_ready_state_with_error(L"安装路径无效或磁盘不存在，请重新选择安装路径。");
             return;
         }
-        // 正式安装（非 --no-registry 沙盒测试）默认自动安装并启动 PlayfastService，需要管理员权限。
-        const bool need_service_elevation = !no_registry_;
-        if (!is_process_elevated() && (probe == WriteProbeResult::AccessDenied || need_service_elevation)) {
+        if (!elevated && probe == WriteProbeResult::AccessDenied) {
+            if (auto_start_) {
+                fail_already_autostart();
+                return;
+            }
             if (relaunch_elevated_autoinstall(target_path.wstring(), close_running_confirmed_)) {
                 return;
             }
-            restore_ready_state_with_error(
-                probe == WriteProbeResult::AccessDenied
-                    ? L"安装到目标路径及启用系统后台服务需要管理员权限，已取消授权。"
-                    : L"安装并启用 PlayfastService 系统后台服务需要管理员权限，已取消授权。");
+            restore_ready_state_with_error(L"安装到目标路径及启用系统后台服务需要管理员权限，已取消授权。");
             return;
         }
         if (probe == WriteProbeResult::AccessDenied) {
@@ -3049,6 +3081,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
                 opts.close_running = true;
             } else if (arg == L"--verify-window") {
                 opts.verify_window = true;
+            } else if (arg == L"--verify-elevation") {
+                opts.verify_elevation = true;
             } else if (arg == L"--update") {
                 opts.update_mode = true;
             } else if (arg == L"--relaunch") {
@@ -3074,6 +3108,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     int exit_code = 0;
     if (opts.silent) {
         exit_code = run_silent_install(opts);
+    } else if (opts.verify_elevation) {
+        const bool elev = is_process_elevated();
+        const char *msg = elev ? "elevated=1\n" : "elevated=0\n";
+        HANDLE std_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (std_out != nullptr && std_out != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(std_out, msg, static_cast<DWORD>(std::strlen(msg)), &written, nullptr);
+        }
+        exit_code = elev ? 0 : 10;
     } else if (opts.verify_window) {
         const std::wstring init_dir = opts.custom_dir.empty() ? resolve_default_install_dir() : opts.custom_dir;
         InstallerCliOptions verify_opts = opts;

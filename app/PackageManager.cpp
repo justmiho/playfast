@@ -730,14 +730,55 @@ std::wstring quoteWinCliArg(const QString &arg)
 bool isCurrentProcessElevatedWin()
 {
     HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token)) {
         return false;
     }
+
+    bool elevated = false;
     TOKEN_ELEVATION elev{};
     DWORD retLen = 0;
-    const BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &retLen);
+    if (GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &retLen) && elev.TokenIsElevated != 0) {
+        alignas(TOKEN_MANDATORY_LABEL) unsigned char ilBuf[256]{};
+        DWORD ilLen = sizeof(ilBuf);
+        if (GetTokenInformation(token, TokenIntegrityLevel, ilBuf, ilLen, &ilLen)
+            && ilLen >= sizeof(TOKEN_MANDATORY_LABEL)) {
+            const auto *tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL *>(ilBuf);
+            if (tml->Label.Sid != nullptr && IsValidSid(tml->Label.Sid)) {
+                const PUCHAR subCountPtr = GetSidSubAuthorityCount(tml->Label.Sid);
+                if (subCountPtr != nullptr && *subCountPtr > 0) {
+                    const DWORD ilRid = *GetSidSubAuthority(tml->Label.Sid, static_cast<DWORD>(*subCountPtr - 1));
+                    if (ilRid >= SECURITY_MANDATORY_HIGH_RID) {
+                        HANDLE impToken = nullptr;
+                        if (DuplicateToken(token, SecurityImpersonation, &impToken)) {
+                            SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+                            PSID adminSid = nullptr;
+                            BOOL isAdmin = FALSE;
+                            if (AllocateAndInitializeSid(&ntAuthority,
+                                                         2,
+                                                         SECURITY_BUILTIN_DOMAIN_RID,
+                                                         DOMAIN_ALIAS_RID_ADMINS,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         0,
+                                                         &adminSid)) {
+                                if (CheckTokenMembership(impToken, adminSid, &isAdmin) && isAdmin != FALSE) {
+                                    elevated = true;
+                                }
+                                FreeSid(adminSid);
+                            }
+                            CloseHandle(impToken);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     CloseHandle(token);
-    return ok != FALSE && elev.TokenIsElevated != 0;
+    return elevated;
 }
 
 bool isPlayfastServicePresentWin(bool requireRunningFromAppDir, const QString &appDir)

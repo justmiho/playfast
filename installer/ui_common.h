@@ -161,17 +161,75 @@ inline std::wstring expand_env_wstring(const std::wstring &src)
     return out;
 }
 
+inline bool is_token_elevated(HANDLE token)
+{
+    if (token == nullptr) {
+        return false;
+    }
+
+    TOKEN_ELEVATION elev{};
+    DWORD ret_len = 0;
+    if (!GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret_len) || elev.TokenIsElevated == 0) {
+        return false;
+    }
+
+    DWORD il_size = 0;
+    GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &il_size);
+    if (il_size < sizeof(TOKEN_MANDATORY_LABEL)) {
+        return false;
+    }
+    std::vector<uint8_t> il_buf(il_size);
+    if (!GetTokenInformation(token, TokenIntegrityLevel, il_buf.data(), il_size, &il_size)) {
+        return false;
+    }
+    const auto *tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL *>(il_buf.data());
+    if (tml->Label.Sid == nullptr || !IsValidSid(tml->Label.Sid)) {
+        return false;
+    }
+    const PUCHAR sub_count_ptr = GetSidSubAuthorityCount(tml->Label.Sid);
+    if (sub_count_ptr == nullptr || *sub_count_ptr == 0) {
+        return false;
+    }
+    const DWORD il_rid = *GetSidSubAuthority(tml->Label.Sid, static_cast<DWORD>(*sub_count_ptr - 1));
+    if (il_rid < SECURITY_MANDATORY_HIGH_RID) {
+        return false;
+    }
+
+    HANDLE imp_token = nullptr;
+    if (!DuplicateToken(token, SecurityImpersonation, &imp_token)) {
+        return false;
+    }
+    SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+    PSID admin_sid = nullptr;
+    BOOL is_admin = FALSE;
+    BOOL checked = FALSE;
+    if (AllocateAndInitializeSid(&nt_authority,
+                                 2,
+                                 SECURITY_BUILTIN_DOMAIN_RID,
+                                 DOMAIN_ALIAS_RID_ADMINS,
+                                 0,
+                                 0,
+                                 0,
+                                 0,
+                                 0,
+                                 0,
+                                 &admin_sid)) {
+        checked = CheckTokenMembership(imp_token, admin_sid, &is_admin);
+        FreeSid(admin_sid);
+    }
+    CloseHandle(imp_token);
+    return checked != FALSE && is_admin != FALSE;
+}
+
 inline bool is_process_elevated()
 {
     HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token)) {
         return false;
     }
-    TOKEN_ELEVATION elev{};
-    DWORD ret_len = 0;
-    const BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret_len);
+    const bool elevated = is_token_elevated(token);
     CloseHandle(token);
-    return ok && elev.TokenIsElevated != 0;
+    return elevated;
 }
 
 inline bool query_system_dark_mode()
