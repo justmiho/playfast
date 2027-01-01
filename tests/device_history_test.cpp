@@ -28,6 +28,10 @@ int main(int argc, char **argv)
     };
     if (DeviceHistory::validId("000000000") || DeviceHistory::validId("123456") || DeviceHistory::validId("12345678")
         || DeviceHistory::validCode("abcdefg!")
+        || !DeviceHistory::validOwnerSecret("pfo_0123456789ABCDEFGHabcdefgh12")
+        || DeviceHistory::validOwnerSecret("pfo_short")
+        || DeviceHistory::validOwnerSecret("pfo_0123456789ABCDEFGHabcdefgh1!")
+        || DeviceHistory::validOwnerSecret("pfk_0123456789ABCDEFGHabcdefgh12")
         || DeviceHistory::normalizePlatform("Windows") != QStringLiteral("windows")
         || DeviceHistory::normalizePlatform("mac") != QStringLiteral("macos")
         || DeviceHistory::normalizePlatform("Android") != QStringLiteral("android")
@@ -58,7 +62,9 @@ int main(int argc, char **argv)
         || firstRow.value("platform") != QStringLiteral("windows")
         || secondRow.value("hostName").toString().size() != 0
         || secondRow.value("platform") != QStringLiteral("macos")
-        || firstRow.size() != 7 || firstRow.value("hasUnlockSecret").toBool()
+        || firstRow.size() != 9 || firstRow.value("hasUnlockSecret").toBool()
+        || !firstRow.value("hasSavedPairingCode").toBool()
+        || !firstRow.value("lastDirectAddress").toString().isEmpty()
         || firstRow.contains("unlockSecret") || firstRow.contains("credential")
         || history.find(first)->pairingCode() != changed
         || history.find(first)->preferredCodec != QStringLiteral("hevc")
@@ -149,6 +155,34 @@ int main(int argc, char **argv)
     if (!legacyDevice || legacyDevice->hostName != QStringLiteral("Legacy PC")
         || !legacyDevice->preferredCodec.isEmpty() || legacyDevice->preferredChroma444)
         return 17;
+
+    // Same-account zero-knowledge owner_secret (pfo_...) confirmation must succeed without overwriting
+    // saved 8-digit pairing codes or persisting pfo_... as a pairing code.
+    {
+        const QString ownerSecret = QStringLiteral("pfo_0123456789ABCDEFGHabcdefgh12");
+        DeviceHistory sameAcc;
+        const QString third = QStringLiteral("612970771");
+        if (!sameAcc.confirm(third, ownerSecret, event(third, "Alps%20Home%20PC", "windows")))
+            return 40;
+        const auto *d3 = sameAcc.find(third);
+        if (!d3 || d3->hostName != QStringLiteral("Alps Home PC") || d3->platform != QStringLiteral("windows")
+            || !d3->pairingCode().isEmpty() || !d3->protectedCode.isEmpty() || !d3->sessionOnlyCode.isEmpty())
+            return 41;
+        // Confirming an already-paired device via pfo_... must preserve its existing 8-digit pairing code.
+        if (!sameAcc.confirm(third, code, event(third, "Alps%20Home%20PC", "windows"))
+            || sameAcc.find(third)->pairingCode() != code)
+            return 42;
+        if (!sameAcc.confirm(third, ownerSecret, event(third, "Alps%20Home%20PC%20v2", "windows"))
+            || sameAcc.find(third)->hostName != QStringLiteral("Alps Home PC v2")
+            || sameAcc.find(third)->pairingCode() != code)
+            return 43;
+        QSettings ownerIni(directory.filePath("owner.ini"), QSettings::IniFormat);
+        sameAcc.save(ownerIni);
+        ownerIni.sync();
+        QFile ownerFile(ownerIni.fileName());
+        if (!ownerFile.open(QIODevice::ReadOnly) || ownerFile.readAll().contains(ownerSecret.toUtf8()))
+            return 44;
+    }
     QSettings wan(directory.filePath("wan.ini"), QSettings::IniFormat);
     const QString secret = "pfk_0123456789abcdef0123456789abcdef";
     for (bool embedded : {false, true}) {
@@ -171,50 +205,50 @@ int main(int argc, char **argv)
         if (!ServerSettings::save(wan, {}, {}) || wan.contains("wan/serverKeyProtected")) return 23;
     }
 
-    // Effective server resolution: user settings stay empty when falling back to built-in server,
-    // user override wins over built-in, and empty built-in yields no configured server.
+    // Account-based DPAPI persistence round-trip & tamper rejection.
     {
-        QSettings emptyWan(directory.filePath("wan_empty.ini"), QSettings::IniFormat);
-        QString userHost, userKey;
-        if (!ServerSettings::load(emptyWan, userHost, userKey) || !userHost.isEmpty() || !userKey.isEmpty())
+        QSettings acctSettings(directory.filePath("acct.ini"), QSettings::IniFormat);
+        ServerSettings::AccountConfig saved{};
+        saved.serverHost = QStringLiteral("pf.example.com");
+        saved.httpsPort = 443;
+        saved.udpPort = 36881;
+        saved.httpsAddress = QStringLiteral("pf.example.com");
+        saved.udpServerAddress = QStringLiteral("pf.example.com:36881");
+        saved.username = QStringLiteral("alice@example.com");
+        saved.role = QStringLiteral("admin");
+        saved.sessionToken = QStringLiteral("pfs_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl");
+        saved.controllerSignalToken = QStringLiteral("pfc_0123456789abcdef_0123456789ABCDEFGHIJKLMNOPQRSTUV");
+        saved.hostDeviceSignalToken = QStringLiteral("pfc_fedcba9876543210_ZYXWVUTSRQPONMLKJIHGFEDCBA987654");
+        saved.accountE2eeKeyHex = QStringLiteral("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+        if (!ServerSettings::saveAccount(acctSettings, saved))
             return 24;
 
-        QString effHost, effKey;
-        bool usingBuiltin = true;
-        if (ServerSettings::resolveEffective(userHost, userKey, QString(), QString(), effHost, effKey, usingBuiltin)
-            || !effHost.isEmpty() || !effKey.isEmpty() || usingBuiltin)
+        QFile acctFile(acctSettings.fileName());
+        if (!acctFile.open(QIODevice::ReadOnly))
             return 25;
-
-        const QString builtinHost = QStringLiteral("builtin.example.com:36881");
-        const QString builtinSecret = QStringLiteral("pfk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        if (!ServerSettings::resolveEffective(userHost, userKey, builtinHost, builtinSecret, effHost, effKey,
-                                              usingBuiltin)
-            || effHost != builtinHost || effKey != builtinSecret || !usingBuiltin)
+        const QByteArray rawIni = acctFile.readAll();
+        acctFile.close();
+        if (rawIni.contains(saved.sessionToken.toUtf8()) || rawIni.contains(saved.controllerSignalToken.toUtf8())
+            || rawIni.contains(saved.accountE2eeKeyHex.toUtf8()))
             return 26;
 
-        const QString customHost = QStringLiteral("custom.example.com:36881");
-        if (!ServerSettings::save(emptyWan, customHost, secret)
-            || !ServerSettings::load(emptyWan, userHost, userKey)
-            || userHost != customHost || userKey != secret)
+        ServerSettings::AccountConfig loaded{};
+        if (!ServerSettings::loadAccount(acctSettings, loaded) || !loaded.isLoggedIn()
+            || loaded.username != saved.username || loaded.sessionToken != saved.sessionToken
+            || loaded.controllerSignalToken != saved.controllerSignalToken
+            || loaded.hostDeviceSignalToken != saved.hostDeviceSignalToken
+            || loaded.accountE2eeKeyHex != saved.accountE2eeKeyHex)
             return 27;
 
-        if (!ServerSettings::resolveEffective(userHost, userKey, builtinHost, builtinSecret, effHost, effKey,
-                                              usingBuiltin)
-            || effHost != customHost || effKey != secret || usingBuiltin)
+        acctSettings.setValue(QStringLiteral("wan/accountUsername"), QStringLiteral("tampered_user"));
+        if (ServerSettings::loadAccount(acctSettings, loaded))
             return 28;
 
-        if (!ServerSettings::save(emptyWan, {}, {})
-            || !ServerSettings::load(emptyWan, userHost, userKey)
-            || !userHost.isEmpty() || !userKey.isEmpty())
+        ServerSettings::clearAccount(acctSettings);
+        if (!ServerSettings::loadAccount(acctSettings, loaded) || loaded.isLoggedIn())
             return 29;
 
-        if (!ServerSettings::resolveEffective(userHost, userKey, builtinHost, builtinSecret, effHost, effKey,
-                                              usingBuiltin)
-            || effHost != builtinHost || effKey != builtinSecret || !usingBuiltin)
-            return 30;
-
-        if (ServerSettings::hasBuiltin()
-            != (!ServerSettings::builtinAddress().isEmpty() && !ServerSettings::builtinKey().isEmpty()))
+        if (ServerSettings::hasBuiltin() != !ServerSettings::builtinAddress().isEmpty())
             return 31;
     }
     return 0;

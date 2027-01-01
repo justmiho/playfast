@@ -1,11 +1,12 @@
-﻿<#
+<#
 .SYNOPSIS
-    Playfast 全平台统一打包与 GitHub Releases 发布总控脚本（Windows + Android + 可选 Linux Server 归档）。
+    Playfast 全平台统一打包与 GitHub Releases 发布总控脚本（Windows + Android + WSL Linux Server）。
 .DESCRIPTION
     一键串联：
       1. Windows：portable.zip / setup.exe / ai-core.zip / voice-pack.zip
       2. Android：正式签名 release.apk（含 ELF NEEDED 许可证红线审计 + apksigner 证书审计 + JUnit）
-      3. Linux Server（若 OutDir 下已预先放入 playfast-server-linux-x86_64|aarch64.tar.gz）：自动纳入 manifest.json
+      3. Linux Server（基于独立 WSL2 Playfast-Alpine 自动构建）：
+         playfast-server-<Version>-linux-x86_64.tar.gz / linux-aarch64.tar.gz / install-server.sh / Dockerfile / docker-compose.yml
       4. 输出统一 schema:1 manifest.json 到 build\dist\<Version>\；
       5. 追加 -Publish 时强校验 Android 为正式签名且剔除任何 *-debug.apk 后一次性上传至 GitHub Releases。
 .EXAMPLE
@@ -23,10 +24,11 @@ param(
     [string]$AndroidHome = "D:\Android\Sdk",
     [string]$NdkVersion = "27.3.13750724",
     [string]$DefaultServerAddress = "",
-    [string]$DefaultServerKey = "",
+    [string]$WslDistro = "Playfast-Alpine",
     [string]$OutDir = "",
     [switch]$SkipWindows,
     [switch]$SkipAndroid,
+    [switch]$SkipServer,
     [switch]$SkipPortable,
     [switch]$SkipInstaller,
     [switch]$SkipAiCore,
@@ -116,7 +118,6 @@ if (-not $SkipAndroid) {
     }
     if ($AndroidVersionCode -gt 0) { $androidParams["VersionCode"] = $AndroidVersionCode }
     if (-not [string]::IsNullOrWhiteSpace($DefaultServerAddress)) { $androidParams["DefaultServerAddress"] = $DefaultServerAddress }
-    if (-not [string]::IsNullOrWhiteSpace($DefaultServerKey)) { $androidParams["DefaultServerKey"] = $DefaultServerKey }
     if ($SkipAndroidTests) { $androidParams["SkipTests"] = $true }
     if (-not $IncludeAndroidDebug) { $androidParams["SkipDebug"] = $true }
     if ($Publish) { $androidParams["RequireReleaseSigning"] = $true }
@@ -129,8 +130,19 @@ if (-not $SkipAndroid) {
     }
 }
 
-# 3) 自动合并同目录已预建的 Linux Server 静态归档（若存在）
-Write-Host "`n==> [3/3] Checking optional Linux server archives & finalizing manifest..." -ForegroundColor Cyan
+# 3) 基于本机 WSL 自动构建 Linux Server 双架构静态包、Dockerfile 与一键部署脚本
+if (-not $SkipServer) {
+    $serverScript = Join-Path $scriptDir "server\release_server.ps1"
+    Write-Host "`n==> [3/3] Running Linux Server WSL multi-arch packaging..." -ForegroundColor Cyan
+    $global:LASTEXITCODE = 0
+    & $serverScript -Version $Version -OutDir $OutDir -WslDistro $WslDistro -Repo $Repo
+    if ($LASTEXITCODE -ne 0) {
+        throw "Linux Server 打包失败（exit=$LASTEXITCODE）。"
+    }
+} else {
+    Write-Host "`n==> [3/3] Skipping Linux server WSL build (-SkipServer); finalizing manifest..." -ForegroundColor Cyan
+}
+
 $mergedPackages = [ordered]@{}
 if (Test-Path $manifestPath) {
     $existing = Get-Content -Path $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -142,8 +154,11 @@ if (Test-Path $manifestPath) {
 }
 
 $serverArchives = @(
-    @{ key = "server-linux-x86_64";  file = "playfast-server-linux-x86_64.tar.gz";  arch = "x86_64" },
-    @{ key = "server-linux-aarch64"; file = "playfast-server-linux-aarch64.tar.gz"; arch = "aarch64" }
+    @{ key = "server-linux-x86_64";   file = "playfast-server-$Version-linux-x86_64.tar.gz";  kind = "server-linux";  arch = "x86_64"  },
+    @{ key = "server-linux-aarch64";  file = "playfast-server-$Version-linux-aarch64.tar.gz"; kind = "server-linux";  arch = "aarch64" },
+    @{ key = "server-install-script"; file = "install-server.sh";                             kind = "server-script"; arch = "any"     },
+    @{ key = "server-dockerfile";     file = "Dockerfile";                                    kind = "server-docker"; arch = "multi"   },
+    @{ key = "server-docker-compose"; file = "docker-compose.yml";                            kind = "server-docker"; arch = "multi"   }
 )
 foreach ($sa in $serverArchives) {
     $full = Join-Path $OutDir $sa.file
@@ -151,7 +166,7 @@ foreach ($sa in $serverArchives) {
         $fi = Get-Item $full
         $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
         $mergedPackages[$sa.key] = [ordered]@{
-            kind     = "server-linux"
+            kind     = $sa.kind
             platform = "linux"
             arch     = $sa.arch
             version  = $Version
@@ -159,7 +174,7 @@ foreach ($sa in $serverArchives) {
             size     = [int64]$fi.Length
             sha256   = $hash
         }
-        Write-Host ("[Dist] {0,-20} -> {1} ({2:N1} MB)" -f $sa.key, $sa.file, ($fi.Length / 1MB))
+        Write-Host ("[Dist] {0,-22} -> {1} ({2:N2} MB)" -f $sa.key, $sa.file, ($fi.Length / 1MB))
     }
 }
 
@@ -217,7 +232,7 @@ if ($Publish) {
     $releaseNotes = if (-not [string]::IsNullOrWhiteSpace($Notes)) {
         $Notes
     } else {
-        "Playfast $tag unified multi-platform release (Windows portable/setup/AI packs + Android arm64-v8a release APK)."
+        "Playfast $tag unified multi-platform release (Windows portable/setup/AI packs + Android arm64-v8a release APK + Linux x86_64/aarch64 static server & Docker/install script)."
     }
 
     Write-Host "[Publish] 目标仓库：$Repo，标签：$tag，待上传资产数：$($uploadList.Count)"

@@ -86,6 +86,17 @@ bool ipc_set_identity(const std::wstring &pipe_name, std::string_view device_id,
                       ServiceStatusSnapshot &out, uint32_t timeout_ms, std::string &error);
 bool ipc_disconnect_client(const std::wstring &pipe_name, uint32_t timeout_ms, std::string &error);
 
+struct ServiceEnrollmentPrep {
+    std::string device_id;
+    std::string cert_fingerprint;
+    std::string owner_secret;
+    std::string pubkey_p256_hex;
+    std::string enrollment_sig_hex;
+};
+
+bool ipc_prepare_enrollment(const std::wstring &pipe_name, std::string_view username, uint64_t timestamp_ms,
+                            ServiceEnrollmentPrep &out, uint32_t timeout_ms, std::string &error);
+
 // 异步 Overlapped Named Pipe 服务端（单后台线程串行处理请求，stop() 毫秒级响应）。
 class ServicePipeServer {
 public:

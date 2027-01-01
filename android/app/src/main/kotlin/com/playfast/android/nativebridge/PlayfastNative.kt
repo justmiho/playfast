@@ -1,9 +1,57 @@
 package com.playfast.android.nativebridge
 
+import org.json.JSONObject
+
 /**
  * 类型安全的 JNI 包装与强类型数据结构。
- * 严格遵循 docs/android-architecture.md：内置服务器密钥仅在 C++ 层使用，永不回传至 Kotlin/UI。
+ * 严格遵循 docs/android-architecture.md：任意 UTF-8 凭据/JSON 跨 JNI 均使用 ByteArray 并及时擦除。
  */
+data class ServerAccountAuthResult(
+    val ok: Boolean = false,
+    val useTls: Boolean = true,
+    val serverHost: String = "",
+    val httpsPort: Int = 443,
+    val udpPort: Int = 36881,
+    val httpsAddress: String = "",
+    val udpServerAddress: String = "",
+    val userId: Long = 0L,
+    val username: String = "",
+    val role: String = "",
+    val sessionToken: String = "",
+    val signalToken: String = "",
+    val accountE2eeKeyHex: String = "",
+    val effectiveMaxKbps: Int = 0,
+    val errorCode: String = "",
+    val errorMessage: String = "",
+)
+
+data class ServerAccountDeviceItem(
+    val deviceId: String,
+    val hostName: String = "",
+    val osPlatform: String = "windows",
+    val certFpHex: String = "",
+    val unsealedOwnerSecret: String = "",
+    val online: Boolean = false,
+    val busy: Boolean = false,
+    val lastIp: String = "",
+    val lastSeenEpochSec: Long = 0L,
+)
+
+data class ServerAccountDevicesPollResult(
+    val ok: Boolean = false,
+    val unauthorized: Boolean = false,
+    val revision: Long = 0L,
+    val devices: List<ServerAccountDeviceItem> = emptyList(),
+    val errorCode: String = "",
+    val errorMessage: String = "",
+)
+
+data class ServerBasicActionResult(
+    val ok: Boolean = false,
+    val errorCode: String = "",
+    val errorMessage: String = "",
+)
+
 data class SessionStatsSnapshot(
     val connected: Boolean = false,
     val rttUs: Long = -1,
@@ -28,6 +76,8 @@ data class SessionStatsSnapshot(
     val remoteCanUnlock: Boolean = false,
     val unlockResultSerial: Int = 0,
     val unlockResultStatus: Int = 0,
+    val privacyScreenSupported: Boolean = false,
+    val privacyScreenEnabled: Boolean = false,
     val peerDeviceId: String = "",
     val peerCertFingerprint: String = "",
     val peerHostName: String = "",
@@ -136,6 +186,28 @@ data class ClipboardUpdate(
     val text: String,
 )
 
+data class ServerPublicInfoResult(
+    val ok: Boolean = false,
+    val useTls: Boolean = true,
+    val serverHost: String = "",
+    val httpsPort: Int = 443,
+    val udpPort: Int = 36881,
+    val httpsAddress: String = "",
+    val serverVersion: String = "",
+    val registrationMode: String = "",
+    val emailVerificationEnabled: Boolean = false,
+    val bundleInviteCode: String = "",
+    val errorCode: String = "",
+    val errorMessage: String = "",
+)
+
+data class ServerSendCodeResult(
+    val ok: Boolean = false,
+    val cooldownSec: Int = 60,
+    val errorCode: String = "",
+    val errorMessage: String = "",
+)
+
 object PlayfastNative {
     const val PF_OK = 0
     const val PF_NO_FRAME = 1
@@ -210,6 +282,7 @@ object PlayfastNative {
     @JvmStatic external fun nativeSetViewSize(handle: Long, width: Int, height: Int)
     @JvmStatic external fun nativeSetBitrate(handle: Long, bitrateKbps: Int, disableAbr: Boolean): Int
     @JvmStatic external fun nativeSetDisplayMode(handle: Long, width: Int, height: Int, refreshHz: Int): Int
+    @JvmStatic external fun nativeSetPrivacyScreen(handle: Long, enabled: Boolean): Int
     @JvmStatic external fun nativeGetDisplayModes(handle: Long, outMeta: IntArray): IntArray?
     @JvmStatic external fun nativeUnlockRemote(handle: Long, kind: Int, secretUtf8: ByteArray?, sendSas: Boolean): Int
     @JvmStatic external fun nativeSetAudioMuted(handle: Long, muted: Boolean)
@@ -231,8 +304,292 @@ object PlayfastNative {
     @JvmStatic external fun nativeSetAgentMicActive(handle: Long, active: Boolean): Boolean
     @JvmStatic external fun nativeGetLastAgentMicPeak(handle: Long): Int
 
+    @JvmStatic external fun nativeServerAccountAuthenticate(
+        rawServerInput: ByteArray,
+        isRegister: Boolean,
+        usernameOrEmail: ByteArray,
+        password: ByteArray,
+        inviteCode: ByteArray,
+        emailCode: ByteArray,
+    ): ByteArray
+
+    @JvmStatic external fun nativeServerAccountSendEmailCode(
+        rawServerInput: ByteArray,
+        email: ByteArray,
+        inviteCode: ByteArray,
+    ): ByteArray
+
+    @JvmStatic external fun nativeServerAccountVerifySession(
+        serverAddress: ByteArray,
+        sessionToken: ByteArray,
+        savedE2eeKeyHex: ByteArray,
+    ): ByteArray
+
+    @JvmStatic external fun nativeServerAccountPollDevices(
+        serverAddress: ByteArray,
+        sessionToken: ByteArray,
+        accountE2eeKeyHex: ByteArray,
+        sinceRevision: Long,
+        waitMs: Int,
+    ): ByteArray
+
+    @JvmStatic external fun nativeServerAccountLogout(
+        serverAddress: ByteArray,
+        sessionToken: ByteArray,
+    )
+
+    @JvmStatic external fun nativeServerAccountDeleteSelf(
+        serverAddress: ByteArray,
+        sessionToken: ByteArray,
+        username: ByteArray,
+        currentPassword: ByteArray,
+    ): ByteArray
+
+    @JvmStatic external fun nativeServerAccountUnbindDevice(
+        serverAddress: ByteArray,
+        sessionToken: ByteArray,
+        deviceId: ByteArray,
+    ): Boolean
+
+    @JvmStatic external fun nativeServerAccountProbePublicInfo(
+        rawServerInput: ByteArray,
+    ): ByteArray
+
+    private fun parseAuthResultJson(bytes: ByteArray): ServerAccountAuthResult {
+        val text = try {
+            String(bytes, Charsets.UTF_8)
+        } finally {
+            bytes.fill(0)
+        }
+        val obj = runCatching { JSONObject(text) }.getOrNull()
+            ?: return ServerAccountAuthResult(errorMessage = "解析服务器认证响应失败")
+        return ServerAccountAuthResult(
+            ok = obj.optBoolean("ok", false),
+            useTls = obj.optBoolean("use_tls", true),
+            serverHost = obj.optString("server_host", ""),
+            httpsPort = obj.optInt("https_port", 443),
+            udpPort = obj.optInt("udp_port", 36881),
+            httpsAddress = obj.optString("https_address", ""),
+            udpServerAddress = obj.optString("udp_server_address", ""),
+            userId = obj.optLong("user_id", 0L),
+            username = obj.optString("username", ""),
+            role = obj.optString("role", ""),
+            sessionToken = obj.optString("session_token", ""),
+            signalToken = obj.optString("signal_token", ""),
+            accountE2eeKeyHex = obj.optString("account_e2ee_key_hex", ""),
+            effectiveMaxKbps = obj.optInt("effective_max_kbps", 0),
+            errorCode = obj.optString("error_code", ""),
+            errorMessage = obj.optString("error_message", ""),
+        )
+    }
+
+    fun serverAccountAuthenticate(
+        rawServerInput: String,
+        isRegister: Boolean,
+        usernameOrEmail: String,
+        password: String,
+        inviteCode: String,
+        emailCode: String = "",
+    ): ServerAccountAuthResult {
+        val srvBytes = rawServerInput.toByteArray(Charsets.UTF_8)
+        val userBytes = usernameOrEmail.toByteArray(Charsets.UTF_8)
+        val pwdBytes = password.toByteArray(Charsets.UTF_8)
+        val invBytes = inviteCode.toByteArray(Charsets.UTF_8)
+        val codeBytes = emailCode.toByteArray(Charsets.UTF_8)
+        val out = try {
+            nativeServerAccountAuthenticate(srvBytes, isRegister, userBytes, pwdBytes, invBytes, codeBytes)
+        } finally {
+            srvBytes.fill(0)
+            pwdBytes.fill(0)
+            invBytes.fill(0)
+            codeBytes.fill(0)
+        }
+        return parseAuthResultJson(out)
+    }
+
+    fun serverAccountSendEmailCode(
+        rawServerInput: String,
+        email: String,
+        inviteCode: String = "",
+    ): ServerSendCodeResult {
+        val srvBytes = rawServerInput.toByteArray(Charsets.UTF_8)
+        val emailBytes = email.toByteArray(Charsets.UTF_8)
+        val invBytes = inviteCode.toByteArray(Charsets.UTF_8)
+        val out = try {
+            nativeServerAccountSendEmailCode(srvBytes, emailBytes, invBytes)
+        } finally {
+            srvBytes.fill(0)
+            emailBytes.fill(0)
+            invBytes.fill(0)
+        }
+        val text = String(out, Charsets.UTF_8)
+        val obj = runCatching { JSONObject(text) }.getOrNull()
+            ?: return ServerSendCodeResult(errorMessage = "解析验证码发送响应失败")
+        return ServerSendCodeResult(
+            ok = obj.optBoolean("ok", false),
+            cooldownSec = obj.optInt("cooldown_sec", 60),
+            errorCode = obj.optString("error_code", ""),
+            errorMessage = obj.optString("error_message", ""),
+        )
+    }
+
+    fun serverAccountProbePublicInfo(
+        rawServerInput: String,
+    ): ServerPublicInfoResult {
+        val srvBytes = rawServerInput.toByteArray(Charsets.UTF_8)
+        val out = try {
+            nativeServerAccountProbePublicInfo(srvBytes)
+        } finally {
+            srvBytes.fill(0)
+        }
+        val text = String(out, Charsets.UTF_8)
+        val obj = runCatching { JSONObject(text) }.getOrNull()
+            ?: return ServerPublicInfoResult(errorMessage = "解析服务器状态失败")
+        return ServerPublicInfoResult(
+            ok = obj.optBoolean("ok", false),
+            useTls = obj.optBoolean("use_tls", true),
+            serverHost = obj.optString("server_host", ""),
+            httpsPort = obj.optInt("https_port", 443),
+            udpPort = obj.optInt("udp_port", 36881),
+            httpsAddress = obj.optString("https_address", ""),
+            serverVersion = obj.optString("server_version", ""),
+            registrationMode = obj.optString("registration_mode", ""),
+            emailVerificationEnabled = obj.optBoolean("email_verification_enabled", false),
+            bundleInviteCode = obj.optString("bundle_invite_code", ""),
+            errorCode = obj.optString("error_code", ""),
+            errorMessage = obj.optString("error_message", ""),
+        )
+    }
+
+    fun serverAccountVerifySession(
+        serverAddress: String,
+        sessionToken: String,
+        savedE2eeKeyHex: String,
+    ): ServerAccountAuthResult {
+        val addrBytes = serverAddress.toByteArray(Charsets.UTF_8)
+        val sessBytes = sessionToken.toByteArray(Charsets.UTF_8)
+        val e2eeBytes = savedE2eeKeyHex.toByteArray(Charsets.UTF_8)
+        val out = try {
+            nativeServerAccountVerifySession(addrBytes, sessBytes, e2eeBytes)
+        } finally {
+            sessBytes.fill(0)
+            e2eeBytes.fill(0)
+        }
+        return parseAuthResultJson(out)
+    }
+
+    fun serverAccountPollDevices(
+        serverAddress: String,
+        sessionToken: String,
+        accountE2eeKeyHex: String,
+        sinceRevision: Long,
+        waitMs: Int,
+    ): ServerAccountDevicesPollResult {
+        val addrBytes = serverAddress.toByteArray(Charsets.UTF_8)
+        val sessBytes = sessionToken.toByteArray(Charsets.UTF_8)
+        val e2eeBytes = accountE2eeKeyHex.toByteArray(Charsets.UTF_8)
+        val out = try {
+            nativeServerAccountPollDevices(addrBytes, sessBytes, e2eeBytes, sinceRevision, waitMs)
+        } finally {
+            sessBytes.fill(0)
+            e2eeBytes.fill(0)
+        }
+        val text = try {
+            String(out, Charsets.UTF_8)
+        } finally {
+            out.fill(0)
+        }
+        val obj = runCatching { JSONObject(text) }.getOrNull()
+            ?: return ServerAccountDevicesPollResult(errorMessage = "解析在线设备列表失败")
+        val arr = obj.optJSONArray("devices")
+        val list = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val d = arr.optJSONObject(i) ?: continue
+                    val id = d.optString("device_id", "")
+                    if (id.isEmpty()) continue
+                    add(
+                        ServerAccountDeviceItem(
+                            deviceId = id,
+                            hostName = d.optString("host_name", ""),
+                            osPlatform = d.optString("os_platform", "windows"),
+                            certFpHex = d.optString("cert_fp_hex", ""),
+                            unsealedOwnerSecret = d.optString("unsealed_owner_secret", ""),
+                            online = d.optBoolean("online", false),
+                            busy = d.optBoolean("busy", false),
+                            lastIp = d.optString("last_ip", ""),
+                            lastSeenEpochSec = d.optLong("last_seen_epoch_sec", 0L),
+                        ),
+                    )
+                }
+            }
+        }
+        return ServerAccountDevicesPollResult(
+            ok = obj.optBoolean("ok", false),
+            unauthorized = obj.optBoolean("unauthorized", false),
+            revision = obj.optLong("revision", 0L),
+            devices = list,
+            errorCode = obj.optString("error_code", ""),
+            errorMessage = obj.optString("error_message", ""),
+        )
+    }
+
+    fun serverAccountLogout(
+        serverAddress: String,
+        sessionToken: String,
+    ) {
+        val addrBytes = serverAddress.toByteArray(Charsets.UTF_8)
+        val sessBytes = sessionToken.toByteArray(Charsets.UTF_8)
+        try {
+            nativeServerAccountLogout(addrBytes, sessBytes)
+        } finally {
+            sessBytes.fill(0)
+        }
+    }
+
+    fun serverAccountDeleteSelf(
+        serverAddress: String,
+        sessionToken: String,
+        username: String,
+        currentPassword: String,
+    ): ServerBasicActionResult {
+        val addrBytes = serverAddress.toByteArray(Charsets.UTF_8)
+        val sessBytes = sessionToken.toByteArray(Charsets.UTF_8)
+        val userBytes = username.toByteArray(Charsets.UTF_8)
+        val pwdBytes = currentPassword.toByteArray(Charsets.UTF_8)
+        val out = try {
+            nativeServerAccountDeleteSelf(addrBytes, sessBytes, userBytes, pwdBytes)
+        } finally {
+            sessBytes.fill(0)
+            pwdBytes.fill(0)
+        }
+        val text = String(out, Charsets.UTF_8)
+        val obj = runCatching { JSONObject(text) }.getOrNull()
+            ?: return ServerBasicActionResult(errorMessage = "解析注销响应失败")
+        return ServerBasicActionResult(
+            ok = obj.optBoolean("ok", false),
+            errorCode = obj.optString("error_code", ""),
+            errorMessage = obj.optString("error_message", ""),
+        )
+    }
+
+    fun serverAccountUnbindDevice(
+        serverAddress: String,
+        sessionToken: String,
+        deviceId: String,
+    ): Boolean {
+        val addrBytes = serverAddress.toByteArray(Charsets.UTF_8)
+        val sessBytes = sessionToken.toByteArray(Charsets.UTF_8)
+        val idBytes = deviceId.toByteArray(Charsets.UTF_8)
+        return try {
+            nativeServerAccountUnbindDevice(addrBytes, sessBytes, idBytes)
+        } finally {
+            sessBytes.fill(0)
+        }
+    }
+
     fun getStats(handle: Long): SessionStatsSnapshot {
-        val nums = LongArray(23)
+        val nums = LongArray(25)
         val strs = nativeGetStats(handle, nums) ?: return SessionStatsSnapshot()
         return SessionStatsSnapshot(
             connected = nums[0] != 0L,
@@ -258,6 +615,8 @@ object PlayfastNative {
             remoteCanUnlock = nums[20] != 0L,
             unlockResultSerial = nums[21].toInt(),
             unlockResultStatus = nums[22].toInt(),
+            privacyScreenSupported = nums[23] != 0L,
+            privacyScreenEnabled = nums[24] != 0L,
             peerDeviceId = strs.getOrNull(0)?.toString(Charsets.UTF_8) ?: "",
             peerCertFingerprint = strs.getOrNull(1)?.toString(Charsets.UTF_8) ?: "",
             peerHostName = strs.getOrNull(2)?.toString(Charsets.UTF_8) ?: "",

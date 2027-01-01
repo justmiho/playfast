@@ -9,6 +9,7 @@ object HidKeyMap {
     const val SC_A = 4
     const val SC_C = 6
     const val SC_D = 7
+    const val SC_L = 15
     const val SC_V = 25
     const val SC_X = 27
     const val SC_Z = 29
@@ -20,6 +21,7 @@ object HidKeyMap {
     const val SC_SPACE = 44
 
     const val SC_F1 = 58
+    const val SC_F4 = 61
     const val SC_F12 = 69
     const val SC_INSERT = 73
     const val SC_HOME = 74

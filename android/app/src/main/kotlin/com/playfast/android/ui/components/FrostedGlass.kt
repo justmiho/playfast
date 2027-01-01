@@ -10,9 +10,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -33,46 +32,51 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.playfast.android.ui.theme.LocalPlayfastGlass
 
 /**
- * 悬浮圆角毛玻璃修饰器（C3 视觉原语）：
- * - 严格避免 Modifier.shadow() 在半透明底色下方绘制不透明阴影底板导致的发灰发脏；
- * - 使用 ClipOp.Difference 仅在轮廓外部绘制柔化环境阴影与可选外发光光环，保持内部玻璃纯净通透；
- * - 不依赖 Modifier.blur()，避免对下方零拷贝 HWC SurfaceView 产生无效采样或额外拷贝延迟。
+ * 会话内叠加玻璃修饰器（overlay 模式：docs/design-system.md §2 禁止在 HWC SurfaceView 之上执行模糊）：
+ * - 使用 ClipOp.Difference 仅在轮廓外部绘制柔化环境阴影与可选外发光光环；
+ * - 自动跟随深/浅色主题渲染半透明渐变底色与 160° 高光描边。
  */
 fun Modifier.frostedGlass(
     shape: Shape,
     strong: Boolean = false,
+    crystal: Boolean = false,
     borderBrush: Brush? = null,
     tintOverride: Color? = null,
     glowColor: Color? = null,
     cornerRadiusDp: Dp = 24.dp,
 ): Modifier = composed {
-    val baseTint = tintOverride ?: Color(0xFF121622).copy(alpha = if (strong) 0.62f else 0.44f)
-    val sheenBrush = Brush.linearGradient(
-        colors = listOf(
-            Color.White.copy(alpha = if (strong) 0.20f else 0.18f),
-            Color.White.copy(alpha = 0.05f),
-            Color.White.copy(alpha = 0.11f),
-        ),
-        start = Offset.Zero,
-        end = Offset.Infinite,
-    )
+    val g = LocalPlayfastGlass.current
+    val baseBrush = when {
+        tintOverride != null -> Brush.linearGradient(listOf(tintOverride, tintOverride))
+        crystal -> Brush.linearGradient(
+            colors = listOf(g.crA, g.crB),
+            start = Offset.Zero,
+            end = Offset.Infinite,
+        )
+        strong -> Brush.linearGradient(
+            colors = listOf(g.sessionPanelA, g.sessionPanelB),
+            start = Offset.Zero,
+            end = Offset.Infinite,
+        )
+        else -> Brush.linearGradient(
+            colors = listOf(g.sessionOrbA, g.sessionOrbB),
+            start = Offset.Zero,
+            end = Offset.Infinite,
+        )
+    }
+    val smokeColor = if (crystal && tintOverride == null) g.crSmoke else Color.Transparent
     val rimBrush = borderBrush ?: Brush.linearGradient(
-        colors = listOf(
-            Color.White.copy(alpha = 0.38f),
-            Color.White.copy(alpha = 0.12f),
-            Color.White.copy(alpha = 0.24f),
-        ),
+        colors = listOf(g.rimA, g.rimB, g.rimC),
         start = Offset.Zero,
-        end = Offset(0f, Float.POSITIVE_INFINITY),
+        end = Offset(200f, 400f),
     )
 
     this
@@ -85,9 +89,10 @@ fun Modifier.frostedGlass(
                     is Outline.Generic -> addPath(outline.path)
                 }
             }
-            val shadowBlurPx = if (strong) 22.dp.toPx() else 16.dp.toPx()
-            val shadowOffsetY = if (strong) 8.dp.toPx() else 6.dp.toPx()
-            val shadowColor = Color.Black.copy(alpha = if (strong) 0.42f else 0.34f).toArgb()
+            val shadowBlurPx = if (strong || crystal) 20.dp.toPx() else 14.dp.toPx()
+            val shadowOffsetY = if (strong || crystal) 7.dp.toPx() else 5.dp.toPx()
+            val shadowAlpha = if (g.isDark) (if (strong) 0.45f else 0.35f) else (if (strong) 0.24f else 0.18f)
+            val shadowColor = Color.Black.copy(alpha = shadowAlpha).toArgb()
 
             runCatching {
                 val androidPath = outerPath.asAndroidPath()
@@ -107,15 +112,15 @@ fun Modifier.frostedGlass(
                             val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                                 style = Paint.Style.STROKE
                                 strokeWidth = 10.dp.toPx()
-                                color = glowColor.copy(alpha = glowColor.alpha * 0.55f).toArgb()
+                                color = glowColor.copy(alpha = glowColor.alpha * 0.50f).toArgb()
                                 maskFilter = BlurMaskFilter(12.dp.toPx().coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
                             }
                             canvas.nativeCanvas.drawPath(androidPath, haloPaint)
 
                             val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                                 style = Paint.Style.STROKE
-                                strokeWidth = 3.dp.toPx()
-                                color = glowColor.copy(alpha = (glowColor.alpha * 0.72f).coerceAtMost(0.45f)).toArgb()
+                                strokeWidth = 4.dp.toPx()
+                                color = glowColor.copy(alpha = (glowColor.alpha * 0.65f).coerceAtMost(0.42f)).toArgb()
                             }
                             canvas.nativeCanvas.drawPath(androidPath, ringPaint)
                         }
@@ -124,64 +129,64 @@ fun Modifier.frostedGlass(
             }
         }
         .clip(shape)
-        .background(baseTint)
-        .background(sheenBrush)
+        .then(if (smokeColor != Color.Transparent) Modifier.background(smokeColor) else Modifier)
+        .background(baseBrush)
         .border(width = 1.dp, brush = rimBrush, shape = shape)
 }
 
 /**
- * C1 网格排布的毛玻璃圆角瓷砖（高 38.dp，圆角 13.dp）。
+ * 1:1 复刻原型 `.mtile`（4×2 宫格瓷砖，高 40.dp，圆角 13.dp，水平垂直居中）。
  */
 @Composable
 fun FrostedGridTile(
     label: String,
-    icon: ImageVector,
+    iconName: PfIconName,
     active: Boolean = false,
     danger: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tileShape = RoundedCornerShape(13.dp)
+    val g = LocalPlayfastGlass.current
+    val tileShape = RoundedCornerShape(g.radii.tile)
     val bgColor = when {
-        danger -> Color(0xFFEB483E).copy(alpha = 0.22f)
-        active -> Color(0xFF0A84FF).copy(alpha = 0.30f)
-        else -> Color.White.copy(alpha = 0.07f)
+        danger -> g.sessionTileDangerBg
+        active -> g.sessionTileActiveBg
+        else -> g.sessionTileBg
     }
     val borderColor = when {
-        danger -> Color(0xFFFF7B72).copy(alpha = 0.45f)
-        active -> Color(0xFF78BEFF).copy(alpha = 0.62f)
-        else -> Color.White.copy(alpha = 0.12f)
+        danger -> g.sessionTileDangerBorder
+        active -> g.sessionTileActiveBorder
+        else -> g.sessionTileBorder
     }
     val contentColor = when {
-        danger -> Color(0xFFFFB4AE)
-        active -> Color(0xFFC2E2FF)
-        else -> Color(0xFFF5F7FB)
+        danger -> g.sessionTileDangerInk
+        active -> g.sessionTileActiveInk
+        else -> g.sessionInk
     }
 
     Row(
         modifier = modifier
-            .height(38.dp)
-            .alpha(if (enabled) 1f else 0.46f)
+            .height(40.dp)
+            .alpha(if (enabled) 1f else 0.42f)
             .clip(tileShape)
             .background(bgColor)
             .border(1.dp, borderColor, tileShape)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
+        PfIcon(
+            name = iconName,
             tint = contentColor,
-            modifier = Modifier.size(15.dp),
+            size = 15.dp,
         )
         Text(
             text = label,
             color = contentColor,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
+            fontSize = g.type.label,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -189,7 +194,48 @@ fun FrostedGridTile(
 }
 
 /**
- * 悬浮毛玻璃胶囊按键（供软键盘扩展修饰键条与面板内联子选项复用）。
+ * 1:1 复刻原型 `.mchip`（会话菜单快捷芯片，高 28.dp，胶囊圆角）。
+ */
+@Composable
+fun FrostedSessionChip(
+    label: String,
+    active: Boolean = false,
+    accentHighlight: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val g = LocalPlayfastGlass.current
+    val shape = RoundedCornerShape(g.radii.pill)
+    val bg = if (active) g.sessionTileActiveBg else g.sessionChipBg
+    val border = if (active) g.sessionTileActiveBorder else g.sessionChipBorder
+    val ink = when {
+        accentHighlight -> if (g.isDark) Color(0xFF8FC0FF) else g.accent
+        active -> g.sessionTileActiveInk
+        else -> g.sessionInk
+    }
+
+    Box(
+        modifier = modifier
+            .height(28.dp)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, border, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = ink,
+            fontSize = g.type.caption,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * 1:1 复刻原型 `.kp`（悬浮软键盘独立修饰键胶囊，高 28.dp，最小宽 34.dp）。
  */
 @Composable
 fun FrostedKeyPill(
@@ -199,25 +245,27 @@ fun FrostedKeyPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val pillShape = RoundedCornerShape(999.dp)
-    val bgColor = if (active) Color(0xFF0A84FF).copy(alpha = 0.78f) else Color.White.copy(alpha = 0.09f)
-    val borderColor = if (active) Color(0xFF8CC8FF).copy(alpha = 0.72f) else Color.White.copy(alpha = 0.16f)
+    val g = LocalPlayfastGlass.current
+    val pillShape = RoundedCornerShape(g.radii.pill)
+    val bgColor = if (active) Color(0xD10A84FF) else Color(0xA81E222E)
+    val borderColor = if (active) Color(0xB38CC8FF) else Color(0x29FFFFFF)
     val textColor = if (active) Color.White else Color(0xFFF5F7FB)
 
     Box(
         modifier = modifier
             .height(28.dp)
+            .widthIn(min = 34.dp)
             .clip(pillShape)
             .background(bgColor)
             .border(1.dp, borderColor, pillShape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             color = textColor,
-            fontSize = 11.sp,
+            fontSize = g.type.micro,
             fontWeight = FontWeight.SemiBold,
             fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
             maxLines = 1,

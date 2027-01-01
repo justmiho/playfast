@@ -2,6 +2,7 @@ package com.playfast.android
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
@@ -22,16 +23,15 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import java.io.File
 import com.playfast.android.ui.PlatformCapabilities
 import com.playfast.android.ui.home.HomeScreen
 import com.playfast.android.ui.session.HidKeyMap
 import com.playfast.android.ui.session.MainSessionViewModel
 import com.playfast.android.ui.session.SessionScreen
-import com.playfast.android.ui.settings.SettingsScreen
-import com.playfast.android.ui.theme.LocalPlayfastPalette
+import com.playfast.android.ui.theme.LocalPlayfastGlass
 import com.playfast.android.ui.theme.PlayfastTheme
 import com.playfast.android.ui.theme.ThemeMode
+import java.io.File
 import java.util.Locale
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
@@ -52,9 +52,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            viewModel.showSessionToast("麦克风已授权，请再次长按 AI 球说话")
+            viewModel.showSessionToast("麦克风已授权，请再次长按说话")
         } else {
-            viewModel.showSessionToast("未授予麦克风权限，无法使用语音指令")
+            viewModel.showSessionToast("未授予麦克风权限")
         }
     }
 
@@ -107,10 +107,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             val themeMode = ThemeMode.fromId(homeState.serverPrefs.themeMode)
 
             PlayfastTheme(themeMode = themeMode) {
-                val palette = LocalPlayfastPalette.current
+                val glass = LocalPlayfastGlass.current
 
-                LaunchedEffect(sessionState.active, palette.isDark) {
-                    applyImmersiveMode(sessionState.active, !palette.isDark)
+                LaunchedEffect(sessionState.active, glass.isDark) {
+                    requestedOrientation = if (sessionState.active) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
+                    applyImmersiveMode(sessionState.active, !glass.isDark)
                     if (sessionState.active) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     } else {
@@ -118,70 +123,68 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     }
                 }
 
-                when {
-                    sessionState.active -> {
-                        SessionScreen(
-                            state = sessionState,
-                            viewModel = viewModel,
-                            onRequestMicPermissionAndToggleLive = { toggleAgentLiveWithPermission() },
-                            onRequestMicPermissionAndStartPtt = { startAgentPushToTalkWithPermission() },
-                            onDisconnect = { viewModel.disconnect() },
-                        )
-                    }
-                    homeState.settingsOpen -> {
-                        SettingsScreen(
-                            initialTab = homeState.settingsTab,
-                            prefs = homeState.serverPrefs,
-                            hasBuiltinServer = homeState.hasBuiltinServer,
-                            builtinServerAddress = homeState.builtinServerAddress,
-                            codecReport = homeState.codecReport,
-                            appVersion = homeState.appVersion,
-                            appUpdate = homeState.appUpdate,
-                            agentSettings = homeState.agentSettings,
-                            agentSaveNotice = homeState.agentSaveNotice,
-                            agentSaveNoticeOk = homeState.agentSaveNoticeOk,
-                            capabilities = PlatformCapabilities.AndroidController,
-                            onBack = { viewModel.closeSettings() },
-                            onThemeModeChange = { viewModel.setThemeMode(it) },
-                            onUpdateStreamDefaults = { resMode, brMode, brKbps ->
-                                viewModel.updateStreamDefaults(resMode, brMode, brKbps)
-                            },
-                            onUpdateControlDefaults = { touchpad, muted ->
-                                viewModel.updateControlDefaults(touchpad, muted)
-                            },
-                            onSaveNetworkSettings = { addr, key, clearCustom, forceRelay ->
-                                viewModel.saveNetworkSettings(addr, key, clearCustom, forceRelay)
-                            },
-                            onSaveAgentSettings = { req -> viewModel.saveAgentSettings(req) },
-                            onClearAgentPlaybook = { viewModel.clearAgentPlaybook() },
-                            onResolveSavedAgentChannelKey = { cid -> viewModel.resolveSavedAgentChannelKey(cid) },
-                            onSelectUpdateSource = { sourceId, customUrl ->
-                                viewModel.setUpdateSource(sourceId, customUrl)
-                            },
-                            onCheckForUpdates = { viewModel.checkForAppUpdates() },
-                            onStartAppUpdate = { viewModel.startAppUpdate() },
-                            onCancelAppUpdate = { viewModel.cancelAppUpdate() },
-                            onInstallDownloadedUpdate = { viewModel.installDownloadedAppUpdate() },
-                        )
-                    }
-                    else -> {
-                        HomeScreen(
-                            state = homeState,
-                            onConnect = { target, code, serverMode, fp ->
-                                viewModel.connect(target, code, serverMode, fp)
-                            },
-                            onQuickConnectDevice = { viewModel.quickConnectDevice(it) },
-                            onUpdateDeviceCode = { dev, code -> viewModel.updateDeviceCodeAndConnect(dev, code) },
-                            onDismissAuthRetry = { viewModel.dismissAuthRetry() },
-                            onRemoveDevice = { viewModel.removeDevice(it) },
-                            onSaveDeviceUnlock = { id, secret, kind, autoUnlock ->
-                                viewModel.saveDeviceUnlockCredential(id, secret, kind, autoUnlock)
-                            },
-                            onClearDeviceUnlock = { viewModel.clearDeviceUnlockCredential(it) },
-                            onOpenSettings = { tab -> viewModel.openSettings(tab) },
-                            onClearError = { viewModel.clearHomeError() },
-                        )
-                    }
+                if (sessionState.active) {
+                    SessionScreen(
+                        state = sessionState,
+                        viewModel = viewModel,
+                        onRequestMicPermissionAndToggleLive = { toggleAgentLiveWithPermission() },
+                        onRequestMicPermissionAndStartPtt = { startAgentPushToTalkWithPermission() },
+                        onDisconnect = { viewModel.disconnect() },
+                    )
+                } else {
+                    HomeScreen(
+                        state = homeState,
+                        capabilities = PlatformCapabilities.AndroidController,
+                        onConnect = { target, code, serverMode, fp ->
+                            viewModel.connect(target, code, serverMode, fp)
+                        },
+                        onCancelConnecting = { viewModel.cancelConnecting() },
+                        onQuickConnectDevice = { viewModel.quickConnectDevice(it) },
+                        onUpdateDeviceCode = { dev, code -> viewModel.updateDeviceCodeAndConnect(dev, code) },
+                        onDismissAuthRetry = { viewModel.dismissAuthRetry() },
+                        onRemoveDevice = { viewModel.removeDevice(it) },
+                        onSaveDeviceUnlock = { id, secret, kind, autoUnlock ->
+                            viewModel.saveDeviceUnlockCredential(id, secret, kind, autoUnlock)
+                        },
+                        onClearDeviceUnlock = { viewModel.clearDeviceUnlockCredential(it) },
+                        onSearchQueryChange = { q -> viewModel.setSearchQuery(q) },
+                        onRequestServerAuth = { mode -> viewModel.openServerAuthDialog(mode) },
+                        onCloseServerAuth = { viewModel.closeServerAuthDialog() },
+                        onLoginServerAccount = { addr, user, pwd -> viewModel.loginServerAccount(addr, user, pwd) },
+                        onRegisterServerAccount = { addr, mail, pwd, inv, code ->
+                            viewModel.registerServerAccount(addr, mail, pwd, inv, code)
+                        },
+                        onSendServerEmailCode = { addr, mail, inv ->
+                            viewModel.sendServerEmailCode(addr, mail, inv)
+                        },
+                        onProbeServerPublicInfo = { raw -> viewModel.probeServerPublicInfo(raw) },
+                        onLogoutServerAccount = { viewModel.logoutServerAccount() },
+                        onDeleteServerAccount = { pwd -> viewModel.deleteServerAccount(pwd) },
+                        onClearServerAuthNotice = { viewModel.clearServerAuthNotice() },
+                        onOpenSettings = { tab -> viewModel.openSettings(tab) },
+                        onCloseSettings = { viewModel.closeSettings() },
+                        onThemeModeChange = { viewModel.setThemeMode(it) },
+                        onUpdateStreamDefaults = { resMode, brMode, brKbps ->
+                            viewModel.updateStreamDefaults(resMode, brMode, brKbps)
+                        },
+                        onUpdateControlDefaults = { touchpad, muted ->
+                            viewModel.updateControlDefaults(touchpad, muted)
+                        },
+                        onSaveServerConfig = { raw -> viewModel.saveServerConfig(raw) },
+                        onUpdateForceRelay = { viewModel.setForceRelayDefault(it) },
+                        onSaveAgentSettings = { req -> viewModel.saveAgentSettings(req) },
+                        onClearAgentPlaybook = { viewModel.clearAgentPlaybook() },
+                        onResolveSavedAgentChannelKey = { cid -> viewModel.resolveSavedAgentChannelKey(cid) },
+                        onSelectUpdateSource = { sourceId, customUrl ->
+                            viewModel.setUpdateSource(sourceId, customUrl)
+                        },
+                        onCheckForUpdates = { viewModel.checkForAppUpdates() },
+                        onStartAppUpdate = { viewModel.startAppUpdate() },
+                        onCancelAppUpdate = { viewModel.cancelAppUpdate() },
+                        onInstallDownloadedUpdate = { viewModel.installDownloadedAppUpdate() },
+                        onClearError = { viewModel.clearHomeError() },
+                        onClearDisconnect = { viewModel.clearLastDisconnect() },
+                    )
                 }
             }
         }

@@ -424,7 +424,8 @@ std::vector<uint8_t> encode_auth_init(const AuthInitMsg &msg)
     write_u16(p, msg.control_version);
     write_u32(p, msg.client_codec_mask);
     write_u8(p, static_cast<uint8_t>(msg.preferred_codec));
-    write_u8(p, static_cast<uint8_t>(msg.preferred_chroma));
+    write_u8(p, static_cast<uint8_t>((static_cast<uint8_t>(msg.preferred_chroma) & 0x7Fu)
+                                     | (msg.use_owner_secret ? 0x80u : 0u)));
     write_u32(p, msg.preferred_bitrate_kbps);
     write_u32(p, msg.media_client_id);
     write_str8(p, msg.expected_device_id);
@@ -444,6 +445,8 @@ bool decode_auth_init(const uint8_t *payload, size_t len, AuthInitMsg &out)
         || !r.at_end()) {
         return false;
     }
+    out.use_owner_secret = (chroma & 0x80u) != 0;
+    chroma &= 0x7Fu;
     if (chroma > static_cast<uint8_t>(PF_CHROMA_444_STRICT)) {
         return false;
     }
@@ -1127,6 +1130,417 @@ std::vector<uint8_t> encode_agent_session(const uint8_t *payload, size_t len)
     }
     std::vector<uint8_t> body(payload, payload + len);
     return wrap_frame(ControlMessageType::agent_session, body);
+}
+
+bool is_safe_relative_transfer_path(const std::string &rel)
+{
+    if (rel.empty() || rel.size() > kMaxFileRelPathBytes) {
+        return false;
+    }
+    if (rel.front() == '/' || rel.front() == '\\' || rel.back() == '/' || rel.back() == '\\') {
+        return false;
+    }
+    if (rel.find(':') != std::string::npos || rel.find('\0') != std::string::npos) {
+        return false;
+    }
+    size_t seg_start = 0;
+    while (seg_start <= rel.size()) {
+        size_t sep = rel.find_first_of("/\\", seg_start);
+        const size_t seg_len = (sep == std::string::npos ? rel.size() : sep) - seg_start;
+        if (seg_len == 0) {
+            return false;
+        }
+        const std::string seg = rel.substr(seg_start, seg_len);
+        if (seg == "." || seg == "..") {
+            return false;
+        }
+        for (unsigned char ch : seg) {
+            if (ch < 0x20u || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*') {
+                return false;
+            }
+        }
+        if (sep == std::string::npos) {
+            break;
+        }
+        seg_start = sep + 1;
+    }
+    return true;
+}
+
+std::vector<uint8_t> encode_set_privacy_screen(const SetPrivacyScreenMsg &msg)
+{
+    std::vector<uint8_t> p = {static_cast<uint8_t>(msg.enabled ? 1u : 0u)};
+    return wrap_frame(ControlMessageType::set_privacy_screen, p);
+}
+
+bool decode_set_privacy_screen(const uint8_t *payload, size_t len, SetPrivacyScreenMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t en = 0;
+    if (!r.read_u8(en) || en > 1u || !r.at_end()) {
+        return false;
+    }
+    out.enabled = (en != 0);
+    return true;
+}
+
+std::vector<uint8_t> encode_privacy_state(const PrivacyStateMsg &msg)
+{
+    std::vector<uint8_t> p = {static_cast<uint8_t>(msg.supported ? 1u : 0u),
+                              static_cast<uint8_t>(msg.enabled ? 1u : 0u)};
+    return wrap_frame(ControlMessageType::privacy_state, p);
+}
+
+bool decode_privacy_state(const uint8_t *payload, size_t len, PrivacyStateMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint8_t sup = 0;
+    uint8_t en = 0;
+    if (!r.read_u8(sup) || !r.read_u8(en) || sup > 1u || en > 1u || !r.at_end()) {
+        return false;
+    }
+    out.supported = (sup != 0);
+    out.enabled = (en != 0);
+    return true;
+}
+
+std::vector<uint8_t> encode_file_clipboard_manifest(const FileClipboardManifestMsg &msg)
+{
+    if (msg.manifest_id == 0 || msg.entries.empty() || msg.entries.size() > kMaxFileManifestEntries) {
+        return {};
+    }
+    std::vector<uint8_t> p;
+    p.reserve(10 + msg.entries.size() * 48);
+    write_u64(p, msg.manifest_id);
+    write_u16(p, static_cast<uint16_t>(msg.entries.size()));
+    for (const auto &e : msg.entries) {
+        if (!is_safe_relative_transfer_path(e.rel_path_utf8)) {
+            return {};
+        }
+        write_u8(p, e.is_dir ? 1u : 0u);
+        write_u64(p, e.is_dir ? 0ull : e.size_bytes);
+        write_u64(p, e.mtime_unix_sec);
+        write_u16(p, static_cast<uint16_t>(e.rel_path_utf8.size()));
+        write_bytes(p, reinterpret_cast<const uint8_t *>(e.rel_path_utf8.data()), e.rel_path_utf8.size());
+        if (p.size() > kMaxControlPayload) {
+            return {};
+        }
+    }
+    return wrap_frame(ControlMessageType::file_clipboard_manifest, p);
+}
+
+bool decode_file_clipboard_manifest(const uint8_t *payload, size_t len, FileClipboardManifestMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    uint16_t count = 0;
+    if (!r.read_u64(out.manifest_id) || !r.read_u16(count) || out.manifest_id == 0 || count == 0
+        || count > kMaxFileManifestEntries) {
+        out = {};
+        return false;
+    }
+    out.entries.reserve(count);
+    for (uint16_t i = 0; i < count; ++i) {
+        FileManifestEntry e{};
+        uint8_t dir_flag = 0;
+        uint16_t path_len = 0;
+        if (!r.read_u8(dir_flag) || dir_flag > 1u || !r.read_u64(e.size_bytes) || !r.read_u64(e.mtime_unix_sec)
+            || !r.read_u16(path_len) || path_len == 0 || path_len > kMaxFileRelPathBytes) {
+            out = {};
+            return false;
+        }
+        e.is_dir = (dir_flag != 0);
+        e.rel_path_utf8.resize(path_len);
+        if (!r.read_bytes(reinterpret_cast<uint8_t *>(e.rel_path_utf8.data()), path_len)
+            || !is_safe_relative_transfer_path(e.rel_path_utf8)) {
+            out = {};
+            return false;
+        }
+        out.entries.push_back(std::move(e));
+    }
+    if (!r.at_end()) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+std::vector<uint8_t> encode_file_pull_request(const FilePullRequestMsg &msg)
+{
+    if (msg.request_id == 0 || msg.manifest_id == 0) {
+        return {};
+    }
+    std::vector<uint8_t> p;
+    p.reserve(20);
+    write_u64(p, msg.request_id);
+    write_u64(p, msg.manifest_id);
+    write_u32(p, msg.entry_index);
+    return wrap_frame(ControlMessageType::file_pull_request, p);
+}
+
+bool decode_file_pull_request(const uint8_t *payload, size_t len, FilePullRequestMsg &out)
+{
+    out = {};
+    Reader r(payload, len);
+    if (!r.read_u64(out.request_id) || !r.read_u64(out.manifest_id) || !r.read_u32(out.entry_index) || !r.at_end()
+        || out.request_id == 0 || out.manifest_id == 0) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+std::vector<uint8_t> encode_bulk_clipboard_png_header(uint64_t png_bytes)
+{
+    if (png_bytes == 0 || png_bytes > kMaxClipboardPngBytes) {
+        return {};
+    }
+    std::vector<uint8_t> out;
+    out.reserve(13);
+    out.insert(out.end(), {'P', 'F', 'B', '1'});
+    write_u8(out, static_cast<uint8_t>(BulkStreamKind::clipboard_png));
+    write_u64(out, png_bytes);
+    return out;
+}
+
+std::vector<uint8_t> encode_bulk_dropped_file_header(const BulkStreamHeader &hdr)
+{
+    if (!is_safe_relative_transfer_path(hdr.rel_path_utf8) || hdr.batch_id == 0 || hdr.batch_total_files == 0) {
+        return {};
+    }
+    std::vector<uint8_t> out;
+    out.reserve(48 + hdr.rel_path_utf8.size());
+    out.insert(out.end(), {'P', 'F', 'B', '1'});
+    write_u8(out, static_cast<uint8_t>(BulkStreamKind::dropped_file));
+    write_u64(out, hdr.batch_id);
+    write_u32(out, hdr.file_index);
+    write_u32(out, hdr.batch_total_files);
+    write_u64(out, hdr.total_batch_bytes);
+    write_u64(out, hdr.is_dir ? 0ull : hdr.payload_bytes);
+    write_u64(out, hdr.mtime_unix_sec);
+    write_u8(out, hdr.is_dir ? 1u : 0u);
+    write_u16(out, static_cast<uint16_t>(hdr.rel_path_utf8.size()));
+    write_bytes(out, reinterpret_cast<const uint8_t *>(hdr.rel_path_utf8.data()), hdr.rel_path_utf8.size());
+    return out;
+}
+
+std::vector<uint8_t> encode_bulk_pulled_file_header(const BulkStreamHeader &hdr)
+{
+    if (hdr.request_id == 0 || hdr.manifest_id == 0) {
+        return {};
+    }
+    std::vector<uint8_t> out;
+    out.reserve(34);
+    out.insert(out.end(), {'P', 'F', 'B', '1'});
+    write_u8(out, static_cast<uint8_t>(BulkStreamKind::pulled_file));
+    write_u64(out, hdr.request_id);
+    write_u64(out, hdr.manifest_id);
+    write_u32(out, hdr.entry_index);
+    write_u8(out, hdr.status);
+    write_u64(out, hdr.status == 0 ? hdr.payload_bytes : 0ull);
+    return out;
+}
+
+BulkHeaderParseResult decode_bulk_stream_header(const uint8_t *data, size_t len, BulkStreamHeader &out,
+                                                size_t &consumed_bytes)
+{
+    out = {};
+    consumed_bytes = 0;
+    if (len < 5) {
+        return BulkHeaderParseResult::need_more;
+    }
+    if (data[0] != 'P' || data[1] != 'F' || data[2] != 'B' || data[3] != '1') {
+        return BulkHeaderParseResult::invalid;
+    }
+    const uint8_t kind = data[4];
+    Reader r(data + 5, len - 5);
+    if (kind == static_cast<uint8_t>(BulkStreamKind::clipboard_png)) {
+        if (len < 13) {
+            return BulkHeaderParseResult::need_more;
+        }
+        uint64_t bytes = 0;
+        if (!r.read_u64(bytes) || bytes == 0 || bytes > kMaxClipboardPngBytes) {
+            return BulkHeaderParseResult::invalid;
+        }
+        out.kind = BulkStreamKind::clipboard_png;
+        out.payload_bytes = bytes;
+        consumed_bytes = 13;
+        return BulkHeaderParseResult::ok;
+    }
+    if (kind == static_cast<uint8_t>(BulkStreamKind::dropped_file)) {
+        if (len < 5 + 43) {
+            return BulkHeaderParseResult::need_more;
+        }
+        uint8_t is_dir_flag = 0;
+        uint16_t path_len = 0;
+        if (!r.read_u64(out.batch_id) || !r.read_u32(out.file_index) || !r.read_u32(out.batch_total_files)
+            || !r.read_u64(out.total_batch_bytes) || !r.read_u64(out.payload_bytes) || !r.read_u64(out.mtime_unix_sec)
+            || !r.read_u8(is_dir_flag) || !r.read_u16(path_len)) {
+            return BulkHeaderParseResult::invalid;
+        }
+        if (out.batch_id == 0 || out.batch_total_files == 0 || is_dir_flag > 1u || path_len == 0
+            || path_len > kMaxFileRelPathBytes) {
+            return BulkHeaderParseResult::invalid;
+        }
+        if (len < 5 + 43 + static_cast<size_t>(path_len)) {
+            return BulkHeaderParseResult::need_more;
+        }
+        out.kind = BulkStreamKind::dropped_file;
+        out.is_dir = (is_dir_flag != 0);
+        if (out.is_dir && out.payload_bytes != 0) {
+            return BulkHeaderParseResult::invalid;
+        }
+        out.rel_path_utf8.resize(path_len);
+        if (!r.read_bytes(reinterpret_cast<uint8_t *>(out.rel_path_utf8.data()), path_len)
+            || !is_safe_relative_transfer_path(out.rel_path_utf8)) {
+            return BulkHeaderParseResult::invalid;
+        }
+        consumed_bytes = 5 + 43 + static_cast<size_t>(path_len);
+        return BulkHeaderParseResult::ok;
+    }
+    if (kind == static_cast<uint8_t>(BulkStreamKind::pulled_file)) {
+        if (len < 5 + 29) {
+            return BulkHeaderParseResult::need_more;
+        }
+        if (!r.read_u64(out.request_id) || !r.read_u64(out.manifest_id) || !r.read_u32(out.entry_index)
+            || !r.read_u8(out.status) || !r.read_u64(out.payload_bytes)) {
+            return BulkHeaderParseResult::invalid;
+        }
+        if (out.request_id == 0 || out.manifest_id == 0 || (out.status != 0 && out.payload_bytes != 0)) {
+            return BulkHeaderParseResult::invalid;
+        }
+        out.kind = BulkStreamKind::pulled_file;
+        consumed_bytes = 5 + 29;
+        return BulkHeaderParseResult::ok;
+    }
+    return BulkHeaderParseResult::invalid;
+}
+
+void InboundBulkStreamDemux::on_data(int64_t stream_id, const uint8_t *data, size_t len, bool fin,
+                                     const HeaderCallback &on_header, const PayloadCallback &on_payload)
+{
+    auto &slot = streams_[stream_id];
+    if (slot.discard) {
+        if (fin) {
+            streams_.erase(stream_id);
+        }
+        return;
+    }
+
+    if (!slot.header_parsed) {
+        if (slot.header_buf.empty()) {
+            size_t consumed = 0;
+            const BulkHeaderParseResult res = decode_bulk_stream_header(data, len, slot.header, consumed);
+            if (res == BulkHeaderParseResult::ok) {
+                slot.header_parsed = true;
+                if (on_header && !on_header(stream_id, slot.header)) {
+                    if (fin) {
+                        streams_.erase(stream_id);
+                    } else {
+                        slot.discard = true;
+                    }
+                    return;
+                }
+                const size_t rem = len - consumed;
+                if (on_payload) {
+                    on_payload(stream_id, slot.header, (rem > 0 && data != nullptr) ? (data + consumed) : nullptr, rem,
+                               fin);
+                }
+                if (fin) {
+                    streams_.erase(stream_id);
+                }
+                return;
+            }
+            if (res == BulkHeaderParseResult::invalid || len >= kMaxHeaderBufferBytes || fin) {
+                if (fin) {
+                    streams_.erase(stream_id);
+                } else {
+                    slot.discard = true;
+                }
+                return;
+            }
+            if (len > 0 && data != nullptr) {
+                slot.header_buf.assign(data, data + len);
+            }
+            return;
+        }
+
+        size_t take = 0;
+        if (len > 0 && data != nullptr && slot.header_buf.size() < kMaxHeaderBufferBytes) {
+            take = std::min(len, kMaxHeaderBufferBytes - slot.header_buf.size());
+            slot.header_buf.insert(slot.header_buf.end(), data, data + take);
+        }
+        size_t consumed = 0;
+        const BulkHeaderParseResult res =
+            decode_bulk_stream_header(slot.header_buf.data(), slot.header_buf.size(), slot.header, consumed);
+        if (res == BulkHeaderParseResult::ok) {
+            slot.header_parsed = true;
+            if (on_header && !on_header(stream_id, slot.header)) {
+                std::vector<uint8_t>().swap(slot.header_buf);
+                if (fin) {
+                    streams_.erase(stream_id);
+                } else {
+                    slot.discard = true;
+                }
+                return;
+            }
+            const size_t buf_rem = slot.header_buf.size() - consumed;
+            const size_t tail_rem = len - take;
+            if (on_payload) {
+                if (tail_rem == 0) {
+                    on_payload(stream_id, slot.header, buf_rem > 0 ? (slot.header_buf.data() + consumed) : nullptr,
+                               buf_rem, fin);
+                } else {
+                    if (buf_rem > 0) {
+                        on_payload(stream_id, slot.header, slot.header_buf.data() + consumed, buf_rem, false);
+                    }
+                    on_payload(stream_id, slot.header, data + take, tail_rem, fin);
+                }
+            }
+            std::vector<uint8_t>().swap(slot.header_buf);
+            if (fin) {
+                streams_.erase(stream_id);
+            }
+            return;
+        }
+        if (res == BulkHeaderParseResult::invalid || slot.header_buf.size() >= kMaxHeaderBufferBytes || fin) {
+            std::vector<uint8_t>().swap(slot.header_buf);
+            if (fin) {
+                streams_.erase(stream_id);
+            } else {
+                slot.discard = true;
+            }
+            return;
+        }
+        return;
+    }
+
+    if (on_payload) {
+        on_payload(stream_id, slot.header, data, len, fin);
+    }
+    if (fin) {
+        streams_.erase(stream_id);
+    }
+}
+
+void InboundBulkStreamDemux::on_closed(int64_t stream_id, bool aborted, const AbortedCallback &on_aborted)
+{
+    auto it = streams_.find(stream_id);
+    const bool was_incomplete = (it != streams_.end());
+    const bool was_accepted = was_incomplete && it->second.header_parsed && !it->second.discard;
+    if (was_incomplete) {
+        streams_.erase(it);
+    }
+    if ((aborted || was_accepted) && on_aborted) {
+        on_aborted(stream_id);
+    }
+}
+
+void InboundBulkStreamDemux::clear()
+{
+    streams_.clear();
 }
 
 bool ControlFrameDecoder::feed(const uint8_t *data, size_t len)

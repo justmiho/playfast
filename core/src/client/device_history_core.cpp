@@ -281,6 +281,39 @@ std::string normalize_platform(std::string_view raw, std::string_view fallback)
     return std::string(fallback);
 }
 
+bool device_matches_query(std::string_view device_id, std::string_view host_name, std::string_view query)
+{
+    const std::string_view trimmed = trim_ascii(query);
+    if (trimmed.empty()) {
+        return true;
+    }
+    const std::string needle = to_lower_ascii(trimmed);
+    const std::string lower_name = to_lower_ascii(host_name);
+    if (lower_name.find(needle) != std::string::npos) {
+        return true;
+    }
+    const std::string lower_id = to_lower_ascii(device_id);
+    if (lower_id.find(needle) != std::string::npos) {
+        return true;
+    }
+    auto strip_sep = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (unsigned char c : s) {
+            if (c != ' ' && c != '-' && c != '_' && c != '\t') {
+                out.push_back(static_cast<char>(std::tolower(c)));
+            }
+        }
+        return out;
+    };
+    const std::string compact_needle = strip_sep(trimmed);
+    if (compact_needle.empty()) {
+        return true;
+    }
+    return strip_sep(device_id).find(compact_needle) != std::string::npos
+        || strip_sep(host_name).find(compact_needle) != std::string::npos;
+}
+
 std::string normalize_codec_name(std::string_view raw)
 {
     const std::string lower = to_lower_ascii(trim_ascii(raw));

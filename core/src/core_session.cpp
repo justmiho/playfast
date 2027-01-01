@@ -11,6 +11,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <vector>
 
 struct pf_session {
     std::unique_ptr<pf::Session> impl;
@@ -82,12 +83,12 @@ pf_result pf_session_create(const pf_session_config *config, pf_session **out_se
         return PF_ERR_INVALID_ARGUMENT;
     }
     if (!is_loopback) {
-        if (config->access_code == nullptr || !pf::net::is_valid_access_code(config->access_code)) {
-            pf::log(PF_LOG_ERROR, "pf_session_create: access_code must be 8 ASCII alphanumeric characters");
+        if (config->access_code == nullptr || !pf::net::is_valid_pairing_or_owner_secret(config->access_code)) {
+            pf::log(PF_LOG_ERROR, "pf_session_create: access_code must be 8 alphanumeric chars or a valid owner_secret");
             return PF_ERR_INVALID_ARGUMENT;
         }
     } else if (config->access_code != nullptr && config->access_code[0] != '\0'
-               && !pf::net::is_valid_access_code(config->access_code)) {
+               && !pf::net::is_valid_pairing_or_owner_secret(config->access_code)) {
         return PF_ERR_INVALID_ARGUMENT;
     }
     if (config->device_id != nullptr && config->device_id[0] != '\0' && !pf::net::is_valid_device_id(config->device_id)) {
@@ -491,6 +492,44 @@ pf_result pf_session_poll_clipboard_text(pf_session *session, uint64_t last_seri
     }
     try {
         return session->impl->poll_clipboard_text(last_serial, *out_serial, out_utf8, capacity, *out_byte_len);
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
+pf_result pf_session_set_privacy_screen(pf_session *session, uint32_t enabled)
+{
+    if (session == nullptr) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        return session->impl->set_privacy_screen(enabled != 0);
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
+pf_result pf_session_send_dropped_paths(pf_session *session, const char *const *utf8_paths, uint32_t path_count)
+{
+    if (session == nullptr || utf8_paths == nullptr || path_count == 0) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        std::vector<std::string> paths;
+        paths.reserve(path_count);
+        for (uint32_t i = 0; i < path_count; ++i) {
+            if (utf8_paths[i] != nullptr && utf8_paths[i][0] != '\0') {
+                paths.emplace_back(utf8_paths[i]);
+            }
+        }
+        if (paths.empty()) {
+            return PF_ERR_INVALID_ARGUMENT;
+        }
+        return session->impl->send_dropped_paths(paths);
     } catch (const std::bad_alloc &) {
         return PF_ERR_OUT_OF_MEMORY;
     } catch (...) {

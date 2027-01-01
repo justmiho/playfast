@@ -134,6 +134,69 @@ pf_result pf_get_host_identity(const char *data_dir, pf_host_identity *out_ident
     }
 }
 
+pf_result pf_get_host_owner_secret(const char *data_dir, char *out_secret, size_t capacity)
+{
+    if (out_secret == nullptr || capacity <= pf::net::kOwnerSecretLength) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    out_secret[0] = '\0';
+    try {
+        pf::net::HostIdentity id;
+        std::string error;
+        const std::string dir = (data_dir != nullptr) ? data_dir : "";
+        if (!pf::net::load_or_create_host_identity(dir, id, error)) {
+            pf::log(PF_LOG_ERROR, "pf_get_host_owner_secret: %s", error.c_str());
+            return PF_ERR_INTERNAL;
+        }
+        copy_cstr(out_secret, capacity, id.owner_secret);
+        return PF_OK;
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
+pf_result pf_build_host_enrollment_proof(const char *data_dir, const char *username, uint64_t timestamp_ms,
+                                         char *out_pubkey_hex, size_t pubkey_cap,
+                                         char *out_sig_hex, size_t sig_cap)
+{
+    if (username == nullptr || username[0] == '\0' || out_pubkey_hex == nullptr || pubkey_cap < 131
+        || out_sig_hex == nullptr || sig_cap < 150) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    out_pubkey_hex[0] = '\0';
+    out_sig_hex[0] = '\0';
+    try {
+        pf::net::HostIdentity id;
+        std::string error;
+        const std::string dir = (data_dir != nullptr) ? data_dir : "";
+        if (!pf::net::load_or_create_host_identity(dir, id, error)) {
+            pf::log(PF_LOG_ERROR, "pf_build_host_enrollment_proof: %s", error.c_str());
+            return PF_ERR_INTERNAL;
+        }
+        std::string user_lower(username);
+        for (char &c : user_lower) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        std::string pub_hex;
+        std::string sig_hex;
+        if (!pf::net::build_host_enrollment_proof(id, user_lower, timestamp_ms, pub_hex, sig_hex, error)) {
+            pf::log(PF_LOG_ERROR, "pf_build_host_enrollment_proof: %s", error.c_str());
+            return PF_ERR_INTERNAL;
+        }
+        copy_cstr(out_pubkey_hex, pubkey_cap, pub_hex);
+        copy_cstr(out_sig_hex, sig_cap, sig_hex);
+        return PF_OK;
+    } catch (const std::bad_alloc &) {
+        return PF_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_ERR_INTERNAL;
+    }
+}
+
 pf_result pf_set_host_identity(const char *data_dir, const char *device_id, const char *access_code)
 {
     const bool has_id = (device_id != nullptr && device_id[0] != '\0');

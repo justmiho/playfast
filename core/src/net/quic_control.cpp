@@ -55,12 +55,14 @@ constexpr size_t kMaxFailuresPerIp = 5;
 constexpr size_t kMaxFailuresGlobal = 15;
 constexpr size_t kMaxPendingHandshakes = 4;
 constexpr size_t kCidLen = 12;
+constexpr size_t kMaxConcurrentOutgoingBulkStreams = 4;
 
 constexpr uint64_t kAppErrNormal = 0;
 constexpr uint64_t kAppErrAuthFailed = 1;
 constexpr uint64_t kAppErrProtocol = 2;
 constexpr uint64_t kAppErrHostError = 3;
 constexpr uint64_t kAppErrBusy = 4;
+constexpr uint64_t kAppErrBulkCancelled = 5;
 
 void ensure_ossl_crypto_init()
 {
@@ -192,11 +194,12 @@ void init_common_transport_params(ngtcp2_transport_params &params)
     // 媒体走自研 UDP 协议，绝不启用 QUIC DATAGRAM。
     params.max_datagram_frame_size = 0;
     params.max_idle_timeout = kIdleTimeoutNs;
-    params.initial_max_streams_bidi = 4;
-    params.initial_max_streams_uni = 0;
-    params.initial_max_data = 1024 * 1024;
-    params.initial_max_stream_data_bidi_local = 512 * 1024;
-    params.initial_max_stream_data_bidi_remote = 512 * 1024;
+    params.initial_max_streams_bidi = 8;
+    params.initial_max_streams_uni = 16;
+    params.initial_max_data = 16 * 1024 * 1024;
+    params.initial_max_stream_data_bidi_local = 1024 * 1024;
+    params.initial_max_stream_data_bidi_remote = 1024 * 1024;
+    params.initial_max_stream_data_uni = 2 * 1024 * 1024;
     params.active_connection_id_limit = 4;
 }
 
@@ -246,6 +249,7 @@ public:
     size_t queued_bytes() const { return queued_bytes_; }
 
     bool has_unsent() const { return send_cursor_ < chunks_.size(); }
+    bool is_last_unsent_chunk() const { return send_cursor_ + 1 == chunks_.size(); }
 
     void peek_unsent(const uint8_t *&ptr, size_t &len) const
     {
@@ -352,16 +356,32 @@ void emit_connection_close(ngtcp2_conn *conn, const Endpoint &remote, uint64_t a
     }
 }
 
+struct OutgoingBulkStream {
+    int64_t stream_id = -1;
+    BulkChunkPullFn pull_fn;
+    StreamTxQueue tx;
+    bool eof_pulled = false;
+    bool fin_sent = false;
+    bool aborted = false;
+};
+
 void flush_conn(ngtcp2_conn *conn, int64_t stream_id, StreamTxQueue &tx, const Endpoint &remote, uint64_t now_ns,
-                const SendDatagramFn &send)
+                const SendDatagramFn &send, std::map<int64_t, OutgoingBulkStream> *bulk_streams = nullptr,
+                bool *out_bulk_progress = nullptr)
 {
+    if (out_bulk_progress != nullptr) {
+        *out_bulk_progress = false;
+    }
     if (conn == nullptr || ngtcp2_conn_in_closing_period(conn) || ngtcp2_conn_in_draining_period(conn)) {
         return;
     }
     uint8_t buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
     ngtcp2_pkt_info pi{};
     constexpr int kMaxBurstPackets = 32;
-    for (int i = 0; i < kMaxBurstPackets; ++i) {
+    int sent_packets = 0;
+    bool write_more_pending = false;
+    for (int guard = 0; guard < kMaxBurstPackets * 8 && (sent_packets < kMaxBurstPackets || write_more_pending);
+         ++guard) {
         ngtcp2_ssize nwrite = 0;
         if (stream_id >= 0 && tx.has_unsent()) {
             const uint8_t *ptr = nullptr;
@@ -376,6 +396,7 @@ void flush_conn(ngtcp2_conn *conn, int64_t stream_id, StreamTxQueue &tx, const E
                     if (wdatalen > 0) {
                         tx.advance_sent(static_cast<size_t>(wdatalen));
                     }
+                    write_more_pending = true;
                     continue;
                 }
                 break;
@@ -384,15 +405,122 @@ void flush_conn(ngtcp2_conn *conn, int64_t stream_id, StreamTxQueue &tx, const E
                 tx.advance_sent(static_cast<size_t>(wdatalen));
             }
         } else {
-            nwrite = ngtcp2_conn_write_pkt(conn, nullptr, &pi, buf, sizeof(buf), now_ns);
-            if (nwrite < 0) {
-                break;
+            bool attempted_bulk = false;
+            if (bulk_streams != nullptr && !bulk_streams->empty()) {
+                constexpr size_t kBulkBufferWatermark = 256 * 1024;
+                for (auto &kv : *bulk_streams) {
+                    OutgoingBulkStream &bs = kv.second;
+                    if (bs.aborted || bs.fin_sent) {
+                        continue;
+                    }
+                    while (!bs.eof_pulled && bs.tx.queued_bytes() < kBulkBufferWatermark) {
+                        std::vector<uint8_t> chunk;
+                        bool eof = false;
+                        if (!bs.pull_fn || !bs.pull_fn(chunk, eof)) {
+                            bs.aborted = true;
+                            ngtcp2_conn_shutdown_stream_write(conn, 0, bs.stream_id, kAppErrBulkCancelled);
+                            break;
+                        }
+                        if (!chunk.empty()) {
+                            bs.tx.enqueue(std::move(chunk));
+                        }
+                        if (eof) {
+                            bs.eof_pulled = true;
+                            break;
+                        }
+                        if (chunk.empty()) {
+                            break;
+                        }
+                    }
+                    if (bs.aborted || bs.fin_sent) {
+                        continue;
+                    }
+                    if (bs.tx.has_unsent()) {
+                        const uint8_t *ptr = nullptr;
+                        size_t len = 0;
+                        bs.tx.peek_unsent(ptr, len);
+                        const bool attach_fin = bs.eof_pulled && bs.tx.is_last_unsent_chunk();
+                        const uint32_t wflags = attach_fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0u;
+                        ngtcp2_vec vec{const_cast<uint8_t *>(ptr), len};
+                        ngtcp2_ssize wdatalen = 0;
+                        nwrite = ngtcp2_conn_writev_stream(conn, nullptr, &pi, buf, sizeof(buf), &wdatalen, wflags,
+                                                           bs.stream_id, &vec, 1, now_ns);
+                        if (nwrite == NGTCP2_ERR_WRITE_MORE) {
+                            if (wdatalen > 0) {
+                                bs.tx.advance_sent(static_cast<size_t>(wdatalen));
+                                if (attach_fin && static_cast<size_t>(wdatalen) == len) {
+                                    bs.fin_sent = true;
+                                }
+                            }
+                            attempted_bulk = true;
+                            nwrite = -1;
+                            break;
+                        }
+                        if (nwrite > 0) {
+                            if (wdatalen > 0) {
+                                bs.tx.advance_sent(static_cast<size_t>(wdatalen));
+                                if (attach_fin && static_cast<size_t>(wdatalen) == len) {
+                                    bs.fin_sent = true;
+                                }
+                            }
+                            attempted_bulk = true;
+                            break;
+                        }
+                        nwrite = 0;
+                    } else if (bs.eof_pulled && !bs.fin_sent) {
+                        ngtcp2_ssize wdatalen = 0;
+                        nwrite = ngtcp2_conn_writev_stream(conn, nullptr, &pi, buf, sizeof(buf), &wdatalen,
+                                                           NGTCP2_WRITE_STREAM_FLAG_FIN, bs.stream_id, nullptr, 0,
+                                                           now_ns);
+                        if (nwrite == NGTCP2_ERR_WRITE_MORE) {
+                            if (wdatalen >= 0) {
+                                bs.fin_sent = true;
+                            }
+                            attempted_bulk = true;
+                            nwrite = -1;
+                            break;
+                        }
+                        if (nwrite > 0) {
+                            if (wdatalen >= 0) {
+                                bs.fin_sent = true;
+                            }
+                            attempted_bulk = true;
+                            break;
+                        }
+                        nwrite = 0;
+                    }
+                }
+            }
+            if (attempted_bulk && nwrite == -1) {
+                write_more_pending = true;
+                continue;
+            }
+            if (!attempted_bulk) {
+                nwrite = ngtcp2_conn_write_pkt(conn, nullptr, &pi, buf, sizeof(buf), now_ns);
+                if (nwrite < 0) {
+                    if (nwrite == NGTCP2_ERR_WRITE_MORE) {
+                        write_more_pending = true;
+                        continue;
+                    }
+                    break;
+                }
             }
         }
+        write_more_pending = false;
         if (nwrite == 0) {
             break;
         }
         send(remote, buf, static_cast<size_t>(nwrite));
+        ++sent_packets;
+    }
+    if (out_bulk_progress != nullptr && sent_packets >= kMaxBurstPackets && bulk_streams != nullptr) {
+        for (const auto &kv : *bulk_streams) {
+            const OutgoingBulkStream &bs = kv.second;
+            if (!bs.aborted && !bs.fin_sent && (bs.tx.has_unsent() || !bs.eof_pulled)) {
+                *out_bulk_progress = true;
+                break;
+            }
+        }
     }
     ngtcp2_conn_update_pkt_tx_time(conn, now_ns);
 }
@@ -418,6 +546,8 @@ struct QuicControlClient::Impl {
 
     int64_t control_stream_id = -1;
     StreamTxQueue tx;
+    std::map<int64_t, OutgoingBulkStream> bulk_tx_streams;
+    bool bulk_more_to_flush = false;
     ControlFrameDecoder rx_decoder;
     Spake2Session spake;
     std::array<uint8_t, 32> auth_exporter{};
@@ -454,6 +584,8 @@ struct QuicControlClient::Impl {
         OPENSSL_cleanse(media_exporter.data(), media_exporter.size());
         OPENSSL_cleanse(pending_session_secret.data(), pending_session_secret.size());
         tx.clear();
+        bulk_tx_streams.clear();
+        bulk_more_to_flush = false;
         rx_decoder.clear();
         control_stream_id = -1;
     }
@@ -491,12 +623,13 @@ struct QuicControlClient::Impl {
         return static_cast<Impl *>(user_data)->on_handshake_completed();
     }
 
-    static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t, int64_t stream_id, uint64_t, const uint8_t *data,
+    static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id, uint64_t, const uint8_t *data,
                                    size_t datalen, void *user_data, void *)
     {
         ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
         ngtcp2_conn_extend_max_offset(conn, datalen);
-        return static_cast<Impl *>(user_data)->on_stream_data(stream_id, data, datalen);
+        const bool fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
+        return static_cast<Impl *>(user_data)->on_stream_data(stream_id, data, datalen, fin);
     }
 
     static int acked_stream_data_cb(ngtcp2_conn *, int64_t stream_id, uint64_t offset, uint64_t datalen,
@@ -505,6 +638,23 @@ struct QuicControlClient::Impl {
         auto *self = static_cast<Impl *>(user_data);
         if (stream_id == self->control_stream_id) {
             self->tx.on_acked(offset, datalen);
+        } else if (auto it = self->bulk_tx_streams.find(stream_id); it != self->bulk_tx_streams.end()) {
+            it->second.tx.on_acked(offset, datalen);
+        }
+        return 0;
+    }
+
+    static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id, uint64_t, void *user_data, void *)
+    {
+        auto *self = static_cast<Impl *>(user_data);
+        self->bulk_tx_streams.erase(stream_id);
+        // 服务端发起的单向流：bit 1 == 1 (uni), bit 0 == 1 (server-initiated)。
+        if ((stream_id & 0x03) == 0x03) {
+            ngtcp2_conn_extend_max_streams_uni(conn, 1);
+            const bool aborted = (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) != 0;
+            if (self->state == State::authenticated && self->config.on_bulk_stream_closed) {
+                self->config.on_bulk_stream_closed(stream_id, aborted);
+            }
         }
         return 0;
     }
@@ -551,6 +701,7 @@ struct QuicControlClient::Impl {
         init.client_codec_mask = config.client_codec_mask;
         init.preferred_codec = config.preferred_codec;
         init.preferred_chroma = config.preferred_chroma;
+        init.use_owner_secret = is_valid_owner_secret(config.access_code);
         init.preferred_bitrate_kbps = config.preferred_bitrate_kbps;
         init.media_client_id = config.media_client_id;
         init.expected_device_id = config.expected_device_id;
@@ -565,9 +716,12 @@ struct QuicControlClient::Impl {
         return 0;
     }
 
-    int on_stream_data(int64_t stream_id, const uint8_t *data, size_t len)
+    int on_stream_data(int64_t stream_id, const uint8_t *data, size_t len, bool fin)
     {
         if (stream_id != control_stream_id) {
+            if ((stream_id & 0x03) == 0x03 && state == State::authenticated && config.on_bulk_stream_data) {
+                config.on_bulk_stream_data(stream_id, data, len, fin);
+            }
             return 0;
         }
         if (!rx_decoder.feed(data, len)) {
@@ -777,6 +931,33 @@ struct QuicControlClient::Impl {
             }
             break;
         }
+        case ControlMessageType::privacy_state: {
+            if (state == State::authenticated && config.on_privacy_state) {
+                PrivacyStateMsg msg;
+                if (decode_privacy_state(frame.payload.data(), frame.payload.size(), msg)) {
+                    config.on_privacy_state(msg);
+                }
+            }
+            break;
+        }
+        case ControlMessageType::file_clipboard_manifest: {
+            if (state == State::authenticated && config.on_file_clipboard_manifest) {
+                FileClipboardManifestMsg msg;
+                if (decode_file_clipboard_manifest(frame.payload.data(), frame.payload.size(), msg)) {
+                    config.on_file_clipboard_manifest(msg);
+                }
+            }
+            break;
+        }
+        case ControlMessageType::file_pull_request: {
+            if (state == State::authenticated && config.on_file_pull_request) {
+                FilePullRequestMsg msg;
+                if (decode_file_pull_request(frame.payload.data(), frame.payload.size(), msg)) {
+                    config.on_file_pull_request(msg);
+                }
+            }
+            break;
+        }
         case ControlMessageType::agent_session: {
             if (state == State::authenticated && config.on_agent_message) {
                 config.on_agent_message(std::move(frame.payload));
@@ -815,8 +996,8 @@ bool QuicControlClient::start(const QuicClientConfig &config, uint64_t now_ns, c
     impl_->keepalive_seq = 0;
     impl_->need_close_send = false;
 
-    if (!is_valid_access_code(config.access_code)) {
-        error = "access_code must be 8 ASCII alphanumeric characters";
+    if (!is_valid_pairing_or_owner_secret(config.access_code)) {
+        error = "access_code must be 8 ASCII alphanumeric characters or a valid owner_secret";
         return false;
     }
     if (!config.expected_device_id.empty() && !is_valid_device_id(config.expected_device_id)) {
@@ -884,6 +1065,7 @@ bool QuicControlClient::start(const QuicClientConfig &config, uint64_t now_ns, c
     cbs.hp_mask = ngtcp2_crypto_hp_mask_cb;
     cbs.recv_stream_data = &Impl::recv_stream_data_cb;
     cbs.acked_stream_data_offset = &Impl::acked_stream_data_cb;
+    cbs.stream_close = &Impl::stream_close_cb;
     cbs.recv_retry = ngtcp2_crypto_recv_retry_cb;
     cbs.rand = &ngtcp2_rand_cb;
     cbs.get_new_connection_id = &Impl::get_new_cid_cb;
@@ -912,7 +1094,8 @@ bool QuicControlClient::start(const QuicClientConfig &config, uint64_t now_ns, c
     ngtcp2_conn_set_tls_native_handle(impl_->conn, impl_->ossl_ctx);
 
     impl_->state = State::connecting;
-    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     return true;
 }
 
@@ -967,7 +1150,8 @@ void QuicControlClient::on_packet(const Endpoint &from, const uint8_t *data, siz
 
     impl_->maybe_send_pending_close(now_ns, send);
     if (impl_->state != State::failed && impl_->state != State::closed) {
-        flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+        flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+                   &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     }
 }
 
@@ -1007,7 +1191,8 @@ void QuicControlClient::tick(uint64_t now_ns, const SendDatagramFn &send)
 
     impl_->maybe_send_pending_close(now_ns, send);
     if (impl_->state != State::failed && impl_->state != State::closed) {
-        flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+        flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+                   &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     }
 }
 
@@ -1044,7 +1229,8 @@ bool QuicControlClient::send_clipboard(const ClipboardMsg &msg, uint64_t now_ns,
         return false;
     }
     impl_->tx.enqueue(std::move(encoded));
-    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     return true;
 }
 
@@ -1058,7 +1244,8 @@ bool QuicControlClient::send_select_display(const SelectDisplayMsg &msg, uint64_
         return false;
     }
     impl_->tx.enqueue(std::move(encoded));
-    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     return true;
 }
 
@@ -1072,7 +1259,8 @@ bool QuicControlClient::send_select_format(const SelectFormatMsg &msg, uint64_t 
         return false;
     }
     impl_->tx.enqueue(std::move(encoded));
-    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     return true;
 }
 
@@ -1086,7 +1274,8 @@ bool QuicControlClient::send_set_view_size(const SetViewSizeMsg &msg, uint64_t n
         return false;
     }
     impl_->tx.enqueue(std::move(encoded));
-    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     return true;
 }
 
@@ -1100,7 +1289,8 @@ bool QuicControlClient::send_set_bitrate(const SetBitrateMsg &msg, uint64_t now_
         return false;
     }
     impl_->tx.enqueue(std::move(encoded));
-    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     return true;
 }
 
@@ -1115,7 +1305,8 @@ bool QuicControlClient::send_set_display_mode(const SetDisplayModeMsg &msg, uint
         return false;
     }
     impl_->tx.enqueue(std::move(encoded));
-    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     return true;
 }
 
@@ -1133,7 +1324,8 @@ bool QuicControlClient::send_unlock_request(const UnlockRequestMsg &msg, uint64_
         OPENSSL_cleanse(encoded.data(), encoded.size());
         return false;
     }
-    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     return true;
 }
 
@@ -1150,13 +1342,99 @@ bool QuicControlClient::send_agent_message(const uint8_t *payload, size_t len, u
     if (!impl_->tx.enqueue(std::move(encoded))) {
         return false;
     }
-    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
     return true;
+}
+
+bool QuicControlClient::send_set_privacy_screen(const SetPrivacyScreenMsg &msg, uint64_t now_ns,
+                                                const SendDatagramFn &send)
+{
+    if (impl_->conn == nullptr || impl_->state != State::authenticated || impl_->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_set_privacy_screen(msg);
+    if (encoded.empty() || !impl_->tx.enqueue(std::move(encoded))) {
+        return false;
+    }
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
+    return true;
+}
+
+bool QuicControlClient::send_file_clipboard_manifest(const FileClipboardManifestMsg &msg, uint64_t now_ns,
+                                                     const SendDatagramFn &send)
+{
+    if (impl_->conn == nullptr || impl_->state != State::authenticated || impl_->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_file_clipboard_manifest(msg);
+    if (encoded.empty() || !impl_->tx.enqueue(std::move(encoded), true)) {
+        return false;
+    }
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
+    return true;
+}
+
+bool QuicControlClient::send_file_pull_request(const FilePullRequestMsg &msg, uint64_t now_ns,
+                                               const SendDatagramFn &send)
+{
+    if (impl_->conn == nullptr || impl_->state != State::authenticated || impl_->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_file_pull_request(msg);
+    if (encoded.empty() || !impl_->tx.enqueue(std::move(encoded), true)) {
+        return false;
+    }
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
+    return true;
+}
+
+bool QuicControlClient::can_open_bulk_uni_stream() const
+{
+    return impl_->conn != nullptr && impl_->state == State::authenticated
+        && impl_->bulk_tx_streams.size() < kMaxConcurrentOutgoingBulkStreams
+        && ngtcp2_conn_get_streams_uni_left(impl_->conn) > 0;
+}
+
+int64_t QuicControlClient::open_bulk_uni_stream(BulkChunkPullFn pull_fn, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (!can_open_bulk_uni_stream() || !pull_fn) {
+        return -1;
+    }
+    int64_t sid = -1;
+    if (ngtcp2_conn_open_uni_stream(impl_->conn, &sid, nullptr) != 0 || sid < 0) {
+        return -1;
+    }
+    OutgoingBulkStream bs;
+    bs.stream_id = sid;
+    bs.pull_fn = std::move(pull_fn);
+    impl_->bulk_tx_streams[sid] = std::move(bs);
+    flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+               &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
+    return sid;
+}
+
+void QuicControlClient::cancel_bulk_uni_stream(int64_t stream_id, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (impl_->conn == nullptr || stream_id < 0) {
+        return;
+    }
+    if (auto it = impl_->bulk_tx_streams.find(stream_id); it != impl_->bulk_tx_streams.end()) {
+        it->second.aborted = true;
+        ngtcp2_conn_shutdown_stream_write(impl_->conn, 0, stream_id, kAppErrBulkCancelled);
+        impl_->bulk_tx_streams.erase(it);
+        flush_conn(impl_->conn, impl_->control_stream_id, impl_->tx, impl_->config.remote, now_ns, send,
+                   &impl_->bulk_tx_streams, &impl_->bulk_more_to_flush);
+    }
 }
 
 bool QuicControlClient::has_pending_tx() const
 {
-    return impl_->conn != nullptr && impl_->state == State::authenticated && impl_->tx.has_unsent();
+    return impl_->conn != nullptr && impl_->state == State::authenticated
+        && (impl_->tx.has_unsent() || impl_->bulk_more_to_flush);
 }
 
 QuicControlClient::State QuicControlClient::state() const
@@ -1208,6 +1486,8 @@ struct QuicControlHost::Impl {
 
         int64_t control_stream_id = -1;
         StreamTxQueue tx;
+        std::map<int64_t, OutgoingBulkStream> bulk_tx_streams;
+        bool bulk_more_to_flush = false;
         ControlFrameDecoder rx_decoder;
         Spake2Session spake;
         std::array<uint8_t, 32> auth_exporter{};
@@ -1257,6 +1537,8 @@ struct QuicControlHost::Impl {
             OPENSSL_cleanse(expected_client_confirm.data(), expected_client_confirm.size());
             OPENSSL_cleanse(pending_session_secret.data(), pending_session_secret.size());
             tx.clear();
+            bulk_tx_streams.clear();
+            bulk_more_to_flush = false;
             rx_decoder.clear();
         }
 
@@ -1314,13 +1596,14 @@ struct QuicControlHost::Impl {
             return 0;
         }
 
-        static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t, int64_t stream_id, uint64_t, const uint8_t *data,
-                                       size_t datalen, void *user_data, void *)
+        static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id, uint64_t,
+                                       const uint8_t *data, size_t datalen, void *user_data, void *)
         {
             ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
             ngtcp2_conn_extend_max_offset(conn, datalen);
             auto *self = static_cast<ServerConn *>(user_data);
-            self->on_stream_data(stream_id, data, datalen);
+            const bool fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
+            self->on_stream_data(stream_id, data, datalen, fin);
             return 0;
         }
 
@@ -1330,6 +1613,25 @@ struct QuicControlHost::Impl {
             auto *self = static_cast<ServerConn *>(user_data);
             if (stream_id == self->control_stream_id) {
                 self->tx.on_acked(offset, datalen);
+            } else if (auto it = self->bulk_tx_streams.find(stream_id); it != self->bulk_tx_streams.end()) {
+                it->second.tx.on_acked(offset, datalen);
+            }
+            return 0;
+        }
+
+        static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id, uint64_t, void *user_data,
+                                   void *)
+        {
+            auto *self = static_cast<ServerConn *>(user_data);
+            self->bulk_tx_streams.erase(stream_id);
+            // 客户端发起的单向流：bit 1 == 1 (uni), bit 0 == 0 (client-initiated)。
+            if ((stream_id & 0x03) == 0x02) {
+                ngtcp2_conn_extend_max_streams_uni(conn, 1);
+                const bool aborted = (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) != 0;
+                if (self->phase == Phase::authenticated && self->is_active && self->host != nullptr
+                    && self->host->callbacks.on_bulk_stream_closed) {
+                    self->host->callbacks.on_bulk_stream_closed(stream_id, aborted);
+                }
             }
             return 0;
         }
@@ -1367,9 +1669,18 @@ struct QuicControlHost::Impl {
             }
         }
 
-        void on_stream_data(int64_t stream_id, const uint8_t *data, size_t len)
+        void on_stream_data(int64_t stream_id, const uint8_t *data, size_t len, bool fin)
         {
             if (phase == Phase::closing || dead) {
+                return;
+            }
+            if ((stream_id & 0x02) != 0) {
+                if (phase == Phase::authenticated && is_active && (stream_id & 0x03) == 0x02
+                    && host != nullptr && host->callbacks.on_bulk_stream_data) {
+                    host->callbacks.on_bulk_stream_data(stream_id, data, len, fin);
+                } else if (conn != nullptr) {
+                    ngtcp2_conn_shutdown_stream_read(conn, 0, stream_id, kAppErrBulkCancelled);
+                }
                 return;
             }
             if (control_stream_id < 0) {
@@ -1465,7 +1776,16 @@ struct QuicControlHost::Impl {
                 // 执行 SPAKE2（Host 侧）：算出 pB 与 confirm_host。
                 AuthChallengeMsg ch;
                 std::string err;
-                if (!spake.start(Spake2Session::Role::host, host->config.identity.access_code, ch.spake_pb.data(),
+                const std::string_view expected_secret = init.use_owner_secret
+                    ? std::string_view(host->config.identity.owner_secret)
+                    : std::string_view(host->config.identity.access_code);
+                if (expected_secret.empty()) {
+                    host->record_auth_failure(remote.addr, now_ns);
+                    counted_auth_failure = true;
+                    reject_with_challenge(AuthStatus::auth_failed, "owner secret not configured on host", now_ns);
+                    return;
+                }
+                if (!spake.start(Spake2Session::Role::host, expected_secret, ch.spake_pb.data(),
                                  err)) {
                     reject_with_challenge(AuthStatus::auth_failed, "SPAKE2 start failed: " + err, now_ns);
                     return;
@@ -1637,6 +1957,33 @@ struct QuicControlHost::Impl {
                 }
                 break;
             }
+            case ControlMessageType::set_privacy_screen: {
+                if (phase == Phase::authenticated && is_active && host->callbacks.on_set_privacy_screen) {
+                    SetPrivacyScreenMsg msg;
+                    if (decode_set_privacy_screen(frame.payload.data(), frame.payload.size(), msg)) {
+                        host->callbacks.on_set_privacy_screen(msg);
+                    }
+                }
+                break;
+            }
+            case ControlMessageType::file_clipboard_manifest: {
+                if (phase == Phase::authenticated && is_active && host->callbacks.on_file_clipboard_manifest) {
+                    FileClipboardManifestMsg msg;
+                    if (decode_file_clipboard_manifest(frame.payload.data(), frame.payload.size(), msg)) {
+                        host->callbacks.on_file_clipboard_manifest(msg);
+                    }
+                }
+                break;
+            }
+            case ControlMessageType::file_pull_request: {
+                if (phase == Phase::authenticated && is_active && host->callbacks.on_file_pull_request) {
+                    FilePullRequestMsg msg;
+                    if (decode_file_pull_request(frame.payload.data(), frame.payload.size(), msg)) {
+                        host->callbacks.on_file_pull_request(msg);
+                    }
+                }
+                break;
+            }
             case ControlMessageType::agent_session: {
                 if (phase == Phase::authenticated && is_active && host->callbacks.on_agent_message) {
                     host->callbacks.on_agent_message(std::move(frame.payload));
@@ -1755,6 +2102,7 @@ struct QuicControlHost::Impl {
         cbs.hp_mask = ngtcp2_crypto_hp_mask_cb;
         cbs.recv_stream_data = &ServerConn::recv_stream_data_cb;
         cbs.acked_stream_data_offset = &ServerConn::acked_stream_data_cb;
+        cbs.stream_close = &ServerConn::stream_close_cb;
         cbs.rand = &ngtcp2_rand_cb;
         cbs.get_new_connection_id = &ServerConn::get_new_cid_cb;
         cbs.remove_connection_id = &ServerConn::remove_cid_cb;
@@ -1911,7 +2259,8 @@ void QuicControlHost::on_packet(const Endpoint &from, const uint8_t *data, size_
             sc->close_reason = "peer route retired";
             sc->dead = true;
         } else {
-            flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+            flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+                       &sc->bulk_more_to_flush);
         }
     }
     impl_->reap_dead_conns(now_ns, send);
@@ -1934,7 +2283,8 @@ void QuicControlHost::tick(uint64_t now_ns, const SendDatagramFn &send)
                 continue;
             }
         }
-        flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+        flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+                   &sc->bulk_more_to_flush);
     }
     impl_->reap_dead_conns(now_ns, send);
 }
@@ -1989,7 +2339,8 @@ bool QuicControlHost::send_cursor_shape(const CursorShapeMsg &msg, uint64_t now_
     if (!sc->tx.enqueue(std::move(encoded), true)) {
         return false;
     }
-    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
     return true;
 }
 
@@ -2007,7 +2358,8 @@ bool QuicControlHost::send_input_state(const InputStateMsg &msg, uint64_t now_ns
     if (!sc->tx.enqueue(std::move(encoded), true)) {
         return false;
     }
-    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
     return true;
 }
 
@@ -2025,7 +2377,8 @@ bool QuicControlHost::send_clipboard(const ClipboardMsg &msg, uint64_t now_ns, c
     if (!sc->tx.enqueue(std::move(encoded), true)) {
         return false;
     }
-    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
     return true;
 }
 
@@ -2043,7 +2396,8 @@ bool QuicControlHost::send_display_list(const DisplayListMsg &msg, uint64_t now_
     if (!sc->tx.enqueue(std::move(encoded), true)) {
         return false;
     }
-    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
     return true;
 }
 
@@ -2061,7 +2415,8 @@ bool QuicControlHost::send_display_modes(const DisplayModesMsg &msg, uint64_t no
     if (!sc->tx.enqueue(std::move(encoded), true)) {
         return false;
     }
-    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
     return true;
 }
 
@@ -2079,7 +2434,8 @@ bool QuicControlHost::send_lock_state(const LockStateMsg &msg, uint64_t now_ns, 
     if (!sc->tx.enqueue(std::move(encoded), true)) {
         return false;
     }
-    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
     return true;
 }
 
@@ -2097,7 +2453,8 @@ bool QuicControlHost::send_unlock_result(const UnlockResultMsg &msg, uint64_t no
     if (!sc->tx.enqueue(std::move(encoded), true)) {
         return false;
     }
-    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
     return true;
 }
 
@@ -2116,7 +2473,8 @@ bool QuicControlHost::send_stream_capabilities(const StreamCapabilitiesMsg &msg,
     if (!sc->tx.enqueue(std::move(encoded), true)) {
         return false;
     }
-    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
     return true;
 }
 
@@ -2135,14 +2493,118 @@ bool QuicControlHost::send_agent_message(const uint8_t *payload, size_t len, uin
     if (!sc->tx.enqueue(std::move(encoded), true)) {
         return false;
     }
-    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
     return true;
+}
+
+bool QuicControlHost::send_privacy_state(const PrivacyStateMsg &msg, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (impl_->active_conn == nullptr || impl_->active_conn->phase != Impl::ServerConn::Phase::authenticated
+        || impl_->active_conn->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_privacy_state(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    if (!sc->tx.enqueue(std::move(encoded), true)) {
+        return false;
+    }
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
+    return true;
+}
+
+bool QuicControlHost::send_file_clipboard_manifest(const FileClipboardManifestMsg &msg, uint64_t now_ns,
+                                                   const SendDatagramFn &send)
+{
+    if (impl_->active_conn == nullptr || impl_->active_conn->phase != Impl::ServerConn::Phase::authenticated
+        || impl_->active_conn->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_file_clipboard_manifest(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    if (!sc->tx.enqueue(std::move(encoded), true)) {
+        return false;
+    }
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
+    return true;
+}
+
+bool QuicControlHost::send_file_pull_request(const FilePullRequestMsg &msg, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (impl_->active_conn == nullptr || impl_->active_conn->phase != Impl::ServerConn::Phase::authenticated
+        || impl_->active_conn->control_stream_id < 0) {
+        return false;
+    }
+    std::vector<uint8_t> encoded = encode_file_pull_request(msg);
+    if (encoded.empty()) {
+        return false;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    if (!sc->tx.enqueue(std::move(encoded), true)) {
+        return false;
+    }
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
+    return true;
+}
+
+bool QuicControlHost::can_open_bulk_uni_stream() const
+{
+    if (impl_->active_conn == nullptr || impl_->active_conn->phase != Impl::ServerConn::Phase::authenticated
+        || impl_->active_conn->conn == nullptr) {
+        return false;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    return sc->bulk_tx_streams.size() < kMaxConcurrentOutgoingBulkStreams
+        && ngtcp2_conn_get_streams_uni_left(sc->conn) > 0;
+}
+
+int64_t QuicControlHost::open_bulk_uni_stream(BulkChunkPullFn pull_fn, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (!can_open_bulk_uni_stream() || !pull_fn) {
+        return -1;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    int64_t sid = -1;
+    if (ngtcp2_conn_open_uni_stream(sc->conn, &sid, nullptr) != 0 || sid < 0) {
+        return -1;
+    }
+    OutgoingBulkStream bs;
+    bs.stream_id = sid;
+    bs.pull_fn = std::move(pull_fn);
+    sc->bulk_tx_streams[sid] = std::move(bs);
+    flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+               &sc->bulk_more_to_flush);
+    return sid;
+}
+
+void QuicControlHost::cancel_bulk_uni_stream(int64_t stream_id, uint64_t now_ns, const SendDatagramFn &send)
+{
+    if (impl_->active_conn == nullptr || stream_id < 0) {
+        return;
+    }
+    Impl::ServerConn *sc = impl_->active_conn;
+    if (auto it = sc->bulk_tx_streams.find(stream_id); it != sc->bulk_tx_streams.end()) {
+        it->second.aborted = true;
+        ngtcp2_conn_shutdown_stream_write(sc->conn, 0, stream_id, kAppErrBulkCancelled);
+        sc->bulk_tx_streams.erase(it);
+        flush_conn(sc->conn, sc->control_stream_id, sc->tx, sc->remote, now_ns, send, &sc->bulk_tx_streams,
+                   &sc->bulk_more_to_flush);
+    }
 }
 
 bool QuicControlHost::has_pending_tx() const
 {
     return impl_->active_conn != nullptr && impl_->active_conn->phase == Impl::ServerConn::Phase::authenticated
-        && impl_->active_conn->tx.has_unsent();
+        && (impl_->active_conn->tx.has_unsent() || impl_->active_conn->bulk_more_to_flush);
 }
 
 void QuicControlHost::shutdown(uint64_t now_ns, const SendDatagramFn &send)

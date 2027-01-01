@@ -1,8 +1,6 @@
 import QtQuick
-import QtQuick.Controls
 
-// Click-through target-display overlay strictly for screen-space visuals:
-// ink annotations, Virtual AI Cursor, and click ripples (subtitles live in AgentCaptionWindow).
+// Click-through target-display overlay for ink annotations, Crystal AI Cursor (.aicur), and click ripples (.ripple).
 Window {
     id: overlay
     objectName: "agentOverlayWindow"
@@ -11,21 +9,21 @@ Window {
     property bool localDesktopMode: false
     signal captureExclusionSyncRequested(var windowObj, bool excluded)
 
-    // Remote mode: owned by main window via transientParent.
-    // Local mode: full-monitor topmost click-through overlay excluded from capture via WDA_EXCLUDEFROMCAPTURE.
-    flags: localDesktopMode
-        ? (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus | Qt.WindowStaysOnTopHint)
-        : (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus | Qt.WindowStaysOnTopHint
     color: "transparent"
 
-    Component.onCompleted: Qt.callLater(() => captureExclusionSyncRequested(overlay, overlay.localDesktopMode))
-    onVisibleChanged: if (visible) Qt.callLater(() => captureExclusionSyncRequested(overlay, overlay.localDesktopMode))
+    Theme {
+        id: theme
+        dark: overlay.darkMode
+    }
+
+    Component.onCompleted: Qt.callLater(() => captureExclusionSyncRequested(overlay, true))
+    onVisibleChanged: if (visible) Qt.callLater(() => captureExclusionSyncRequested(overlay, true))
     onLocalDesktopModeChanged: {
         Qt.callLater(() => {
-            captureExclusionSyncRequested(overlay, overlay.localDesktopMode)
-            if (overlay.localDesktopMode && overlay.visible) {
+            captureExclusionSyncRequested(overlay, true)
+            if (overlay.visible)
                 overlay.raise()
-            }
         })
     }
 
@@ -44,17 +42,19 @@ Window {
         onPaint: {
             const ctx = getContext("2d")
             ctx.clearRect(0, 0, width, height)
-            if (!overlay.agent) return
+            if (!overlay.agent)
+                return
 
             const now = Date.now()
             const items = overlay.agent.inkItems || []
             for (let i = 0; i < items.length; ++i) {
                 const it = items[i]
                 const rem = (it.expiresAt || 0) - now
-                if (rem <= 0) continue
+                if (rem <= 0)
+                    continue
                 const alpha = Math.min(1.0, rem / 800.0)
                 const shape = it.shape || "pen"
-                const col = it.color || "#38BDF8"
+                const col = it.color || "#7CC8FF"
                 const pts = it.points || []
 
                 ctx.save()
@@ -68,9 +68,8 @@ Window {
                 if ((shape === "pen" || shape === "marker" || shape === "stroke") && pts.length >= 2) {
                     ctx.beginPath()
                     ctx.moveTo(pts[0].x * width, pts[0].y * height)
-                    for (let j = 1; j < pts.length; ++j) {
+                    for (let j = 1; j < pts.length; ++j)
                         ctx.lineTo(pts[j].x * width, pts[j].y * height)
-                    }
                     ctx.stroke()
                 } else if ((shape === "rect" || shape === "box") && pts.length >= 2) {
                     const x0 = pts[0].x * width, y0 = pts[0].y * height
@@ -102,9 +101,9 @@ Window {
                 } else if (shape === "label" && it.text) {
                     const lx = (it.nx !== undefined ? it.nx : 0.5) * width
                     const ly = (it.ny !== undefined ? it.ny : 0.5) * height
-                    ctx.font = "600 14px 'Segoe UI', 'Microsoft YaHei UI', sans-serif"
+                    ctx.font = "600 14px 'Segoe UI Variable Display', 'Microsoft YaHei UI', sans-serif"
                     const tw = ctx.measureText(it.text).width
-                    ctx.fillStyle = "rgba(20, 24, 34, 0.86)"
+                    ctx.fillStyle = "rgba(14, 18, 28, 0.88)"
                     ctx.fillRect(lx - 8, ly - 18, tw + 16, 26)
                     ctx.fillStyle = col
                     ctx.fillText(it.text, lx, ly)
@@ -112,7 +111,7 @@ Window {
                 ctx.restore()
             }
 
-            // Click ripples
+            // Click ripples (.ripple: rgba(160, 210, 255, 0.8))
             const rips = overlay.agent.ripples || []
             for (let i = 0; i < rips.length; ++i) {
                 const r = rips[i]
@@ -120,11 +119,11 @@ Window {
                 const rx = (r.nx || 0.5) * width
                 const ry = (r.ny || 0.5) * height
                 ctx.save()
-                ctx.globalAlpha = 1.0 - prog
-                ctx.strokeStyle = "#38BDF8"
-                ctx.lineWidth = 3
+                ctx.globalAlpha = (1.0 - prog) * 0.85
+                ctx.strokeStyle = "#A0D2FF"
+                ctx.lineWidth = 2.2
                 ctx.beginPath()
-                ctx.arc(rx, ry, 8 + prog * 30, 0, Math.PI * 2)
+                ctx.arc(rx, ry, 9 + prog * 33, 0, Math.PI * 2)
                 ctx.stroke()
                 ctx.restore()
             }
@@ -140,46 +139,74 @@ Window {
 
     Connections {
         target: overlay.agent
+        ignoreUnknownSignals: true
         function onOverlayChanged() { inkCanvas.requestPaint() }
     }
 
-    // Virtual AI Cursor (smoothly animated)
+    // Crystal Virtual AI Cursor (.aicur: 26x26 #7CC8FF ring + 7x7 white core + white-blue .vb pill)
     Item {
         id: virtualCursorItem
         visible: Boolean(overlay.agent && overlay.agent.cursorVisible)
         x: (overlay.agent ? overlay.agent.cursorNx : 0.5) * overlay.width
         y: (overlay.agent ? overlay.agent.cursorNy : 0.5) * overlay.height
-        Behavior on x { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
-        Behavior on y { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+        Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+        Behavior on y { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
 
+        // Outer soft glow
         Rectangle {
-            width: 24; height: 24; radius: 12
-            x: -12; y: -12
-            color: Qt.alpha("#38BDF8", 0.25)
-            border.width: 2
-            border.color: "#38BDF8"
+            width: 34
+            height: 34
+            radius: 17
+            x: -17
+            y: -17
+            color: Qt.rgba(0.486, 0.784, 1.0, 0.24)
         }
+
+        // .aicur .rg (26x26 ring)
         Rectangle {
-            width: 8; height: 8; radius: 4
-            x: -4; y: -4
+            width: 26
+            height: 26
+            radius: 13
+            x: -13
+            y: -13
+            color: "transparent"
+            border.width: 2.5
+            border.color: "#7CC8FF"
+        }
+
+        // 7x7 white center dot
+        Rectangle {
+            width: 7
+            height: 7
+            radius: 3.5
+            x: -3.5
+            y: -3.5
             color: "#FFFFFF"
         }
+
+        // .aicur .vb crisp white-blue verb pill
         Rectangle {
             visible: Boolean(overlay.agent && overlay.agent.cursorVerb.length > 0)
-            x: 12; y: 10
-            radius: 8
-            implicitHeight: 20
-            implicitWidth: verbLbl.implicitWidth + 12
-            color: "#E0161B24"
+            x: 17
+            y: -11
+            height: 22
+            width: verbText.implicitWidth + 18
+            radius: 999
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#F2FFFFFF" }
+                GradientStop { position: 1.0; color: "#EBE1F0FF" }
+            }
             border.width: 1
-            border.color: "#38BDF8"
-            Label {
-                id: verbLbl
+            border.color: "#99FFFFFF"
+
+            Text {
+                id: verbText
                 anchors.centerIn: parent
-                text: overlay.agent ? overlay.agent.cursorVerb : ""
-                color: "#E0F2FE"
+                text: overlay.agent ? String(overlay.agent.cursorVerb) : ""
+                color: "#0B2A4A"
+                font.family: theme.uiFont
                 font.pixelSize: 11
-                font.weight: Font.DemiBold
+                font.weight: Font.Bold
             }
         }
     }

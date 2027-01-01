@@ -108,7 +108,8 @@ struct TrayController::Win32State {
             return 0;
         }
         if (msg == WM_HOTKEY && static_cast<int>(wParam) == kHotkeyToggleAgentBar) {
-            if (!self->m_win->quitting && self->m_agentSupported) {
+            if (!self->m_win->quitting && self->m_agentSupported
+                && self->m_hostState != QStringLiteral("connected")) {
                 QMetaObject::invokeMethod(self, [self] { emit self->toggleAgentBarRequested(); }, Qt::QueuedConnection);
             }
             return 0;
@@ -181,12 +182,13 @@ void TrayController::syncWin32AgentHotkey()
     if (m_win == nullptr || m_win->hwnd == nullptr || m_win->quitting) {
         return;
     }
-    if (m_agentSupported && !m_win->hotkeyRegistered) {
+    const bool shouldRegister = m_agentSupported && (m_hostState != QStringLiteral("connected"));
+    if (shouldRegister && !m_win->hotkeyRegistered) {
         if (RegisterHotKey(m_win->hwnd, kHotkeyToggleAgentBar,
                            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE) != FALSE) {
             m_win->hotkeyRegistered = true;
         }
-    } else if (!m_agentSupported && m_win->hotkeyRegistered) {
+    } else if (!shouldRegister && m_win->hotkeyRegistered) {
         UnregisterHotKey(m_win->hwnd, kHotkeyToggleAgentBar);
         m_win->hotkeyRegistered = false;
     }
@@ -318,8 +320,12 @@ void TrayController::showWin32ContextMenu()
     AppendMenuW(menu, MF_STRING, kCmdShowWindow, toStdWString(tr("打开")).c_str());
     SetMenuDefaultItem(menu, kCmdShowWindow, FALSE);
     if (m_agentSupported) {
-        AppendMenuW(menu, MF_STRING | (m_agentBarEnabled ? MF_CHECKED : 0), kCmdToggleAgentBar,
-                    toStdWString(tr("AI 悬浮条 (Ctrl+Alt+Space)")).c_str());
+        const bool suppressed = (m_hostState == QStringLiteral("connected"));
+        const UINT itemFlags = MF_STRING | (suppressed ? MF_GRAYED : (m_agentBarEnabled ? MF_CHECKED : 0));
+        const QString itemLabel = suppressed
+            ? tr("AI 悬浮条（被远控中已隐藏）")
+            : tr("AI 悬浮条 (Ctrl+Alt+Space)");
+        AppendMenuW(menu, itemFlags, kCmdToggleAgentBar, toStdWString(itemLabel).c_str());
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (m_serviceManaged) {
@@ -393,6 +399,7 @@ void TrayController::setHostState(const QString &state)
     m_hostState = state;
 #if defined(_WIN32)
     updateWin32TrayIcon();
+    syncWin32AgentHotkey();
 #endif
     emit stateChanged();
 }

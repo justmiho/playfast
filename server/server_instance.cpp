@@ -5,6 +5,10 @@
 #include <cstdio>
 #include <cstring>
 
+#ifndef PF_VERSION_STRING
+#  define PF_VERSION_STRING "0.1.0"
+#endif
+
 namespace pf::srv {
 
 namespace {
@@ -30,8 +34,13 @@ bool PlayfastServer::start(const ServerConfig &config, std::string &error)
     if (!load_or_create_server_key(config_.data_dir, config_.reset_key, loaded_key_, error)) {
         return false;
     }
-    if (!config_.suppress_startup_banner) {
+    if (!config_.suppress_startup_banner && config_.reset_key) {
         log_server_key_startup(loaded_key_);
+    }
+
+    if (!auth_store_.init(config_.data_dir, config_.max_session_kbps, config_.reset_admin_password,
+                          config_.admin_password_override, bootstrap_admin_, error)) {
+        return false;
     }
 
     uint32_t pub_ip_be = 0;
@@ -47,30 +56,26 @@ bool PlayfastServer::start(const ServerConfig &config, std::string &error)
     const uint32_t max_slots = std::clamp<uint32_t>(config_.max_slots_per_worker, 64u, pf::net::kMaxSlotIndex + 1u);
     const uint32_t default_sig_depth = (max_slots <= 2048u) ? 256u : 2048u;
     const uint32_t sig_depth =
-        std::clamp<uint32_t>(config_.signal_queue_depth != 0 ? config_.signal_queue_depth : default_sig_depth,
-                             64u, 8192u);
+        std::clamp<uint32_t>(config_.signal_queue_depth != 0 ? config_.signal_queue_depth : default_sig_depth, 64u,
+                             8192u);
     sig_rx_queue_.reset(sig_depth);
     sig_tx_queue_.reset(sig_depth);
     const bool single_port_mode = (config_.relay_base_port == 0);
     uint32_t requested_workers = std::clamp<uint32_t>(config_.workers != 0 ? config_.workers : 1u, 1u, 64u);
 
 #if defined(_WIN32)
-    // Windows Winsock 无单端口 SO_REUSEPORT 哈希分流：单端口模式下由 1 个 RIO 高速核独享端口，
-    // 若用户显式传 --relay-port <base> 则自动启用多端口多核 RIO 池。
     if (single_port_mode && requested_workers > 1) {
         requested_workers = 1;
     }
 #endif
 
     workers_.clear();
-    alloc_states_.clear();
-    rr_worker_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(slot_cmd_mu_);
+        alloc_states_.clear();
+        rr_worker_ = 0;
+    }
 
-    // 启动 Worker 池：
-    //   - 单端口模式：Worker 0 绑定 config_.port（负责把 0x0E 信令包无锁送给 Signaling 线程，同时转发中继包）；
-    //     Linux 多核单端口时 Worker 1..N-1 同绑 config_.port 并由内核 CBPF 按首字节与 slot_idx % N 分流。
-    //   - 多端口模式（relay_base_port > 0）：Worker 0 绑定 config_.port（信令 + 中继），
-    //     Worker 1..N-1 依次绑定 relay_base_port + (w - 1)。
     for (uint32_t w = 0; w < requested_workers; ++w) {
         RelayWorkerConfig wcfg{};
         wcfg.worker_id = w;
@@ -86,7 +91,6 @@ bool PlayfastServer::start(const ServerConfig &config, std::string &error)
         if (w == 0) {
             wcfg.listen_port = config_.port;
         } else if (single_port_mode) {
-            // Linux 单端口多核 SO_REUSEPORT：共享 Worker 0 实际绑定的端口（支持 port=0 随机分配）。
             wcfg.listen_port = workers_[0]->bound_port();
         } else {
             wcfg.listen_port = static_cast<uint16_t>(config_.relay_base_port + (w - 1u));
@@ -105,8 +109,9 @@ bool PlayfastServer::start(const ServerConfig &config, std::string &error)
         }
         workers_.push_back(std::move(worker));
 
+        std::lock_guard<std::mutex> lock(slot_cmd_mu_);
         WorkerAllocState ast{};
-        ast.next_slot = w; // 保证 Linux CBPF 单端口模式下 slot_idx % worker_count == w
+        ast.next_slot = w;
         ast.generations.assign(max_slots, 0);
         alloc_states_.push_back(std::move(ast));
     }
@@ -116,16 +121,57 @@ bool PlayfastServer::start(const ServerConfig &config, std::string &error)
     auto alloc_fn = [this](RelayAllocation &out) -> bool {
         return allocate_slot_internal(config_.max_session_kbps, out);
     };
+    auto rated_alloc_fn = [this](uint32_t max_kbps, RelayAllocation &out) -> bool {
+        return allocate_slot_internal(max_kbps, out);
+    };
     auto release_fn = [this](uint32_t worker_index, uint32_t slot_token24) {
         release_slot_internal(worker_index, slot_token24);
     };
-    if (!signaling_.init(loaded_key_.auth_keys, config_.data_dir, pub_ip_be, std::move(alloc_fn), std::move(release_fn),
-                         error)) {
+    if (!signaling_.init(loaded_key_.auth_keys, config_.data_dir, pub_ip_be, std::move(alloc_fn),
+                         std::move(release_fn), error)) {
         stop();
         return false;
     }
 
-    // 独立信令后台线程：消费 sig_rx_queue_ 中的 0x0E 包，做 HMAC 黑洞鉴权、ECDSA 验签与写盘，绝不阻塞中继 Worker。
+    auth_store_.set_revoke_hook([this](uint64_t user_id, const std::string &device_id_or_empty) {
+        signaling_.revoke_user_or_device(user_id, device_id_or_empty);
+    });
+    auth_store_.set_external_id_claimed_check(
+        [this](std::string_view dev_id,
+               const std::array<uint8_t, pf::net::kP256UncompressedPubKeySize> &pubkey) -> bool {
+            return signaling_.is_device_id_registered_to_other_pubkey(dev_id, pubkey);
+        });
+    signaling_.attach_auth_store(&auth_store_, std::move(rated_alloc_fn), config_.allow_legacy_server_key);
+
+    HttpAdminServerConfig hcfg{};
+    hcfg.bind_ip = config_.http_bind_ip.empty() ? "127.0.0.1" : config_.http_bind_ip;
+    // 自动化测试传入 config.port == 0 时默认使用随机空闲 HTTP 端口，避免多测并行冲突
+    hcfg.port = (config_.port == 0 && config_.http_port == 36882) ? 0 : config_.http_port;
+    hcfg.server_version = PF_VERSION_STRING;
+
+    auto live_stats_fn = [this]() -> HttpServerLiveStats {
+        const ServerStatsSnapshot snap = snapshot_stats();
+        HttpServerLiveStats ls{};
+        ls.udp_port = snap.signaling_port;
+        ls.io_backend = snap.io_backend;
+        ls.hosts_online = snap.signaling.hosts_online;
+        ls.relay_slots_active = snap.relay.slots_active;
+        ls.connect_grants = snap.signaling.connect_grants;
+        ls.silent_auth_drops = snap.signaling.auth_drops_silent;
+        ls.relay_packets_forwarded = snap.relay.packets_forwarded;
+        ls.relay_bytes_forwarded = snap.relay.bytes_forwarded;
+        return ls;
+    };
+
+    if (!http_server_.start(hcfg, &auth_store_, &signaling_, live_stats_fn, error)) {
+        stop();
+        return false;
+    }
+
+    if (!config_.suppress_startup_banner) {
+        log_bootstrap_admin_banner(bootstrap_admin_, hcfg.bind_ip, http_server_.bound_port());
+    }
+
     sig_thread_ = std::thread([this] {
         auto send_sig = [this](const pf::net::WireEndpoint &to, const uint8_t *data, size_t len) {
             if (len == 0 || len > kMaxSignalDatagramBytes || workers_.empty()) {
@@ -161,6 +207,11 @@ bool PlayfastServer::start(const ServerConfig &config, std::string &error)
 void PlayfastServer::stop()
 {
     stop_.store(true, std::memory_order_release);
+    auth_store_.begin_shutdown();
+    http_server_.stop();
+    auth_store_.set_revoke_hook(nullptr);
+    auth_store_.set_external_id_claimed_check(nullptr);
+
     if (sig_thread_.joinable()) {
         sig_thread_.join();
     }
@@ -170,7 +221,10 @@ void PlayfastServer::stop()
         }
     }
     workers_.clear();
-    alloc_states_.clear();
+    {
+        std::lock_guard<std::mutex> lock(slot_cmd_mu_);
+        alloc_states_.clear();
+    }
     sig_rx_queue_.reset(0);
     sig_tx_queue_.reset(0);
     signaling_port_ = 0;
@@ -178,6 +232,7 @@ void PlayfastServer::stop()
 
 bool PlayfastServer::allocate_slot_internal(uint32_t max_kbps, RelayAllocation &out)
 {
+    std::lock_guard<std::mutex> lock(slot_cmd_mu_);
     if (workers_.empty()) {
         return false;
     }
@@ -189,7 +244,6 @@ bool PlayfastServer::allocate_slot_internal(uint32_t max_kbps, RelayAllocation &
         return false;
     }
 
-    // 步进 n 保持 idx % n == w（与 Linux REUSEPORT_CBPF 严格对齐）。
     uint32_t idx = ast.next_slot;
     if (idx >= cap) {
         idx = w % cap;
@@ -199,7 +253,7 @@ bool PlayfastServer::allocate_slot_internal(uint32_t max_kbps, RelayAllocation &
         ast.next_slot = w % cap;
     }
 
-    uint8_t gen = static_cast<uint8_t>((ast.generations[idx] % pf::net::kMaxSlotGeneration) + 1u);
+    const uint8_t gen = static_cast<uint8_t>((ast.generations[idx] % pf::net::kMaxSlotGeneration) + 1u);
     ast.generations[idx] = gen;
 
     SlotCommand cmd{};
@@ -226,6 +280,7 @@ bool PlayfastServer::allocate_slot_internal(uint32_t max_kbps, RelayAllocation &
 
 void PlayfastServer::release_slot_internal(uint32_t worker_index, uint32_t slot_token24)
 {
+    std::lock_guard<std::mutex> lock(slot_cmd_mu_);
     if (worker_index >= workers_.size()) {
         return;
     }
@@ -247,6 +302,7 @@ ServerStatsSnapshot PlayfastServer::snapshot_stats() const
     ServerStatsSnapshot s{};
     s.signaling = signaling_.stats();
     s.signaling_port = signaling_port_;
+    s.http_port = http_server_.bound_port();
     s.key_id_hex = loaded_key_.auth_keys.key_id_hex;
     for (const auto &w : workers_) {
         if (!w) {

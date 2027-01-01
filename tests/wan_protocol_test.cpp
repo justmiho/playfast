@@ -562,7 +562,7 @@ void test_stun_rfc5389_and_ipv4_classification()
     CHECK(is_public_ipv4(0x08080808u));  // 8.8.8.8
     CHECK(is_public_ipv4(0xC6336401u));  // 198.51.100.1
     CHECK(!is_public_ipv4(0x0A5B0001u)); // 10.91.0.1 (SNAT)
-    CHECK(!is_public_ipv4(0xC0A80AF8u)); // 192.168.10.248
+    CHECK(!is_public_ipv4(0xC0A8010Au)); // 192.168.1.10
     CHECK(!is_public_ipv4(0xAC197001u)); // 172.25.112.1
     CHECK(!is_public_ipv4(0x64400001u)); // 100.64.0.1 (CGNAT)
     CHECK(!is_public_ipv4(0x7F000001u)); // 127.0.0.1
@@ -678,7 +678,7 @@ void test_signaling_stun_priority_over_snat_src()
     // 控制端同样经由 SNAT 10.91.0.1:41454 抵达，上报了 STUN 公网地址 + 1 个内网地址。
     const WireEndpoint snat_client_src{0x0A5B0001u, 41454u};
     const WireEndpoint client_stun{0xCB00711Eu, 55000u}; // 203.0.113.30:55000
-    const WireEndpoint client_lan{0xC0A80AF8u, 55000u};  // 192.168.10.248:55000
+    const WireEndpoint client_lan{0xC0A8010Au, 55000u};  // 192.168.1.10:55000
     SignalClientConnectReq creq{"777888999", false, {client_lan, client_stun}};
     const auto cbody = encode_client_connect_req(creq);
     const auto cwire =
@@ -881,7 +881,7 @@ void test_stun_gatherer_and_connector_flow()
 
     // T=+5ms WAN #2 先回包；此时还有未响应的探测，应继续在 60ms 宽限窗口内等待 WAN #1。
     CHECK(mw_stun_fast.receive(buf, sizeof(buf), 500, &from) == static_cast<int>(kStunHeaderSize));
-    const auto mw_r1 = build_mock_stun_response(buf, WireEndpoint{0x3D9D1015u, 47994u}, true); // 61.157.16.21:47994
+    const auto mw_r1 = build_mock_stun_response(buf, WireEndpoint{0xC6336415u, 47994u}, true); // 198.51.100.21:47994
     CHECK(mw_stun_fast.send_to(from, mw_r1.data(), mw_r1.size()));
     {
         const int rn = mw_client_sock.receive(buf, sizeof(buf), 500, &from);
@@ -894,9 +894,9 @@ void test_stun_gatherer_and_connector_flow()
     mw_conn.tick(4035000, mw_client_sock); // +30ms after first reply (< 60ms grace): 仍在等待第二个出口
     CHECK(mw_conn.state() == ClientWanConnector::State::gathering_stun);
 
-    // T=+45ms WAN #1 回包（182.150.55.151:47994），双公网出口均被收录！
+    // T=+45ms WAN #1 回包（203.0.113.51:47994），双公网出口均被收录！
     CHECK(mw_stun_second.receive(buf, sizeof(buf), 500, &from) == static_cast<int>(kStunHeaderSize));
-    const auto mw_r2 = build_mock_stun_response(buf, WireEndpoint{0xB6963797u, 47994u}, true); // 182.150.55.151:47994
+    const auto mw_r2 = build_mock_stun_response(buf, WireEndpoint{0xCB007133u, 47994u}, true); // 203.0.113.51:47994
     CHECK(mw_stun_second.send_to(from, mw_r2.data(), mw_r2.size()));
     {
         const int rn = mw_client_sock.receive(buf, sizeof(buf), 500, &from);
@@ -919,8 +919,8 @@ void test_stun_gatherer_and_connector_flow()
         CHECK(decode_client_connect_req(sbody.data(), sbody.size(), mw_req));
         CHECK(mw_req.client_lan_candidates.size() >= 2);
         if (mw_req.client_lan_candidates.size() >= 2) {
-            CHECK(mw_req.client_lan_candidates[0] == (WireEndpoint{0x3D9D1015u, 47994u}));
-            CHECK(mw_req.client_lan_candidates[1] == (WireEndpoint{0xB6963797u, 47994u}));
+            CHECK(mw_req.client_lan_candidates[0] == (WireEndpoint{0xC6336415u, 47994u}));
+            CHECK(mw_req.client_lan_candidates[1] == (WireEndpoint{0xCB007133u, 47994u}));
         }
     }
 

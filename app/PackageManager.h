@@ -22,6 +22,7 @@ class PackageManager : public QObject {
     Q_PROPERTY(QString aiCoreVersion READ aiCoreVersion NOTIFY stateChanged)
     Q_PROPERTY(QString aiCorePath READ aiCorePath NOTIFY stateChanged)
     Q_PROPERTY(bool aiCoreBusy READ aiCoreBusy NOTIFY stateChanged)
+    Q_PROPERTY(bool aiCoreError READ aiCoreError NOTIFY stateChanged)
     Q_PROPERTY(double aiCoreProgress READ aiCoreProgress NOTIFY stateChanged)
     Q_PROPERTY(QString aiCoreStatus READ aiCoreStatus NOTIFY stateChanged)
 
@@ -29,6 +30,7 @@ class PackageManager : public QObject {
     Q_PROPERTY(QString voicePackVersion READ voicePackVersion NOTIFY stateChanged)
     Q_PROPERTY(QString voicePackPath READ voicePackPath NOTIFY stateChanged)
     Q_PROPERTY(bool voicePackBusy READ voicePackBusy NOTIFY stateChanged)
+    Q_PROPERTY(bool voicePackError READ voicePackError NOTIFY stateChanged)
     Q_PROPERTY(double voicePackProgress READ voicePackProgress NOTIFY stateChanged)
     Q_PROPERTY(QString voicePackStatus READ voicePackStatus NOTIFY stateChanged)
 
@@ -47,6 +49,7 @@ public:
     QString aiCoreVersion() const { return m_aiCore.version; }
     QString aiCorePath() const { return m_aiCore.path; }
     bool aiCoreBusy() const { return m_aiCore.busy; }
+    bool aiCoreError() const { return m_aiCore.error; }
     double aiCoreProgress() const { return m_aiCore.progress; }
     QString aiCoreStatus() const { return m_aiCore.status; }
 
@@ -54,6 +57,7 @@ public:
     QString voicePackVersion() const { return m_voicePack.version; }
     QString voicePackPath() const { return m_voicePack.path; }
     bool voicePackBusy() const { return m_voicePack.busy; }
+    bool voicePackError() const { return m_voicePack.error; }
     double voicePackProgress() const { return m_voicePack.progress; }
     QString voicePackStatus() const { return m_voicePack.status; }
 
@@ -95,6 +99,7 @@ private:
         QString version;
         QString path;
         bool busy = false;
+        bool error = false;
         double progress = 0.0;
         QString status;
         std::shared_ptr<std::atomic<bool>> cancelFlag;

@@ -175,6 +175,12 @@ if(PLAYFAST_BUILD_SERVER)
     target_link_libraries(wan_protocol_test PRIVATE playfast::core playfast_server_lib)
     target_include_directories(wan_protocol_test PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
     add_test(NAME wan_protocol_test COMMAND wan_protocol_test)
+
+    add_executable(server_auth_admin_test server_auth_admin_test.cpp)
+    target_link_libraries(server_auth_admin_test PRIVATE playfast::core playfast::https_client playfast_server_lib)
+    target_include_directories(server_auth_admin_test PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
+    add_test(NAME server_auth_admin_test COMMAND server_auth_admin_test)
+    set_tests_properties(server_auth_admin_test PROPERTIES TIMEOUT 90)
 endif()
 
 # M5 第 2 步：零 IDR 码率自适应控制算法 + 真实 GPU 硬件编码器无 IDR 动态切码率测试。

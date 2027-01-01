@@ -24,10 +24,11 @@ public:
     std::vector<pf::client::AgentProviderChannel> channels;
     QString fastProviderId;
     QString fastModel;
+    QString fastReasoningEffort = QStringLiteral("disabled"); // disabled | default | minimal | low | medium | high | max
     QString slowMode = QStringLiteral("follow_fast"); // follow_fast | custom
     QString slowProviderId;
     QString slowModel;
-    QString slowReasoningEffort = QStringLiteral("low"); // low | medium | high | disabled
+    QString slowReasoningEffort = QStringLiteral("low"); // disabled | default | minimal | low | medium | high | max
     bool playbookEnabled = true;
 
     QString asrMode = QStringLiteral("local"); // local | http
@@ -46,6 +47,7 @@ public:
     bool ttsEnabled = false;
 
     int maxStepsPerTask = 160;
+    int contextMaxTokens = pf::client::kDefaultContextMaxTokens;
     int clickHoverMs = 30;
     int clickHoldMs = 45;
     bool remoteEscStop = false;
@@ -63,7 +65,8 @@ public:
 
     QVariantList channelsForUi() const;
     QString upsertChannel(const QString &id, const QString &name, const QString &dialect, const QString &baseUrl,
-                          const QStringList &models, const QString &plainApiKey, bool clearApiKey, bool enabled = true);
+                          const QStringList &models, const QString &plainApiKey, bool clearApiKey, bool enabled = true,
+                          const QString &thinkingFormat = QString());
     bool removeChannel(const QString &id);
     QByteArray decryptChannelApiKeyUtf8(const QString &channelId) const;
 

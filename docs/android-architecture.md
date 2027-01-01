@@ -152,10 +152,11 @@ playfast/
 
 ## 5. 安全存储、构建与验证准则
 
-1. **凭据加密与证书指纹钉扎**：
-   - 严禁将历史设备的 8 位配对码（`access_code`）或自定义 `server_key` 明文存入磁盘或打印进 Logcat；必须使用 **Android Keystore（AES-256-GCM）** 加密保存。
-   - “我的设备”列表沿用桌面端安全模型（最多 32 台，按最近连接排序）：首次认证成功后记录 `peer_device_id`、`peer_host_name`、`peer_platform` 与 64 位 `peer_cert_fingerprint`，后续重连强制传入 `cert_fingerprint` 校验防 MITM；若返回 `PF_ERR_AUTH` 立即弹窗要求重输配对码，禁止自动重试。
-   - 完整兼容编译期 `-DPF_DEFAULT_SERVER_ADDRESS` 与 `-DPF_DEFAULT_SERVER_KEY` 内置默认中继服务器注入，且不在设置页暴露内置密钥。
+1. **账密会话加密、裸 IP TLS 1.3 公钥钉扎与同号零知识免密直控**：
+   - 客户端已淘汰手工 `server.key`（`pfk_...`）输入，改为填写自建服务器地址（或粘贴后台带指纹邀请接入串 `host:36881#fp=<16hex>&inv=<code>`）进行 **账号登录 / 注册**。
+   - 严禁将历史设备的 8 位配对码（`access_code`）、账号会话凭据（`session_token` / `signal_token`）或本地派生的零知识密钥（`account_e2ee_key_hex`）明文存入磁盘或打印进 Logcat；全部使用 **Android Keystore（AES-256-GCM）** 加密保存。
+   - **裸 IP 防中间人（SSH 式 TOFU + 指纹变更硬阻断）**：`core/src/net/server_https_client` 在发送任何 HTTP 凭据字节前提取 TLS 1.3 证书 64 位 SPKI SHA-256 指纹；首次裸 IP 连接自动钉扎（或按接入串 `#fp=` 首包校验），后续指纹一旦变化立即硬阻断并展示安全告警横幅，需用户显式点击「确认是管理员更换证书，信任并继续」方可更新钉扎。
+   - **同服同号免密直控 vs 同服异号配对隔离**：登录账号后后台协程通过 `GET /api/v1/devices/mine` 长轮询实时发现同账号新绑定及冷启动上线主机，并在本地用 `account_e2ee_key` 解封出 32 位专属 `owner_secret`（`pfo_...`），在「我的设备」展示在线状态圆点并支持一键免配对端到端加密直控；同服异号仍须提供 9 位控制码 + 8 位配对码完成 SPAKE2 校验。编译期仅保留可选默认服务器地址 `-DPF_DEFAULT_SERVER_ADDRESS`。
    - **正式签名与更新安全门禁**：正式 Release Keystore 保存于独立私有仓库（本地 `.signing/`，主仓库 `.gitignore` 严格排除）；`packaging/android/release_android.ps1` 通过 `apksigner` 强校验并在 `-Publish` / `-RequireReleaseSigning` 下拦截 Debug 签名。端内更新仅从统一 `manifest.json` 的 `packages["android-arm64"]` 读取元数据，流式下载强制校验 64 位 SHA-256，校验失败或取消立即删除 `.part` 临时文件，再通过 `FileProvider` 调起系统安装器。
 2. **双端联合回归要求**：
    - 凡涉及 `core/` 公共层（`core.h`、`decoder.h`、`stream_client.cpp`、`core/src/net/*`、`core/CMakeLists.txt`）、`core/src/client/` 共享控制端逻辑或跨端 UI/设置的改动，提交前**必须运行 `.\build\check-all.ps1`**（串联 Windows `build\check-win.ps1 -Variant ai` 含 `client_common_test` / `home_page_test` 与 Android `:app:testDebugUnitTest` 含宿主机 JNI + `UiParityContractTest` 双向契约校验）；涉及视频/音频/JNI 改动时，还需额外验证 Android NDK `arm64-v8a` 构建与真机/模拟器连通测试。
@@ -207,6 +208,8 @@ playfast/
 | `supportsLocalAiPackages` | `true` | `false` | 控制被控端本机 AI Core / 离线语音包下载器 |
 | `supportsWindowsService` | `true` | `false` | 控制「系统服务」Tab（`PlayfastService` / UIPI） |
 | `supportsSystemKeyGrab` | `true` | `false` | 控制 `Win / Alt+Tab / Alt+F4` 系统键锁定开关与快捷键 |
+| `supportsLocalPlaybookFile` | `true` | `false` | 控制桌面设置页直接用系统编辑器打开本机 `agent_playbook.json` 记忆文件 |
+| `supportsDesktopFileDrop` | `true` | `false` | 控制桌面端 PNG 剪贴板双向同步、OLE 延迟渲染 `Ctrl+C/V` 传文件与窗口拖拽传文件 |
 
 ### 7.3 桌面端 ↔ Android 全量 UI 功能核对表
 
@@ -216,11 +219,11 @@ playfast/
 |---|---|---|
 | 首页 — 本机被控卡片 | `HomePage.qml` | 由 `supportsHostRole=false` 隐藏 |
 | 首页 — 远控伙伴设备（控制码/IP直连/配对码显隐） | `HomePage.qml` | 已对齐（统一术语与视觉） |
-| 首页 — 我的设备（平台图标/上次连接/改码/本地加密远程解锁密码/删除二次确认） | `HomePage.qml` | 已对齐（含 Keystore 加密远程解锁弹窗与 `PlatformGlyphIcon`） |
+| 首页 — 我的设备（同账号实时在线圆点与一键免密直控/异号历史设备/本地加密远程解锁密码/解绑与删除二次确认） | `HomePage.qml` | 已对齐（含长轮询实时上线感知、`pfo_...` 免配对直控、Keystore 加密远程解锁弹窗与 `PlatformGlyphIcon`） |
 | 设置 — `显示`（跟随系统 / 浅色 / 深色 + 预览卡 + 默认远程分辨率模式 + 默认码率 ABR/固定/滑块） | `SettingsPage.qml` | 已对齐（全屏自适应多 Tab 设置页） |
 | 设置 — `控制`（默认触控模式/默认静音/手势说明） | `SettingsPage.qml` | 按 `isTouchDevice=true` 适配 |
-| 设置 — `网络`（中继地址/KEY 眼睛切换/清空保存/强制中继） | `SettingsPage.qml` | 已对齐 |
-| 设置 — `AI 助手`（多渠道模型池/拉取 `/models`/快慢异构双脑与思考档位/持久经验手册开关与清空/ASR/截图质量/叠加开关/桌面全局 AI 悬浮条本机↔远端自动切换） | `AgentSettingsPanel.qml` | 已对齐（Keystore 按渠道加密密钥，隐藏 `supportsLocalAiPackages` 与桌面本机悬浮条/全局热键 `Ctrl+Alt+Space`） |
+| 设置 — `网络`（服务器账号登录与注册切换/带指纹邀请接入串自动解析/已登录卡片与在线设备计数/TLS 指纹变更硬阻断与信任恢复横幅/退出登录/强制 4B 中继开关） | `SettingsPage.qml` | 已对齐（共用 `core/src/net/server_account_client` 与 `core/src/client/server_auth_core`） |
+| 设置 — `AI 助手`（多渠道模型池/拉取 `/models`/快慢异构双脑与思考档位/上下文窗口上限（默认 128K，支持 64K/128K/200K/256K 快捷档与 16–1024K 自定义）/持久经验手册开关与清空及桌面 `打开记忆文件`/ASR/截图质量/叠加开关/桌面全局 AI 悬浮条常驻置顶与被远控强制禁唤起） | `AgentSettingsPanel.qml` | 已对齐（Keystore 按渠道加密密钥，隐藏 `supportsLocalAiPackages`、`supportsLocalPlaybookFile` 与桌面本机悬浮条/全局热键 `Ctrl+Alt+Space`） |
 | 设置 — `系统服务` | `SettingsPage.qml` | 由 `supportsWindowsService=false` 隐藏 |
 | 设置 — `关于`（图标字标/版本/手动检查更新/多源切换/硬解组件/安全传输/开源许可） | `SettingsPage.qml` | 已对齐（`AppUpdateManager.kt` + `FileProvider` SHA-256 校验安装） |
 | 会话 — 延迟三色圆点（`<30ms`/`<80ms`/`>=80ms`） | `RemoteToolbar.qml` | 已对齐 |
@@ -229,6 +232,8 @@ playfast/
 | 会话 — 连接方式热切（`P2P直连` ↔ `强制中继` / `切回直连`） | `RemoteToolbar.qml` | 已对齐（含 `PF_ERR_BUSY` 重试切换） |
 | 会话 — 多屏切换（含 `主屏` 标记）& 硬解格式切换 | `RemoteToolbar.qml` | 已对齐 |
 | 会话 — `1:1` 像素缩放切换 | `RemoteToolbar.qml` | 已对齐 |
+| 会话 — 被控端 100% 纯黑隐私屏（`WDA_EXCLUDEFROMCAPTURE` 零采集污染 + 断连/3s 心跳/被控端 `Ctrl+Alt+P` 物理逃生） | `RemoteToolbar.qml` | 已对齐（悬浮菜单顶栏图标、快捷芯片与顶部状态标记） |
+| 会话 — 剪贴板 PNG 图片双向同步、`Ctrl+C/V` 虚拟文件延迟拉取与窗口拖拽传文件（QUIC 独立单向流零阻塞） | `RemoteToolbar.qml` / `Main.qml` | 由 `supportsDesktopFileDrop=false` 标记为桌面端专有（Android 端保留防回声文本剪贴板推拉） |
 | 会话 — 断开连接二次确认弹窗 | `CloseRemoteDialog.qml` | 已对齐（右上角 `✕` 与系统返回键均触发） |
 | AI — 悬浮球/胶囊、快慢脑切换、经验自学习一键撤销轻提示、任务历史与会话内模型设置 | `AgentFloatingWindow.qml` | 已对齐（零常驻遮挡 + C3 灵动毛玻璃 + AI 球长按说话/短按单行胶囊 + 经验撤销胶囊 + 底部点击穿透羽化字幕） |
 | 会话 — 悬浮圆角毛玻璃菜单（C3 原地舒展 + C1 `2×4` 网格） | `RemoteToolbar.qml` | 已对齐（顶部无框状态自动淡出、按需悬浮键盘修饰条、零遮挡任务栏与窗口控制区） |

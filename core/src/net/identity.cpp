@@ -5,6 +5,7 @@
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -440,10 +441,12 @@ bool write_file_atomic(const std::filesystem::path &path, std::string_view conte
     return true;
 }
 
-bool parse_identity_conf(const std::string &text, std::string &device_id, std::string &access_code)
+bool parse_identity_conf(const std::string &text, std::string &device_id, std::string &access_code,
+                         std::string &owner_secret)
 {
     device_id.clear();
     access_code.clear();
+    owner_secret.clear();
     std::istringstream ss(text);
     std::string line;
     while (std::getline(ss, line)) {
@@ -461,18 +464,24 @@ bool parse_identity_conf(const std::string &text, std::string &device_id, std::s
             device_id = val;
         } else if (key == "access_code") {
             access_code = val;
+        } else if (key == "owner_secret") {
+            owner_secret = val;
         }
     }
     return is_valid_device_id(device_id) && is_valid_access_code(access_code);
 }
 
-std::string serialize_identity_conf(const std::string &device_id, const std::string &access_code)
+std::string serialize_identity_conf(const std::string &device_id, const std::string &access_code,
+                                    const std::string &owner_secret)
 {
     std::string out;
     out += "# playfast host identity (auto-generated, edit via playfast UI or API)\n";
     out += "version=1\n";
     out += "device_id=" + device_id + "\n";
     out += "access_code=" + access_code + "\n";
+    if (!owner_secret.empty()) {
+        out += "owner_secret=" + owner_secret + "\n";
+    }
     return out;
 }
 
@@ -518,6 +527,26 @@ bool is_valid_access_code(std::string_view code)
         }
     }
     return true;
+}
+
+bool is_valid_owner_secret(std::string_view secret)
+{
+    if (!secret.starts_with("pfo_") || secret.size() != kOwnerSecretLength) {
+        return false;
+    }
+    for (size_t i = 4; i < secret.size(); ++i) {
+        const char c = secret[i];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_pairing_or_owner_secret(std::string_view code)
+{
+    return is_valid_access_code(code) || is_valid_owner_secret(code);
 }
 
 bool is_valid_cert_fingerprint(std::string_view fingerprint)
@@ -646,6 +675,32 @@ std::string generate_random_access_code()
     return code;
 }
 
+std::string generate_random_owner_secret()
+{
+    static constexpr char kAlpha[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    constexpr size_t kAlphaLen = sizeof(kAlpha) - 1; // 62
+    constexpr uint8_t kLimit = 248;                  // floor(256 / 62) * 62
+    std::string out = "pfo_";
+    out.reserve(kOwnerSecretLength);
+    uint8_t pool[64]{};
+    while (out.size() < kOwnerSecretLength) {
+        if (RAND_bytes(pool, sizeof(pool)) != 1) {
+            for (size_t i = 0; i < sizeof(pool); ++i) {
+                pool[i] = static_cast<uint8_t>((out.size() + i) * 41u + 17u);
+            }
+        }
+        for (uint8_t b : pool) {
+            if (b < kLimit) {
+                out.push_back(kAlpha[b % kAlphaLen]);
+                if (out.size() == kOwnerSecretLength) {
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
 bool generate_ephemeral_identity(HostIdentity &out, std::string &error)
 {
     out = {};
@@ -659,6 +714,7 @@ bool generate_ephemeral_identity(HostIdentity &out, std::string &error)
     }
     out.device_id = format_decimal_id(rand_seed, kDefaultDeviceIdDigits);
     out.access_code = generate_random_access_code();
+    out.owner_secret = generate_random_owner_secret();
     return true;
 }
 
@@ -695,14 +751,24 @@ bool load_or_create_host_identity(const std::string &dir, HostIdentity &out, std
     // 1. 加载或生成设备 ID + 校验码（若本地留存旧版不足 9 位的 ID，自动升级为 9 位并保留原有效配对码）。
     std::string conf_text;
     if (read_file_to_string(conf_path, conf_text)
-        && parse_identity_conf(conf_text, out.device_id, out.access_code)) {
-        // 已持久化，原样沿用。
+        && parse_identity_conf(conf_text, out.device_id, out.access_code, out.owner_secret)) {
+        // 已持久化，原样沿用；若旧版 identity.conf 尚无 owner_secret 则平滑补齐并原子落盘。
+        if (!is_valid_owner_secret(out.owner_secret)) {
+            out.owner_secret = generate_random_owner_secret();
+            const std::string serialized = serialize_identity_conf(out.device_id, out.access_code, out.owner_secret);
+            if (!write_file_atomic(conf_path, serialized, true, error)) {
+                return false;
+            }
+        }
     } else {
         out.device_id = derive_machine_device_id(kDefaultDeviceIdDigits);
         if (!is_valid_access_code(out.access_code)) {
             out.access_code = generate_random_access_code();
         }
-        const std::string serialized = serialize_identity_conf(out.device_id, out.access_code);
+        if (!is_valid_owner_secret(out.owner_secret)) {
+            out.owner_secret = generate_random_owner_secret();
+        }
+        const std::string serialized = serialize_identity_conf(out.device_id, out.access_code, out.owner_secret);
         if (!write_file_atomic(conf_path, serialized, true, error)) {
             return false;
         }
@@ -767,11 +833,71 @@ bool update_host_identity(const std::string &dir, const std::string *new_device_
 
     if (changed) {
         const std::filesystem::path conf_path = utf8_to_path(resolved_dir) / "identity.conf";
-        const std::string serialized = serialize_identity_conf(out.device_id, out.access_code);
+        const std::string serialized = serialize_identity_conf(out.device_id, out.access_code, out.owner_secret);
         if (!write_file_atomic(conf_path, serialized, true, error)) {
             return false;
         }
     }
+    return true;
+}
+
+bool build_host_enrollment_proof(const HostIdentity &id, std::string_view canonical_username, uint64_t timestamp_ms,
+                                 std::string &out_pubkey_hex, std::string &out_sig_hex, std::string &error)
+{
+    if (id.cert_pem.empty() || id.key_pem.empty() || !is_valid_device_id(id.device_id)
+        || !is_valid_cert_fingerprint(id.cert_fingerprint)) {
+        error = "incomplete host identity for enrollment proof";
+        return false;
+    }
+    UniqueBio cbio(BIO_new_mem_buf(id.cert_pem.data(), static_cast<int>(id.cert_pem.size())));
+    UniqueX509 cert(cbio ? PEM_read_bio_X509(cbio.get(), nullptr, nullptr, nullptr) : nullptr);
+    UniquePkey pub(cert ? X509_get_pubkey(cert.get()) : nullptr);
+    uint8_t pub_raw[65]{};
+    size_t pub_len = 0;
+    if (!pub
+        || EVP_PKEY_get_octet_string_param(pub.get(), OSSL_PKEY_PARAM_PUB_KEY, pub_raw, sizeof(pub_raw), &pub_len) != 1
+        || pub_len != sizeof(pub_raw) || pub_raw[0] != 0x04) {
+        error = "failed to extract uncompressed P-256 public key";
+        return false;
+    }
+
+    UniqueBio kbio(BIO_new_mem_buf(id.key_pem.data(), static_cast<int>(id.key_pem.size())));
+    UniquePkey priv(kbio ? PEM_read_bio_PrivateKey(kbio.get(), nullptr, nullptr, nullptr) : nullptr);
+    if (!priv) {
+        error = "failed to load host private key";
+        return false;
+    }
+
+    const std::string fp_lower = normalize_fingerprint(id.cert_fingerprint);
+    std::string tbs = "PF-DEV-ENROLL-v1|";
+    tbs += canonical_username;
+    tbs += '|';
+    tbs += id.device_id;
+    tbs += '|';
+    tbs += fp_lower;
+    tbs += '|';
+    tbs += std::to_string(timestamp_ms);
+
+    struct MdDeleter {
+        void operator()(EVP_MD_CTX *p) const { EVP_MD_CTX_free(p); }
+    };
+    std::unique_ptr<EVP_MD_CTX, MdDeleter> mctx(EVP_MD_CTX_new());
+    size_t sig_len = 0;
+    if (!mctx || EVP_DigestSignInit(mctx.get(), nullptr, EVP_sha256(), nullptr, priv.get()) != 1
+        || EVP_DigestSign(mctx.get(), nullptr, &sig_len, reinterpret_cast<const uint8_t *>(tbs.data()), tbs.size()) != 1
+        || sig_len == 0 || sig_len > 128) {
+        error = "EVP_DigestSignInit failed";
+        return false;
+    }
+    std::vector<uint8_t> sig(sig_len);
+    if (EVP_DigestSign(mctx.get(), sig.data(), &sig_len, reinterpret_cast<const uint8_t *>(tbs.data()), tbs.size())
+        != 1) {
+        error = "EVP_DigestSign failed";
+        return false;
+    }
+    sig.resize(sig_len);
+    out_pubkey_hex = bytes_to_hex_lower(pub_raw, sizeof(pub_raw));
+    out_sig_hex = bytes_to_hex_lower(sig.data(), sig.size());
     return true;
 }
 

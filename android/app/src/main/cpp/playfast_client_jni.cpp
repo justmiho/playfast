@@ -9,6 +9,7 @@
 //     NEVER NewStringUTF / GetStringUTFChars, so 4-byte UTF-8 emojis (U+1F399 etc.) never abort CheckJNI.
 
 #include "playfast/client_common.h"
+#include "client/json_lite.h"
 
 #include <jni.h>
 
@@ -65,14 +66,14 @@ jobjectArray make_bytes_pair(JNIEnv *env, const std::string &first, const std::s
         return nullptr;
     }
     jbyteArray a = string_to_bytes(env, first);
+    if (a == nullptr) {
+        env->DeleteLocalRef(arr);
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
     jbyteArray b = string_to_bytes(env, second);
-    if (a == nullptr || b == nullptr) {
-        if (a != nullptr) {
-            env->DeleteLocalRef(a);
-        }
-        if (b != nullptr) {
-            env->DeleteLocalRef(b);
-        }
+    if (b == nullptr) {
+        env->DeleteLocalRef(a);
         env->DeleteLocalRef(arr);
         env->DeleteLocalRef(cls);
         return nullptr;
@@ -396,6 +397,13 @@ Java_com_playfast_android_nativebridge_PlayfastClientNative_shouldSweepCachedApk
 // ---------------------------------------------------------------------------
 // Item 1: Agent Settings & Protocol Reducer
 // ---------------------------------------------------------------------------
+JNIEXPORT jint JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_clampContextMaxTokens(
+    JNIEnv *, jclass, jint tokens)
+{
+    return static_cast<jint>(clamp_context_max_tokens(static_cast<int>(tokens)));
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_playfast_android_nativebridge_PlayfastClientNative_cleanAsciiField(
     JNIEnv *env, jclass, jbyteArray raw)
@@ -414,10 +422,34 @@ Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizeDialect(
 }
 
 JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizeThinkingFormat(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, normalize_thinking_format(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizeFastReasoningEffort(
+    JNIEnv *env, jclass, jbyteArray raw)
+{
+    return string_to_bytes(env, normalize_fast_reasoning_effort(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jbyteArray JNICALL
 Java_com_playfast_android_nativebridge_PlayfastClientNative_normalizeSlowReasoningEffort(
     JNIEnv *env, jclass, jbyteArray raw)
 {
     return string_to_bytes(env, normalize_slow_reasoning_effort(bytes_to_string(env, raw)));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_inferModelThinkingProfileJson(
+    JNIEnv *env, jclass, jbyteArray model, jbyteArray dialect, jbyteArray thinking_format, jbyteArray base_url)
+{
+    return string_to_bytes(env, infer_model_thinking_profile_json(bytes_to_string(env, model),
+                                                                  bytes_to_string(env, dialect),
+                                                                  bytes_to_string(env, thinking_format),
+                                                                  bytes_to_string(env, base_url)));
 }
 
 JNIEXPORT jbyteArray JNICALL
@@ -474,52 +506,37 @@ Java_com_playfast_android_nativebridge_PlayfastClientNative_selectDialectPresets
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_playfast_android_nativebridge_PlayfastClientNative_buildRemoteConfigPayloadJson(
-    JNIEnv *env, jclass, jbyteArray dialect, jbyteArray url, jbyteArray model, jbyteArray plain_api_key,
-    jbyteArray asr_mode, jbyteArray asr_profile, jbyteArray asr_endpoint, jbyteArray asr_model,
-    jbyteArray plain_asr_api_key, jint capture_max_edge, jint capture_jpeg_quality, jbyteArray device_target,
-    jbyteArray display_target, jboolean virtual_cursor, jboolean route_replies_to_captions, jboolean tts_enabled,
-    jint max_steps_per_task, jint click_hover_ms, jint click_hold_ms, jboolean remote_esc_stop,
-    jboolean include_secrets)
+Java_com_playfast_android_nativebridge_PlayfastClientNative_snapEffortToProfile(
+    JNIEnv *env, jclass, jbyteArray effort, jboolean supports_thinking, jbyteArray min_enabled_effort,
+    jbyteArray supported_efforts_json, jboolean is_slow_slot)
 {
-    AgentSettingsData cfg;
-    cfg.dialect = bytes_to_string(env, dialect);
-    cfg.url = bytes_to_string(env, url);
-    cfg.model = bytes_to_string(env, model);
-    cfg.asr_mode = bytes_to_string(env, asr_mode);
-    cfg.asr_profile = bytes_to_string(env, asr_profile);
-    cfg.asr_endpoint = bytes_to_string(env, asr_endpoint);
-    cfg.asr_model = bytes_to_string(env, asr_model);
-    cfg.capture_max_edge = static_cast<int>(capture_max_edge);
-    cfg.capture_jpeg_quality = static_cast<int>(capture_jpeg_quality);
-    cfg.device_target = bytes_to_string(env, device_target);
-    cfg.display_target = bytes_to_string(env, display_target);
-    cfg.virtual_cursor = (virtual_cursor == JNI_TRUE);
-    cfg.route_replies_to_captions = (route_replies_to_captions == JNI_TRUE);
-    cfg.tts_enabled = (tts_enabled == JNI_TRUE);
-    cfg.max_steps_per_task = static_cast<int>(max_steps_per_task);
-    cfg.click_hover_ms = static_cast<int>(click_hover_ms);
-    cfg.click_hold_ms = static_cast<int>(click_hold_ms);
-    cfg.remote_esc_stop = (remote_esc_stop == JNI_TRUE);
-
-    std::string api_key = bytes_to_string(env, plain_api_key);
-    std::string asr_key = bytes_to_string(env, plain_asr_api_key);
-    std::string json = build_remote_config_payload_json(cfg, api_key, asr_key, include_secrets == JNI_TRUE);
-    secure_wipe(api_key);
-    secure_wipe(asr_key);
-    return string_to_bytes_wiped(env, json);
+    AgentModelThinkingProfile prof;
+    prof.supports_thinking = (supports_thinking == JNI_TRUE);
+    prof.min_enabled_effort = bytes_to_string(env, min_enabled_effort);
+    if (prof.min_enabled_effort.empty()) {
+        prof.min_enabled_effort = "low";
+    }
+    if (auto parsed = pf::json::parse(bytes_to_string(env, supported_efforts_json)); parsed && parsed->is_array()) {
+        for (const auto &el : parsed->as_array()) {
+            if (el.is_string()) {
+                prof.supported_efforts.push_back(el.as_string());
+            }
+        }
+    }
+    std::string snapped = snap_effort_to_profile(bytes_to_string(env, effort), prof, is_slow_slot == JNI_TRUE);
+    return string_to_bytes(env, snapped);
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_playfast_android_nativebridge_PlayfastClientNative_buildRemoteConfigPayloadV2Json(
+Java_com_playfast_android_nativebridge_PlayfastClientNative_buildRemoteConfigPayloadV4Json(
     JNIEnv *env, jclass, jbyteArray dialect, jbyteArray url, jbyteArray model, jbyteArray channels_json,
-    jbyteArray fast_provider_id, jbyteArray fast_model, jbyteArray slow_mode, jbyteArray slow_provider_id,
-    jbyteArray slow_model, jbyteArray slow_reasoning_effort, jboolean playbook_enabled,
+    jbyteArray fast_provider_id, jbyteArray fast_model, jbyteArray fast_reasoning_effort, jbyteArray slow_mode,
+    jbyteArray slow_provider_id, jbyteArray slow_model, jbyteArray slow_reasoning_effort, jboolean playbook_enabled,
     jbyteArray plain_fast_api_key, jbyteArray plain_slow_api_key, jbyteArray asr_mode, jbyteArray asr_profile,
     jbyteArray asr_endpoint, jbyteArray asr_model, jbyteArray plain_asr_api_key, jint capture_max_edge,
     jint capture_jpeg_quality, jbyteArray device_target, jbyteArray display_target, jboolean virtual_cursor,
-    jboolean route_replies_to_captions, jboolean tts_enabled, jint max_steps_per_task, jint click_hover_ms,
-    jint click_hold_ms, jboolean remote_esc_stop, jboolean include_secrets)
+    jboolean route_replies_to_captions, jboolean tts_enabled, jint max_steps_per_task, jint context_max_tokens,
+    jint click_hover_ms, jint click_hold_ms, jboolean remote_esc_stop, jboolean include_secrets)
 {
     AgentSettingsData cfg;
     cfg.dialect = bytes_to_string(env, dialect);
@@ -528,6 +545,7 @@ Java_com_playfast_android_nativebridge_PlayfastClientNative_buildRemoteConfigPay
     cfg.channels = agent_channels_from_json(bytes_to_string(env, channels_json));
     cfg.fast_provider_id = bytes_to_string(env, fast_provider_id);
     cfg.fast_model = bytes_to_string(env, fast_model);
+    cfg.fast_reasoning_effort = bytes_to_string(env, fast_reasoning_effort);
     cfg.slow_mode = bytes_to_string(env, slow_mode);
     cfg.slow_provider_id = bytes_to_string(env, slow_provider_id);
     cfg.slow_model = bytes_to_string(env, slow_model);
@@ -545,6 +563,7 @@ Java_com_playfast_android_nativebridge_PlayfastClientNative_buildRemoteConfigPay
     cfg.route_replies_to_captions = (route_replies_to_captions == JNI_TRUE);
     cfg.tts_enabled = (tts_enabled == JNI_TRUE);
     cfg.max_steps_per_task = static_cast<int>(max_steps_per_task);
+    cfg.context_max_tokens = static_cast<int>(context_max_tokens);
     cfg.click_hover_ms = static_cast<int>(click_hover_ms);
     cfg.click_hold_ms = static_cast<int>(click_hold_ms);
     cfg.remote_esc_stop = (remote_esc_stop == JNI_TRUE);
@@ -958,6 +977,128 @@ Java_com_playfast_android_nativebridge_PlayfastClientNative_classifySessionFailu
     ctx.switching_to_relay = (switching_to_relay == JNI_TRUE);
     const pf::client::SessionFailureInfo info = pf::client::classify_session_failure(ctx);
     return string_to_bytes(env, pf::client::dump_session_failure_json(info));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_deviceMatchesQuery(
+    JNIEnv *env, jclass, jbyteArray device_id, jbyteArray host_name, jbyteArray query)
+{
+    return pf::client::device_matches_query(
+               bytes_to_string(env, device_id),
+               bytes_to_string(env, host_name),
+               bytes_to_string(env, query))
+        ? JNI_TRUE
+        : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_formatInputBlockMessage(
+    JNIEnv *env, jclass, jboolean blocked, jint reason, jint remaining_ms)
+{
+    const uint32_t r = reason > 0 ? static_cast<uint32_t>(reason) : 0u;
+    const uint32_t rem = remaining_ms > 0 ? static_cast<uint32_t>(remaining_ms) : 0u;
+    return string_to_bytes(env, pf::client::format_input_block_message(blocked == JNI_TRUE, r, rem));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_computeRelayStatus(
+    JNIEnv *env, jclass, jboolean has_server_config, jboolean signaling_online, jboolean timed_out)
+{
+    return string_to_bytes(
+        env,
+        pf::client::compute_relay_status(
+            has_server_config == JNI_TRUE,
+            signaling_online == JNI_TRUE,
+            timed_out == JNI_TRUE));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_computeConnectionStage(
+    JNIEnv *env, jclass, jboolean has_active_session, jboolean authenticated, jboolean frame_ready)
+{
+    return string_to_bytes(
+        env,
+        pf::client::compute_connection_stage(
+            has_active_session == JNI_TRUE,
+            authenticated == JNI_TRUE,
+            frame_ready == JNI_TRUE));
+}
+
+// ===========================================================================
+// Item 6: Server account login/register input validation & invite bundle parser
+// ===========================================================================
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_parseServerBundleInputJson(
+    JNIEnv *env, jclass, jbyteArray raw_input, jint default_port)
+{
+    std::string raw = bytes_to_string(env, raw_input);
+    const uint16_t def_port = (default_port > 0 && default_port <= 65535)
+        ? static_cast<uint16_t>(default_port)
+        : static_cast<uint16_t>(443);
+    const pf::client::ParsedServerBundle parsed = pf::client::parse_server_bundle_input(raw, def_port);
+    secure_wipe(raw);
+    std::string json = pf::client::dump_parsed_server_bundle_json(parsed);
+    return string_to_bytes_wiped(env, json);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_validateAccountEmail(
+    JNIEnv *env, jclass, jbyteArray raw_email)
+{
+    const std::string raw = bytes_to_string(env, raw_email);
+    std::string canonical;
+    if (!pf::client::is_valid_account_email_input(raw, canonical)) {
+        return string_to_bytes(env, {});
+    }
+    return string_to_bytes(env, canonical);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_validateAccountUsername(
+    JNIEnv *env, jclass, jbyteArray raw_username)
+{
+    const std::string raw = bytes_to_string(env, raw_username);
+    std::string canonical;
+    if (!pf::client::is_valid_account_username_input(raw, canonical)) {
+        return string_to_bytes(env, {});
+    }
+    return string_to_bytes(env, canonical);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_isValidAccountPassword(
+    JNIEnv *env, jclass, jbyteArray raw_password)
+{
+    std::string pwd = bytes_to_string(env, raw_password);
+    const bool ok = pf::client::is_valid_account_password_input(pwd);
+    secure_wipe(pwd);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_validateEmailVerificationCode(
+    JNIEnv *env, jclass, jbyteArray raw_code)
+{
+    const std::string raw = bytes_to_string(env, raw_code);
+    std::string code6;
+    if (!pf::client::is_valid_email_verification_code_input(raw, code6)) {
+        return string_to_bytes(env, {});
+    }
+    return string_to_bytes(env, code6);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastClientNative_buildServerWebPortalUrl(
+    JNIEnv *env, jclass, jbyteArray raw_input, jint default_port)
+{
+    std::string raw = bytes_to_string(env, raw_input);
+    const uint16_t def_port = (default_port > 0 && default_port <= 65535)
+        ? static_cast<uint16_t>(default_port)
+        : static_cast<uint16_t>(443);
+    std::string url = pf::client::build_server_web_portal_url(raw, def_port);
+    secure_wipe(raw);
+    return string_to_bytes(env, url);
 }
 
 } // extern "C"

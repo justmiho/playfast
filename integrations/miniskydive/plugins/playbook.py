@@ -345,7 +345,17 @@ class PlaybookStore:
         self.max_entries = max(32, int(max_entries))
         self.entries: list[PlaybookEntry] = []
         self._loaded = False
+        self._loaded_mtime_ns: int | None = None
+        self._loaded_size: int | None = None
+        self._external_parse_error = False
         self._consolidate_lock: asyncio.Lock | None = None
+
+    def _stat_signature(self) -> tuple[int, int] | None:
+        try:
+            st = self.path.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
 
     def get_consolidate_lock(self) -> asyncio.Lock:
         if self._consolidate_lock is None:
@@ -354,22 +364,41 @@ class PlaybookStore:
 
     def ensure_loaded(self, *, now: float | None = None) -> None:
         if self._loaded:
+            cur_sig = self._stat_signature()
+            prev_sig = (
+                (self._loaded_mtime_ns, self._loaded_size)
+                if (self._loaded_mtime_ns is not None and self._loaded_size is not None)
+                else None
+            )
+            if cur_sig != prev_sig:
+                self.reload(now=now)
             return
         self._loaded = True
         self.reload(now=now)
 
     def reload(self, *, now: float | None = None) -> None:
         self._loaded = True
-        self.entries.clear()
+        sig = self._stat_signature()
         if not self.path.is_file():
+            self.entries.clear()
+            self._loaded_mtime_ns = None
+            self._loaded_size = None
+            self._external_parse_error = False
             return
+        if sig is not None:
+            self._loaded_mtime_ns, self._loaded_size = sig
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except Exception:
+            # Preserve in-memory entries and suppress auto-overwrite while user is mid-edit with invalid JSON.
+            self._external_parse_error = True
             return
         items = raw.get("entries") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
         if not isinstance(items, list):
+            self._external_parse_error = True
             return
+        self._external_parse_error = False
+        self.entries.clear()
         seen_ids: set[str] = set()
         for item in items:
             try:
@@ -382,7 +411,9 @@ class PlaybookStore:
         if self.prune_expired_and_cap(now=now):
             self.save()
 
-    def save(self) -> None:
+    def save(self, *, force: bool = False) -> None:
+        if self._external_parse_error and not force:
+            return
         tmp_path: str | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -405,6 +436,10 @@ class PlaybookStore:
                 tf.flush()
             os.replace(tmp_path, self.path)
             tmp_path = None
+            sig = self._stat_signature()
+            if sig is not None:
+                self._loaded_mtime_ns, self._loaded_size = sig
+            self._external_parse_error = False
         except Exception as exc:
             print(f"[Playbook] WARNING: failed to save {self.path}: {exc}", file=sys.stderr, flush=True)
         finally:
@@ -438,7 +473,8 @@ class PlaybookStore:
         self.ensure_loaded()
         removed = len(self.entries)
         self.entries.clear()
-        self.save()
+        self._external_parse_error = False
+        self.save(force=True)
         return removed
 
     def remove_by_id(self, entry_id: str) -> bool:
@@ -1644,7 +1680,11 @@ class PlaybookPlugin(BridgePlugin):
 
                         status_low = str(result.get("status") or "").strip().lower()
                         task_succeeded = (not was_cancelled) and (status_low == "completed")
-                        task_aborted_or_paused = was_cancelled or status_low in (
+                        goal_round_relay = (
+                            status_low == "max_steps"
+                            and str(getattr(b, "goal_state", "") or "").strip().lower() == "running"
+                        )
+                        task_aborted_or_paused = was_cancelled or goal_round_relay or status_low in (
                             "",
                             "stopped",
                             "cancelled",

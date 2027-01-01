@@ -1,12 +1,21 @@
 package com.playfast.android.data
 
 import android.content.Context
+import com.playfast.android.nativebridge.ParsedServerBundle
 import com.playfast.android.nativebridge.PlayfastClientNative
 
 data class ServerPreferences(
     val serverMode: Boolean = true,
-    val customServerAddress: String = "",
-    val encryptedCustomServerKey: String = "",
+    val serverHost: String = "",
+    val httpsPort: Int = 443,
+    val udpPort: Int = 36881,
+    val httpsAddress: String = "",
+    val udpServerAddress: String = "",
+    val accountUsername: String = "",
+    val accountRole: String = "",
+    val encryptedSessionToken: String = "",
+    val encryptedSignalToken: String = "",
+    val encryptedAccountE2eeKeyHex: String = "",
     val forceRelay: Boolean = false,
     val defaultTouchpadMode: Boolean = true,
     val defaultMuted: Boolean = false,
@@ -17,34 +26,38 @@ data class ServerPreferences(
     val updateSourceId: String = "github", // github | ghfast | ghproxy | custom
     val customUpdateUrl: String = "",
 ) {
-    val hasCustomServer: Boolean get() = customServerAddress.isNotBlank() && encryptedCustomServerKey.isNotEmpty()
+    val isAccountLoggedIn: Boolean
+        get() = serverHost.isNotBlank() &&
+            udpServerAddress.isNotBlank() &&
+            accountUsername.isNotBlank() &&
+            encryptedSessionToken.isNotEmpty() &&
+            encryptedSignalToken.isNotEmpty()
+
+    val gatewayAddress: String
+        get() = httpsAddress.ifBlank { serverHost }
+
+    val displayServerAddress: String
+        get() = httpsAddress.ifBlank { serverHost.ifBlank { udpServerAddress } }
+
+    val hasConfiguredServer: Boolean
+        get() = displayServerAddress.trim().isNotEmpty()
 }
 
-object ServerAddressParser {
-    /**
-     * 解析 "<server_key>@<host[:port]>" 快捷粘贴格式并校验密钥（由 C++20 playfast::client_common / server_key.h 统一实现）。
-     */
-    fun splitKeyAndAddress(raw: String): Pair<String, String> {
-        val bytes = PlayfastClientNative.utf8Bytes(raw)
-        return try {
-            val pair = PlayfastClientNative.splitServerKeyAndAddress(bytes)
-            val key = PlayfastClientNative.fromUtf8Bytes(pair[0])
-            val addr = PlayfastClientNative.fromUtf8Bytes(pair[1])
-            pair[0].fill(0)
-            key to addr
-        } finally {
-            bytes.fill(0)
-        }
-    }
+object ServerBundleParser {
+    fun parseBundle(raw: String, defaultPort: Int = 443): ParsedServerBundle =
+        PlayfastClientNative.parseServerBundle(raw, defaultPort)
 
-    fun isValidServerKey(key: String): Boolean {
-        val bytes = PlayfastClientNative.utf8Bytes(key)
-        return try {
-            PlayfastClientNative.isValidServerKey(bytes)
-        } finally {
-            bytes.fill(0)
-        }
-    }
+    fun normalizeEmail(raw: String): String =
+        PlayfastClientNative.normalizeAccountEmail(raw)
+
+    fun normalizeUsername(raw: String): String =
+        PlayfastClientNative.normalizeAccountUsername(raw)
+
+    fun isValidPassword(raw: String): Boolean =
+        PlayfastClientNative.isValidAccountPasswordStr(raw)
+
+    fun normalizeEmailCode(raw: String): String =
+        PlayfastClientNative.normalizeEmailVerificationCode(raw)
 }
 
 class ServerPreferencesRepository(context: Context) {
@@ -52,8 +65,16 @@ class ServerPreferencesRepository(context: Context) {
 
     fun load(): ServerPreferences = ServerPreferences(
         serverMode = prefs.getBoolean("server_mode", true),
-        customServerAddress = prefs.getString("custom_server_addr", "") ?: "",
-        encryptedCustomServerKey = prefs.getString("custom_server_key_enc", "") ?: "",
+        serverHost = prefs.getString("account_server_host", "") ?: "",
+        httpsPort = prefs.getInt("account_https_port", 443).takeIf { it in 1..65535 } ?: 443,
+        udpPort = prefs.getInt("account_udp_port", 36881).takeIf { it in 1..65535 } ?: 36881,
+        httpsAddress = prefs.getString("account_https_addr", "") ?: "",
+        udpServerAddress = prefs.getString("account_udp_addr", "") ?: "",
+        accountUsername = prefs.getString("account_username", "") ?: "",
+        accountRole = prefs.getString("account_role", "") ?: "",
+        encryptedSessionToken = prefs.getString("account_session_token_enc", "") ?: "",
+        encryptedSignalToken = prefs.getString("account_signal_token_enc", "") ?: "",
+        encryptedAccountE2eeKeyHex = prefs.getString("account_e2ee_key_enc", "") ?: "",
         forceRelay = prefs.getBoolean("force_relay", false),
         defaultTouchpadMode = prefs.getBoolean("default_touchpad_mode", true),
         defaultMuted = prefs.getBoolean("default_muted", false),
@@ -69,57 +90,102 @@ class ServerPreferencesRepository(context: Context) {
         customUpdateUrl = prefs.getString("custom_update_url", "") ?: "",
     )
 
-    fun save(
-        serverMode: Boolean,
-        customAddressOrBundle: String,
-        plainCustomKey: String,
-        clearCustomServer: Boolean,
-        forceRelay: Boolean,
-        defaultTouchpadMode: Boolean,
-        defaultMuted: Boolean,
-        themeMode: String = load().themeMode,
-        updateSourceId: String = load().updateSourceId,
-        customUpdateUrl: String = load().customUpdateUrl,
-    ): ServerPreferences {
-        val current = load()
-        val (embeddedKey, parsedAddr) = ServerAddressParser.splitKeyAndAddress(customAddressOrBundle)
-        val effectiveAddr = if (clearCustomServer) "" else parsedAddr
-        val effectivePlainKey = if (clearCustomServer) "" else embeddedKey.ifEmpty { plainCustomKey.trim() }
-        val encKey = when {
-            clearCustomServer -> ""
-            effectivePlainKey.isNotEmpty() -> {
-                val encrypted = KeystoreCrypto.encrypt(effectivePlainKey)
-                if (encrypted.isEmpty()) {
-                    // Keystore 加密异常时不覆盖原有配置，交由上层提示重试。
-                    return current
-                }
-                encrypted
-            }
-            effectiveAddr.isNotEmpty() -> current.encryptedCustomServerKey
-            else -> ""
-        }
-        val normTheme = when (themeMode.trim().lowercase()) {
-            "light" -> "light"
-            "dark" -> "dark"
-            else -> "system"
-        }
-        val normSource = when (updateSourceId.trim().lowercase()) {
-            "ghfast" -> "ghfast"
-            "ghproxy" -> "ghproxy"
-            "custom" -> "custom"
-            else -> "github"
+    fun saveAccountAuth(
+        serverHost: String,
+        httpsPort: Int,
+        udpPort: Int,
+        httpsAddress: String,
+        udpServerAddress: String,
+        username: String,
+        role: String,
+        plainSessionToken: String,
+        plainSignalToken: String,
+        plainAccountE2eeKeyHex: String,
+    ): ServerPreferences? {
+        val encSession = KeystoreCrypto.encrypt(plainSessionToken)
+        val encSignal = KeystoreCrypto.encrypt(plainSignalToken)
+        val encE2ee = if (plainAccountE2eeKeyHex.isNotEmpty()) KeystoreCrypto.encrypt(plainAccountE2eeKeyHex) else ""
+        if (encSession.isEmpty() || encSignal.isEmpty() || (plainAccountE2eeKeyHex.isNotEmpty() && encE2ee.isEmpty())) {
+            return null
         }
         prefs.edit()
-            .putBoolean("server_mode", serverMode)
-            .putString("custom_server_addr", effectiveAddr)
-            .putString("custom_server_key_enc", encKey)
-            .putBoolean("force_relay", forceRelay)
-            .putBoolean("default_touchpad_mode", defaultTouchpadMode)
-            .putBoolean("default_muted", defaultMuted)
-            .putString("theme_mode", normTheme)
-            .putString("update_source_id", normSource)
-            .putString("custom_update_url", customUpdateUrl.trim())
+            .putBoolean("server_mode", true)
+            .putString("account_server_host", serverHost.trim())
+            .putInt("account_https_port", httpsPort.takeIf { it in 1..65535 } ?: 443)
+            .putInt("account_udp_port", udpPort.takeIf { it in 1..65535 } ?: 36881)
+            .putString("account_https_addr", httpsAddress.trim())
+            .putString("account_udp_addr", udpServerAddress.trim())
+            .putString("account_username", username.trim())
+            .putString("account_role", role.trim())
+            .putString("account_session_token_enc", encSession)
+            .putString("account_signal_token_enc", encSignal)
+            .putString("account_e2ee_key_enc", encE2ee)
+            .remove("account_pinned_spki_fp")
+            .remove("custom_server_addr")
+            .remove("custom_server_key_enc")
             .apply()
+        return load()
+    }
+
+    fun refreshVerifiedSession(
+        udpPort: Int,
+        udpServerAddress: String,
+        role: String,
+        plainSignalToken: String,
+    ): ServerPreferences {
+        val ed = prefs.edit()
+        if (udpPort in 1..65535) ed.putInt("account_udp_port", udpPort)
+        if (udpServerAddress.isNotBlank()) ed.putString("account_udp_addr", udpServerAddress.trim())
+        if (role.isNotBlank()) ed.putString("account_role", role.trim())
+        if (plainSignalToken.isNotBlank()) {
+            val encSignal = KeystoreCrypto.encrypt(plainSignalToken)
+            if (encSignal.isNotEmpty()) {
+                ed.putString("account_signal_token_enc", encSignal)
+            }
+        }
+        ed.apply()
+        return load()
+    }
+
+    fun clearAccountSession(keepHost: Boolean = true): ServerPreferences {
+        val ed = prefs.edit()
+            .putString("account_username", "")
+            .putString("account_role", "")
+            .putString("account_session_token_enc", "")
+            .putString("account_signal_token_enc", "")
+            .putString("account_e2ee_key_enc", "")
+            .remove("account_pinned_spki_fp")
+            .remove("custom_server_addr")
+            .remove("custom_server_key_enc")
+        if (!keepHost) {
+            ed.putString("account_server_host", "")
+                .putString("account_https_addr", "")
+                .putString("account_udp_addr", "")
+        }
+        ed.apply()
+        return load()
+    }
+
+    fun saveServerEndpoint(
+        serverHost: String,
+        httpsPort: Int,
+        udpPort: Int,
+        httpsAddress: String,
+        udpServerAddress: String,
+    ): ServerPreferences {
+        prefs.edit()
+            .putBoolean("server_mode", true)
+            .putString("account_server_host", serverHost.trim())
+            .putInt("account_https_port", httpsPort.takeIf { it in 1..65535 } ?: 443)
+            .putInt("account_udp_port", udpPort.takeIf { it in 1..65535 } ?: 36881)
+            .putString("account_https_addr", httpsAddress.trim())
+            .putString("account_udp_addr", udpServerAddress.trim())
+            .apply()
+        return load()
+    }
+
+    fun saveServerMode(serverMode: Boolean): ServerPreferences {
+        prefs.edit().putBoolean("server_mode", serverMode).apply()
         return load()
     }
 
@@ -172,7 +238,12 @@ class ServerPreferencesRepository(context: Context) {
         return load()
     }
 
-    fun decryptCustomServerKey(prefsSnapshot: ServerPreferences = load()): String {
-        return KeystoreCrypto.decrypt(prefsSnapshot.encryptedCustomServerKey)
-    }
+    fun decryptSessionToken(prefsSnapshot: ServerPreferences = load()): String =
+        KeystoreCrypto.decrypt(prefsSnapshot.encryptedSessionToken)
+
+    fun decryptSignalToken(prefsSnapshot: ServerPreferences = load()): String =
+        KeystoreCrypto.decrypt(prefsSnapshot.encryptedSignalToken)
+
+    fun decryptAccountE2eeKeyHex(prefsSnapshot: ServerPreferences = load()): String =
+        KeystoreCrypto.decrypt(prefsSnapshot.encryptedAccountE2eeKeyHex)
 }

@@ -8,6 +8,16 @@ data class SessionFailureInfo(
     val shouldInvalidateSavedCode: Boolean,
 )
 
+data class ParsedServerBundle(
+    val ok: Boolean,
+    val useTls: Boolean = true,
+    val host: String = "",
+    val port: Int = 443,
+    val normalizedAddress: String = "",
+    val inviteCode: String = "",
+    val errorMessage: String = "",
+)
+
 /**
  * Pure JVM + Android JNI bridge to C++20 playfast::client_common (zero android.* imports).
  * All arbitrary UTF-8 strings and JSON payloads cross JNI as ByteArray (standard UTF-8)
@@ -104,9 +114,18 @@ object PlayfastClientNative {
     @JvmStatic external fun shouldSweepCachedApk(fileName: ByteArray, currentVersion: ByteArray): Boolean
 
     // Item 1: Agent Settings & Protocol Reducer
+    @JvmStatic external fun clampContextMaxTokens(tokens: Int): Int
     @JvmStatic external fun cleanAsciiField(raw: ByteArray): ByteArray
     @JvmStatic external fun normalizeDialect(raw: ByteArray): ByteArray
+    @JvmStatic external fun normalizeThinkingFormat(raw: ByteArray): ByteArray
+    @JvmStatic external fun normalizeFastReasoningEffort(raw: ByteArray): ByteArray
     @JvmStatic external fun normalizeSlowReasoningEffort(raw: ByteArray): ByteArray
+    @JvmStatic external fun inferModelThinkingProfileJson(
+        model: ByteArray,
+        dialect: ByteArray,
+        thinkingFormat: ByteArray,
+        baseUrl: ByteArray,
+    ): ByteArray
     @JvmStatic external fun buildOpenAiModelsUrl(baseUrl: ByteArray): ByteArray
     @JvmStatic external fun isInsecurePublicCleartextEndpoint(endpointUrl: ByteArray, hasApiKey: Boolean): Boolean
     @JvmStatic external fun parseOpenAiModelsResponseJson(bodyUtf8: ByteArray): ByteArray
@@ -119,37 +138,22 @@ object PlayfastClientNative {
         nextDialect: ByteArray,
     ): Array<ByteArray>
 
-    @JvmStatic external fun buildRemoteConfigPayloadJson(
-        dialect: ByteArray,
-        url: ByteArray,
-        model: ByteArray,
-        plainApiKey: ByteArray,
-        asrMode: ByteArray,
-        asrProfile: ByteArray,
-        asrEndpoint: ByteArray,
-        asrModel: ByteArray,
-        plainAsrApiKey: ByteArray,
-        captureMaxEdge: Int,
-        captureJpegQuality: Int,
-        deviceTarget: ByteArray,
-        displayTarget: ByteArray,
-        virtualCursor: Boolean,
-        routeRepliesToCaptions: Boolean,
-        ttsEnabled: Boolean,
-        maxStepsPerTask: Int,
-        clickHoverMs: Int,
-        clickHoldMs: Int,
-        remoteEscStop: Boolean,
-        includeSecrets: Boolean,
+    @JvmStatic external fun snapEffortToProfile(
+        effort: ByteArray,
+        supportsThinking: Boolean,
+        minEnabledEffort: ByteArray,
+        supportedEffortsJson: ByteArray,
+        isSlowSlot: Boolean,
     ): ByteArray
 
-    @JvmStatic external fun buildRemoteConfigPayloadV2Json(
+    @JvmStatic external fun buildRemoteConfigPayloadV4Json(
         dialect: ByteArray,
         url: ByteArray,
         model: ByteArray,
         channelsJson: ByteArray,
         fastProviderId: ByteArray,
         fastModel: ByteArray,
+        fastReasoningEffort: ByteArray,
         slowMode: ByteArray,
         slowProviderId: ByteArray,
         slowModel: ByteArray,
@@ -170,6 +174,7 @@ object PlayfastClientNative {
         routeRepliesToCaptions: Boolean,
         ttsEnabled: Boolean,
         maxStepsPerTask: Int,
+        contextMaxTokens: Int,
         clickHoverMs: Int,
         clickHoldMs: Int,
         remoteEscStop: Boolean,
@@ -279,5 +284,82 @@ object PlayfastClientNative {
             ),
         )
         return parseSessionFailureJson(raw, errorCode)
+    }
+
+    @JvmStatic external fun deviceMatchesQuery(deviceId: ByteArray, hostName: ByteArray, query: ByteArray): Boolean
+    @JvmStatic external fun formatInputBlockMessage(blocked: Boolean, reason: Int, remainingMs: Int): ByteArray
+    @JvmStatic external fun computeRelayStatus(hasServerConfig: Boolean, signalingOnline: Boolean, timedOut: Boolean): ByteArray
+    @JvmStatic external fun computeConnectionStage(hasActiveSession: Boolean, authenticated: Boolean, frameReady: Boolean): ByteArray
+
+    fun deviceMatchesQueryStr(deviceId: String, hostName: String, query: String): Boolean =
+        deviceMatchesQuery(utf8Bytes(deviceId), utf8Bytes(hostName), utf8Bytes(query))
+
+    fun formatInputBlockMessageStr(blocked: Boolean, reason: Int, remainingMs: Int): String =
+        fromUtf8Bytes(formatInputBlockMessage(blocked, reason, remainingMs))
+
+    fun computeRelayStatusStr(hasServerConfig: Boolean, signalingOnline: Boolean, timedOut: Boolean): String =
+        fromUtf8Bytes(computeRelayStatus(hasServerConfig, signalingOnline, timedOut))
+
+    fun computeConnectionStageStr(hasActiveSession: Boolean, authenticated: Boolean, frameReady: Boolean): String =
+        fromUtf8Bytes(computeConnectionStage(hasActiveSession, authenticated, frameReady))
+
+    // Item 6: Server account login/register input validation & invite bundle parser
+    @JvmStatic external fun parseServerBundleInputJson(raw: ByteArray, defaultPort: Int): ByteArray
+    @JvmStatic external fun validateAccountEmail(raw: ByteArray): ByteArray
+    @JvmStatic external fun validateAccountUsername(raw: ByteArray): ByteArray
+    @JvmStatic external fun isValidAccountPassword(raw: ByteArray): Boolean
+    @JvmStatic external fun validateEmailVerificationCode(raw: ByteArray): ByteArray
+    @JvmStatic external fun buildServerWebPortalUrl(raw: ByteArray, defaultPort: Int): ByteArray
+
+    fun parseServerBundle(raw: String, defaultPort: Int = 443): ParsedServerBundle {
+        val inBytes = utf8Bytes(raw)
+        val outBytes = try {
+            parseServerBundleInputJson(inBytes, defaultPort)
+        } finally {
+            inBytes.fill(0)
+        }
+        val text = try {
+            fromUtf8Bytes(outBytes)
+        } finally {
+            outBytes.fill(0)
+        }
+        val obj = runCatching { JSONObject(text) }.getOrNull()
+            ?: return ParsedServerBundle(ok = false, errorMessage = "解析服务器地址失败")
+        return ParsedServerBundle(
+            ok = obj.optBoolean("ok", false),
+            useTls = obj.optBoolean("use_tls", true),
+            host = obj.optString("host", ""),
+            port = obj.optInt("port", defaultPort),
+            normalizedAddress = obj.optString("normalized_address", ""),
+            inviteCode = obj.optString("invite_code", ""),
+            errorMessage = obj.optString("error_message", ""),
+        )
+    }
+
+    fun normalizeAccountEmail(raw: String): String =
+        fromUtf8Bytes(validateAccountEmail(utf8Bytes(raw)))
+
+    fun normalizeAccountUsername(raw: String): String =
+        fromUtf8Bytes(validateAccountUsername(utf8Bytes(raw)))
+
+    fun isValidAccountPasswordStr(raw: String): Boolean {
+        val bytes = utf8Bytes(raw)
+        return try {
+            isValidAccountPassword(bytes)
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    fun normalizeEmailVerificationCode(raw: String): String =
+        fromUtf8Bytes(validateEmailVerificationCode(utf8Bytes(raw)))
+
+    fun buildServerWebPortalUrlStr(raw: String, defaultPort: Int = 443): String {
+        val bytes = utf8Bytes(raw)
+        return try {
+            fromUtf8Bytes(buildServerWebPortalUrl(bytes, defaultPort))
+        } finally {
+            bytes.fill(0)
+        }
     }
 }

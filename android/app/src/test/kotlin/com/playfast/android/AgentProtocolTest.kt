@@ -209,6 +209,17 @@ class AgentProtocolTest {
         assertTrue(reducer.state.barExpanded)
         reducer.onToolbarAiClicked()
         assertFalse(reducer.state.barExpanded)
+
+        reducer.onTunnelMessage(
+            1,
+            """{"type":"goal.updated","data":{"text":"检查渲染队列","state":"running","round":3}}""",
+            nowMs = 240L,
+        )
+        assertEquals("检查渲染队列", reducer.state.goalText)
+        assertEquals("running", reducer.state.goalState)
+        assertEquals(3, reducer.state.goalRound)
+        reducer.clearGoal()
+        assertEquals(0, reducer.state.goalRound)
     }
 
     @Test

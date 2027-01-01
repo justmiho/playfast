@@ -17,6 +17,8 @@
 #include <string_view>
 #include <vector>
 
+struct x509_st;
+
 #ifndef PF_DEFAULT_SERVER_PORT
 #  define PF_DEFAULT_SERVER_PORT 36881
 #endif
@@ -39,10 +41,13 @@ constexpr size_t kRelayBindSize = 28;
 constexpr size_t kRelayBindAckSize = 12;
 constexpr size_t kPunchPacketSize = 28;
 constexpr size_t kSignalNonceSize = 12;                       // 96-bit CSPRNG AEAD nonce
+constexpr size_t kSignalCredIdSize = 8;                       // SignalFrame v3 64-bit credential ID
 constexpr size_t kSignalOuterAadSize = 1 + kSignalNonceSize;  // 1B marker (0x0E) + 12B nonce
+constexpr size_t kSignalV3OuterAadSize = 1 + kSignalCredIdSize + kSignalNonceSize; // 21B AAD
 constexpr size_t kSignalInnerHeaderSize = 15;                 // 密文内层头：ver(1) + op(1) + status(1) + req_id(4) + ts_ms(8)
 constexpr size_t kSignalTagSize = 16;                         // 128-bit AES-256-GCM tag
 constexpr size_t kSignalFrameOverhead = kSignalOuterAadSize + kSignalInnerHeaderSize + kSignalTagSize; // 44B
+constexpr size_t kSignalV3FrameOverhead = kSignalV3OuterAadSize + kSignalInnerHeaderSize + kSignalTagSize; // 52B
 constexpr size_t kMaxWanCandidates = 8;
 constexpr size_t kP256UncompressedPubKeySize = 65;
 
@@ -137,11 +142,15 @@ std::string mask_server_key(std::string_view server_key);
 
 // 从 server_key 派生客户端->服务端与服务端->客户端的信令门禁密钥（各 32 字节）。
 struct ServerAuthKeys {
+    uint64_t cred_id = 0; // 0 = v2 全局 server.key；非 0 = v3 按账号/设备签发的 pfc_ 信令凭据
     std::array<uint8_t, 32> client_to_server{};
     std::array<uint8_t, 32> server_to_client{};
     std::string key_id_hex; // 8 位十六进制公开摘要，仅用于启动日志核对密钥是否一致
 };
 
+bool parse_signal_credential_token(std::string_view token, uint64_t &out_cred_id, std::string &out_secret32);
+std::string format_signal_credential_token(uint64_t cred_id, std::string_view secret32);
+bool generate_signal_credential_secret(std::string &out_secret32);
 bool derive_server_auth_keys(std::string_view server_key, ServerAuthKeys &out);
 
 // 常量时间计算/校验 128-bit 截断 HMAC-SHA256。
@@ -225,6 +234,7 @@ bool parse_and_verify_punch_packet(const uint8_t *data, size_t size, const std::
 
 // ---- 4. 信令协议帧（0x0E）----
 constexpr uint8_t kSignalProtocolVersion = 2;
+constexpr uint8_t kSignalProtocolVersionV3 = 3;
 
 enum class SignalOp : uint8_t {
     host_hello = 1,
@@ -267,6 +277,22 @@ std::vector<uint8_t> seal_signal_frame(const SignalHeader &hdr, const uint8_t *p
 bool open_signal_frame(const uint8_t *datagram, size_t size, const std::array<uint8_t, 32> &auth_key,
                        SignalHeader &out_hdr, std::vector<uint8_t> &out_payload,
                        std::array<uint8_t, kSignalNonceSize> *out_nonce = nullptr);
+
+// SignalFrame v3（按账号/设备签发的 pfc_ 独立凭据）：外层 [0x0E][cred_id:8B][nonce:12B] 作 21B AAD，失败 0 字节静默黑洞丢弃。
+bool peek_signal_v3_cred_id(const uint8_t *datagram, size_t size, uint64_t &out_cred_id);
+std::vector<uint8_t> seal_signal_frame_v3(uint64_t cred_id, const SignalHeader &hdr, const uint8_t *payload,
+                                          size_t payload_len, const std::array<uint8_t, 32> &auth_key);
+bool open_signal_frame_v3(const uint8_t *datagram, size_t size, uint64_t expected_cred_id,
+                          const std::array<uint8_t, 32> &auth_key, SignalHeader &out_hdr,
+                          std::vector<uint8_t> &out_payload,
+                          std::array<uint8_t, kSignalNonceSize> *out_nonce = nullptr);
+
+// 根据 ServerAuthKeys.cred_id 自动选择 v3（cred_id != 0）或 v2（cred_id == 0）封装/解封。
+std::vector<uint8_t> seal_signal_frame_for_keys(const SignalHeader &hdr, const uint8_t *payload, size_t payload_len,
+                                                const ServerAuthKeys &keys, bool client_to_server);
+bool open_signal_frame_for_keys(const uint8_t *datagram, size_t size, const ServerAuthKeys &keys,
+                                bool client_to_server, SignalHeader &out_hdr, std::vector<uint8_t> &out_payload,
+                                std::array<uint8_t, kSignalNonceSize> *out_nonce = nullptr);
 
 // 各信令消息业务结构。
 struct SignalHostHello {
@@ -405,5 +431,34 @@ void make_stateless_cookie(const std::array<uint8_t, 32> &cookie_secret, const W
 bool verify_stateless_cookie(const std::array<uint8_t, 32> &cookie_secret, const WireEndpoint &src,
                              std::string_view device_id, uint64_t now_sec_bucket,
                              const std::array<uint8_t, 32> &cookie);
+
+// ---- 6. 邮箱账密零知识密钥拆分与同账号免配对 E2EE 封装 ----
+bool is_valid_account_email(std::string_view raw, std::string &out_canonical);
+bool normalize_account_username(std::string_view raw, std::string &out_canonical);
+bool is_valid_account_password(std::string_view raw);
+
+// 客户端本地 PBKDF2-HMAC-SHA256 (100,000 次) + 正交域分离 HMAC：
+//   - out_login_verifier_hex（64 位小写 hex）：仅用于向服务器证明登录身份，服务器再经 scrypt 二次加盐哈希落盘；
+//   - out_account_e2ee_key（32 字节）：严禁离开客户端，专用于在同账号设备间端到端加密封装 owner_secret。
+bool derive_account_client_keys(std::string_view username, std::string_view password,
+                                std::string &out_login_verifier_hex,
+                                std::array<uint8_t, 32> &out_account_e2ee_key);
+
+// 使用 out_account_e2ee_key 对被控端 owner_secret 做绑定 (device_id + cert_fp_hex) AAD 的 AES-256-GCM 密封/解封。
+bool seal_owner_device_secret(const std::array<uint8_t, 32> &account_e2ee_key, std::string_view device_id,
+                              std::string_view cert_fp_hex, std::string_view owner_secret,
+                              std::string &out_seal_hex);
+bool unseal_owner_device_secret(const std::array<uint8_t, 32> &account_e2ee_key, std::string_view device_id,
+                                std::string_view cert_fp_hex, std::string_view seal_hex,
+                                std::string &out_owner_secret);
+
+// 服务端校验设备绑定至账号时的 ECDSA P-256 持有证明签名。
+bool verify_host_enrollment_proof(std::string_view canonical_username, std::string_view device_id,
+                                  std::string_view cert_fp_hex, uint64_t timestamp_ms,
+                                  std::string_view pubkey_hex, std::string_view sig_hex);
+
+// 解析服务器地址（支持 "pf.example.com"、"https://pf.example.com#inv=<code>"、"http://127.0.0.1:36882"）。
+bool parse_server_endpoint(std::string_view raw_input, bool &out_use_tls, std::string &out_host, uint16_t &out_port,
+                           std::string &out_normalized_origin, std::string &out_invite_code, std::string &error);
 
 } // namespace pf::net

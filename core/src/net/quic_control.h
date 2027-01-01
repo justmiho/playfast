@@ -32,6 +32,9 @@ inline bool is_quic_packet(const uint8_t *data, size_t size)
 }
 
 using SendDatagramFn = std::function<void(const Endpoint &to, const uint8_t *data, size_t size)>;
+using BulkChunkPullFn = std::function<bool(std::vector<uint8_t> &out_chunk, bool &out_eof)>;
+using BulkStreamDataFn = std::function<void(int64_t stream_id, const uint8_t *data, size_t len, bool fin)>;
+using BulkStreamClosedFn = std::function<void(int64_t stream_id, bool aborted)>;
 
 // 从 TLS 1.3 exporter + SPAKE2 会话密钥派生的双向媒体会话密钥（M2 第 6 步 AEAD 直接使用）。
 struct MediaSessionKeys {
@@ -62,7 +65,12 @@ struct QuicClientConfig {
     std::function<void(const DisplayModesMsg &msg)> on_display_modes;
     std::function<void(const LockStateMsg &msg)> on_lock_state;
     std::function<void(const UnlockResultMsg &msg)> on_unlock_result;
+    std::function<void(const PrivacyStateMsg &msg)> on_privacy_state;
+    std::function<void(const FileClipboardManifestMsg &msg)> on_file_clipboard_manifest;
+    std::function<void(const FilePullRequestMsg &msg)> on_file_pull_request;
     std::function<void(std::vector<uint8_t> payload)> on_agent_message;
+    BulkStreamDataFn on_bulk_stream_data;
+    BulkStreamClosedFn on_bulk_stream_closed;
 };
 
 struct QuicClientSessionInfo {
@@ -119,7 +127,13 @@ public:
     bool send_set_bitrate(const SetBitrateMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_set_display_mode(const SetDisplayModeMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_unlock_request(const UnlockRequestMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
+    bool send_set_privacy_screen(const SetPrivacyScreenMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
+    bool send_file_clipboard_manifest(const FileClipboardManifestMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
+    bool send_file_pull_request(const FilePullRequestMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_agent_message(const uint8_t *payload, size_t len, uint64_t now_ns, const SendDatagramFn &send);
+    bool can_open_bulk_uni_stream() const;
+    int64_t open_bulk_uni_stream(BulkChunkPullFn pull_fn, uint64_t now_ns, const SendDatagramFn &send);
+    void cancel_bulk_uni_stream(int64_t stream_id, uint64_t now_ns, const SendDatagramFn &send);
     bool has_pending_tx() const;
 
     State state() const;
@@ -174,7 +188,12 @@ struct QuicHostCallbacks {
     std::function<void(const SetBitrateMsg &msg)> on_set_bitrate;
     std::function<void(const SetDisplayModeMsg &msg)> on_set_display_mode;
     std::function<void(UnlockRequestMsg &&msg)> on_unlock_request;
+    std::function<void(const SetPrivacyScreenMsg &msg)> on_set_privacy_screen;
+    std::function<void(const FileClipboardManifestMsg &msg)> on_file_clipboard_manifest;
+    std::function<void(const FilePullRequestMsg &msg)> on_file_pull_request;
     std::function<void(std::vector<uint8_t> payload)> on_agent_message;
+    BulkStreamDataFn on_bulk_stream_data;
+    BulkStreamClosedFn on_bulk_stream_closed;
 };
 
 class QuicControlHost {
@@ -210,8 +229,14 @@ public:
     bool send_display_modes(const DisplayModesMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_lock_state(const LockStateMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_unlock_result(const UnlockResultMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
+    bool send_privacy_state(const PrivacyStateMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
+    bool send_file_clipboard_manifest(const FileClipboardManifestMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
+    bool send_file_pull_request(const FilePullRequestMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_stream_capabilities(const StreamCapabilitiesMsg &msg, uint64_t now_ns, const SendDatagramFn &send);
     bool send_agent_message(const uint8_t *payload, size_t len, uint64_t now_ns, const SendDatagramFn &send);
+    bool can_open_bulk_uni_stream() const;
+    int64_t open_bulk_uni_stream(BulkChunkPullFn pull_fn, uint64_t now_ns, const SendDatagramFn &send);
+    void cancel_bulk_uni_stream(int64_t stream_id, uint64_t now_ns, const SendDatagramFn &send);
     bool has_pending_tx() const;
 
     // 被控端退出时向活跃控制端发 CONNECTION_CLOSE。

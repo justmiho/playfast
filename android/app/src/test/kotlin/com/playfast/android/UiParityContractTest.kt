@@ -1,16 +1,27 @@
 package com.playfast.android
 
+import androidx.compose.ui.text.AnnotatedString
 import com.playfast.android.data.DeviceHistoryLogic
+import com.playfast.android.data.ServerBundleParser
 import com.playfast.android.nativebridge.DisplayModeItem
 import com.playfast.android.nativebridge.DisplayModesSnapshot
 import com.playfast.android.nativebridge.PlayfastClientNative
 import com.playfast.android.ui.PlatformCapabilities
+import com.playfast.android.ui.components.ControlCodeVisualTransformation
 import com.playfast.android.ui.components.normalizePlatformKey
 import com.playfast.android.ui.session.TouchInputEngine
+import com.playfast.android.ui.theme.DarkGlassTokens
+import com.playfast.android.ui.theme.DarkLiquidGlassPalette
 import com.playfast.android.ui.theme.DarkPlayfastPalette
+import com.playfast.android.ui.theme.LightGlassTokens
+import com.playfast.android.ui.theme.LightLiquidGlassPalette
 import com.playfast.android.ui.theme.LightPlayfastPalette
+import com.playfast.android.ui.theme.LiquidGlassPalette
+import com.playfast.android.ui.theme.PfMotion
+import com.playfast.android.ui.theme.PfRadii
 import com.playfast.android.ui.theme.PlayfastPalette
 import com.playfast.android.ui.theme.ThemeMode
+import com.playfast.android.ui.theme.glassLatencyTierColor
 import com.playfast.android.ui.theme.latencyTierColor
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -33,8 +44,11 @@ class UiParityContractTest {
 
     private fun parseHexColorArgb(hex: String): Long {
         val clean = hex.trim().removePrefix("#")
-        require(clean.length == 6) { "Expected #RRGGBB hex color, got: $hex" }
-        return 0xFF000000L or clean.toLong(16)
+        return when (clean.length) {
+            6 -> 0xFF000000L or clean.toLong(16)
+            8 -> clean.toULong(16).toLong() and 0xFFFFFFFFL
+            else -> error("Expected #RRGGBB or #AARRGGBB hex color, got: $hex")
+        }
     }
 
     private fun assertPaletteMatches(expectedObj: JSONObject, palette: PlayfastPalette) {
@@ -60,6 +74,66 @@ class UiParityContractTest {
             val expectedArgb = parseHexColorArgb(expectedHex)
             val actualArgb = color.value.shr(32).toLong() and 0xFFFFFFFFL
             assertEquals("Token mismatch for '$key' (expected $expectedHex)", expectedArgb, actualArgb)
+        }
+        assertEquals(expectedObj.length(), actual.size)
+    }
+
+    private fun assertLiquidGlassPaletteMatches(expectedObj: JSONObject, palette: LiquidGlassPalette) {
+        val actual = mapOf(
+            "page" to palette.page,
+            "wall" to palette.wall,
+            "ink" to palette.ink,
+            "muted" to palette.muted,
+            "faint" to palette.faint,
+            "g1" to palette.g1,
+            "g2" to palette.g2,
+            "gs1" to palette.gs1,
+            "gs2" to palette.gs2,
+            "sheen" to palette.sheen,
+            "field" to palette.field,
+            "fieldFocus" to palette.fieldFocus,
+            "rimA" to palette.rimA,
+            "rimB" to palette.rimB,
+            "rimC" to palette.rimC,
+            "hi" to palette.hi,
+            "shadow" to palette.shadow,
+            "accent" to palette.accent,
+            "accentTop" to palette.accentTop,
+            "accent2" to palette.accent2,
+            "onAccent" to palette.onAccent,
+            "ok" to palette.ok,
+            "warn" to palette.warn,
+            "err" to palette.err,
+            "errFill" to palette.errFill,
+            "errTop" to palette.errTop,
+            "info" to palette.info,
+            "hair" to palette.hair,
+            "ring" to palette.ring,
+            "scrim" to palette.scrim,
+            "menuBg" to palette.menuBg,
+            "tipBg" to palette.tipBg,
+            "sbarTop" to palette.sbarTop,
+            "sbarBot" to palette.sbarBot,
+            "overlayA" to palette.overlayA,
+            "overlayB" to palette.overlayB,
+            "lockbarA" to palette.lockbarA,
+            "lockbarB" to palette.lockbarB,
+            "lockbarInk" to palette.lockbarInk,
+            "dropBg" to palette.dropBg,
+            "dropCardBg" to palette.dropCardBg,
+            "crystalA" to palette.crystalA,
+            "crystalB" to palette.crystalB,
+            "crystalSmoke" to palette.crystalSmoke,
+            "crystalInk" to palette.crystalInk,
+            "orbBgA" to palette.orbBgA,
+            "orbBgB" to palette.orbBgB,
+            "brainPurple" to palette.brainPurple,
+        )
+        for ((key, color) in actual) {
+            val expectedHex = expectedObj.getString(key)
+            val expectedArgb = parseHexColorArgb(expectedHex)
+            val actualArgb = color.value.shr(32).toLong() and 0xFFFFFFFFL
+            assertEquals("LiquidGlass token mismatch for '$key' (expected $expectedHex)", expectedArgb, actualArgb)
         }
         assertEquals(expectedObj.length(), actual.size)
     }
@@ -93,7 +167,46 @@ class UiParityContractTest {
     }
 
     @Test
-    fun platformCapabilitiesCoreTermsAndSettingsTabsMatchUiContractJson() {
+    fun liquidGlassTokensAndRadiiMatchUiContractJson() {
+        val repoRoot = resolveRepoRoot()
+        val contract = JSONObject(File(repoRoot, "docs/ui-contract.json").readText(Charsets.UTF_8))
+        val lg = contract.getJSONObject("liquid_glass")
+
+        assertLiquidGlassPaletteMatches(lg.getJSONObject("dark"), DarkLiquidGlassPalette)
+        assertLiquidGlassPaletteMatches(lg.getJSONObject("light"), LightLiquidGlassPalette)
+
+        assertEquals(DarkLiquidGlassPalette.accent, DarkGlassTokens.accent)
+        assertEquals(LightLiquidGlassPalette.accent, LightGlassTokens.accent)
+        assertEquals(DarkLiquidGlassPalette.lockbarA, DarkGlassTokens.lockBarA)
+        assertEquals(LightLiquidGlassPalette.lockbarA, LightGlassTokens.lockBarA)
+
+        val radii = lg.getJSONObject("radii")
+        assertEquals(radii.getInt("pill").toFloat(), PfRadii.Pill.value, 0.01f)
+        assertEquals(radii.getInt("glass").toFloat(), PfRadii.Glass.value, 0.01f)
+        assertEquals(radii.getInt("dlg").toFloat(), PfRadii.Dlg.value, 0.01f)
+        assertEquals(radii.getInt("sc").toFloat(), PfRadii.Sc.value, 0.01f)
+        assertEquals(radii.getInt("banner").toFloat(), PfRadii.Banner.value, 0.01f)
+        assertEquals(radii.getInt("input").toFloat(), PfRadii.Input.value, 0.01f)
+        assertEquals(radii.getInt("gly").toFloat(), PfRadii.Gly.value, 0.01f)
+
+        val motion = lg.getJSONObject("motion")
+        assertEquals(motion.getInt("fast_ms"), PfMotion.FastMs)
+        assertEquals(motion.getInt("normal_ms"), PfMotion.NormalMs)
+        assertEquals(motion.getInt("pop_ms"), PfMotion.PopMs)
+        assertEquals(motion.getInt("spring_ms"), PfMotion.SpringMs)
+
+        val thresholds = contract.getJSONObject("thresholds")
+        val goodBelow = thresholds.getLong("latency_good_below_ms")
+        val warnBelow = thresholds.getLong("latency_warn_below_ms")
+        assertEquals(DarkGlassTokens.faint, glassLatencyTierColor(-1L, DarkGlassTokens))
+        assertEquals(DarkGlassTokens.ok, glassLatencyTierColor(goodBelow - 1L, DarkGlassTokens))
+        assertEquals(DarkGlassTokens.warn, glassLatencyTierColor(goodBelow, DarkGlassTokens))
+        assertEquals(DarkGlassTokens.warn, glassLatencyTierColor(warnBelow - 1L, DarkGlassTokens))
+        assertEquals(DarkGlassTokens.err, glassLatencyTierColor(warnBelow, DarkGlassTokens))
+    }
+
+    @Test
+    fun platformCapabilitiesAndroidPrototypeTermsAndDesignSystemRedLines() {
         val repoRoot = resolveRepoRoot()
         val contract = JSONObject(File(repoRoot, "docs/ui-contract.json").readText(Charsets.UTF_8))
         val expectedCaps = contract.getJSONObject("platform_capabilities").getJSONObject("android_controller")
@@ -104,21 +217,42 @@ class UiParityContractTest {
         assertEquals(expectedCaps.getBoolean("supportsLocalAiPackages"), caps.supportsLocalAiPackages)
         assertEquals(expectedCaps.getBoolean("supportsWindowsService"), caps.supportsWindowsService)
         assertEquals(expectedCaps.getBoolean("supportsSystemKeyGrab"), caps.supportsSystemKeyGrab)
+        assertEquals(expectedCaps.getBoolean("supportsLocalPlaybookFile"), caps.supportsLocalPlaybookFile)
+        assertEquals(expectedCaps.getBoolean("supportsDesktopFileDrop"), caps.supportsDesktopFileDrop)
 
         val homeSrc = File(
             repoRoot,
             "android/app/src/main/kotlin/com/playfast/android/ui/home/HomeScreen.kt",
         ).readText(Charsets.UTF_8)
-        val coreTerms = contract.getJSONArray("core_terms")
-        for (i in 0 until coreTerms.length()) {
-            val term = coreTerms.getString(i)
-            assertTrue("HomeScreen.kt missing core term '$term'", homeSrc.contains(term))
-        }
-
         val settingsSrc = File(
             repoRoot,
             "android/app/src/main/kotlin/com/playfast/android/ui/settings/SettingsScreen.kt",
         ).readText(Charsets.UTF_8)
+        val agentSettingsSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/agent/AgentSettingsContent.kt",
+        ).readText(Charsets.UTF_8)
+        val sessionSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/session/SessionScreen.kt",
+        ).readText(Charsets.UTF_8)
+        val sessionVmSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/session/SessionViewModel.kt",
+        ).readText(Charsets.UTF_8)
+        val agentOverlaySrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/agent/AgentOverlay.kt",
+        ).readText(Charsets.UTF_8)
+        val componentsSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/components/PfComponents.kt",
+        ).readText(Charsets.UTF_8)
+
+        // Settings tabs parity (display, control, network, agent, about; PC-only service excluded on Android)
+        val androidCategoryIds = com.playfast.android.ui.settings.buildSettingsCategories(caps).map { it.id }
+        assertEquals(listOf("display", "control", "network", "agent", "about"), androidCategoryIds)
+        assertFalse("Android settings categories must not expose PC-only service tab", androidCategoryIds.contains("service"))
         val tabsArr = contract.getJSONArray("settings_tabs")
         for (i in 0 until tabsArr.length()) {
             val tabObj = tabsArr.getJSONObject(i)
@@ -126,10 +260,118 @@ class UiParityContractTest {
             val req = if (tabObj.isNull("requires")) "" else tabObj.optString("requires")
             if (req.isEmpty() || (req == "supportsWindowsService" && caps.supportsWindowsService)) {
                 assertTrue(
-                    "SettingsScreen.kt missing settings tab '$tabId'",
-                    settingsSrc.contains("\"$tabId\""),
+                    "Android settings categories missing '$tabId'",
+                    androidCategoryIds.contains(tabId),
                 )
             }
+        }
+
+        // Android C-prototype 3-tab mobile shell & pages 1:1 copy verification
+        val expectedHomeAndShellTerms = listOf(
+            "我的设备",
+            "新建连接",
+            "搜索设备",
+            "我的账号",
+            "最近连接",
+            "控制码",
+            "IP 直连",
+            "伙伴的控制码",
+            "伙伴的 IP 地址",
+            "伙伴的配对码",
+            "同账号设备可留空",
+            "仅 IP 直连",
+            "解锁密码",
+            "配对码已失效",
+            "未填写中转服务器",
+        )
+        for (term in expectedHomeAndShellTerms) {
+            assertTrue(
+                "Android Home/Components missing C-prototype term '$term'",
+                homeSrc.contains(term) || componentsSrc.contains(term),
+            )
+        }
+        assertTrue(componentsSrc.contains("\"设备\"") && componentsSrc.contains("\"连接\"") && componentsSrc.contains("\"设置\""))
+
+        val expectedSettingsAndAiTerms = listOf(
+            "颜色模式",
+            "默认分辨率",
+            "默认码率",
+            "硬件解码",
+            "默认触控板模式",
+            "默认静音",
+            "手势",
+            "中转服务器",
+            "始终使用中继",
+            "模型渠道",
+            "思考方言",
+            "执行模型",
+            "规划模型",
+            "语音识别",
+            "上下文上限",
+            "单次任务步数上限",
+            "被控端 Esc 停止 AI",
+            "经验手册",
+            "显示 AI 光标",
+            "显示字幕",
+            "朗读回复",
+        )
+        for (term in expectedSettingsAndAiTerms) {
+            assertTrue(
+                "Android Settings/AgentSettings missing C-prototype term '$term'",
+                settingsSrc.contains(term) || agentSettingsSrc.contains(term),
+            )
+        }
+
+        val expectedSessionAndAgentTerms = listOf(
+            "正在加载画面…",
+            "P2P 直连",
+            "中继",
+            "隐私屏",
+            "恢复原分辨率",
+            "远端已锁屏",
+            "解锁远端",
+            "断开远程连接",
+            "无法操作管理员窗口，需在被控端启用系统服务",
+            "输入持续目标，回车开始",
+            "历史记录",
+            "暂无任务记录",
+            "已记住：",
+        )
+        for (term in expectedSessionAndAgentTerms) {
+            assertTrue(
+                "Android Session/AgentOverlay missing C-prototype term '$term'",
+                sessionSrc.contains(term) || agentOverlaySrc.contains(term),
+            )
+        }
+
+        // docs/design-system.md §3 Red Lines: zero legacy jargon, zero emoji decorations, zero personal domain
+        val allUiSources = listOf(
+            "HomeScreen.kt" to homeSrc,
+            "SettingsScreen.kt" to settingsSrc,
+            "AgentSettingsContent.kt" to agentSettingsSrc,
+            "SessionScreen.kt" to sessionSrc,
+            "SessionViewModel.kt" to sessionVmSrc,
+            "AgentOverlay.kt" to agentOverlaySrc,
+            "PfComponents.kt" to componentsSrc,
+        )
+        val forbiddenTerms = listOf("隐私黑屏", "UDP Relay", "UIPI", "DPAPI", "💡", "✦", "你说：", listOf("alps", "ckr").joinToString(""))
+        for ((name, src) in allUiSources) {
+            for (bad in forbiddenTerms) {
+                assertFalse("$name must not contain forbidden term '$bad'", src.contains(bad))
+            }
+        }
+
+        // ControlCodeVisualTransformation 3-digit grouping & offset round-trip
+        val vt = ControlCodeVisualTransformation()
+        val transformed = vt.filter(AnnotatedString("612970771"))
+        assertEquals("612 970 771", transformed.text.text)
+        assertEquals(0, transformed.offsetMapping.originalToTransformed(0))
+        assertEquals(3, transformed.offsetMapping.originalToTransformed(3))
+        assertEquals(5, transformed.offsetMapping.originalToTransformed(4))
+        assertEquals(11, transformed.offsetMapping.originalToTransformed(9))
+        for (orig in 0..9) {
+            val tx = transformed.offsetMapping.originalToTransformed(orig)
+            assertEquals(orig, transformed.offsetMapping.transformedToOriginal(tx))
         }
 
         assertEquals("windows", normalizePlatformKey("Win32"))
@@ -201,16 +443,96 @@ class UiParityContractTest {
         assertEquals(1920 to 1080, PlayfastClientNative.computeEffectiveViewPair("cap_1080p", 1280, 720, 2560, 1440))
         assertEquals(1080 to 1920, PlayfastClientNative.computeEffectiveViewPair("cap_1080p", 1280, 720, 1440, 2560))
 
-        // Agent dialects & slow reasoning efforts contract parity
+        // Agent dialects, thinking formats & symmetrical reasoning efforts contract parity
         val agentDialects = contract.getJSONArray("agent_dialects")
         for (i in 0 until agentDialects.length()) {
             val d = agentDialects.getString(i)
             assertEquals(d, com.playfast.android.data.AgentSettingsLogic.normalizeDialect(d))
         }
+        val thinkingFormats = contract.getJSONArray("agent_thinking_formats")
+        for (i in 0 until thinkingFormats.length()) {
+            val tf = thinkingFormats.getString(i)
+            assertEquals(tf, com.playfast.android.data.AgentSettingsLogic.normalizeThinkingFormat(tf))
+        }
+        val allEfforts = contract.getJSONArray("agent_reasoning_efforts")
+        for (i in 0 until allEfforts.length()) {
+            val ef = allEfforts.getString(i)
+            assertEquals(ef, com.playfast.android.data.AgentSettingsLogic.normalizeFastReasoningEffort(ef))
+            assertEquals(ef, com.playfast.android.data.AgentSettingsLogic.normalizeSlowReasoningEffort(ef))
+        }
         val slowEfforts = contract.getJSONArray("slow_reasoning_efforts")
         for (i in 0 until slowEfforts.length()) {
             val ef = slowEfforts.getString(i)
             assertEquals(ef, com.playfast.android.data.AgentSettingsLogic.normalizeSlowReasoningEffort(ef))
+        }
+        val dsProf = com.playfast.android.data.AgentSettingsLogic.inferModelThinkingProfile(
+            model = "tencent-deepseek-v4.1-flash-1214",
+            dialect = "deepseek",
+            thinkingFormat = "auto",
+            baseUrl = "https://aihub.example.com/v1",
+        )
+        assertEquals("low", com.playfast.android.data.AgentSettingsLogic.snapEffortToProfile("medium", dsProf, isSlowSlot = false))
+        assertEquals("high", com.playfast.android.data.AgentSettingsLogic.snapEffortToProfile("medium", dsProf, isSlowSlot = true))
+        val lanGpt4o = com.playfast.android.data.AgentSettingsLogic.inferModelThinkingProfile(
+            model = "gpt-4o",
+            dialect = "deepseek",
+            thinkingFormat = "auto",
+            baseUrl = "http://192.168.1.50:3000/v1",
+        )
+        assertFalse(lanGpt4o.supportsThinking)
+        val localGlm53Prof = com.playfast.android.data.AgentSettingsLogic.inferModelThinkingProfile(
+            model = "glm-5.3-flash",
+            dialect = "deepseek",
+            thinkingFormat = "auto",
+            baseUrl = "http://127.0.0.1:3000/v1",
+        )
+        assertFalse(localGlm53Prof.supportsDisable)
+        assertEquals("low", com.playfast.android.data.AgentSettingsLogic.snapEffortToProfile("disabled", localGlm53Prof, isSlowSlot = false))
+        val minLowProf = com.playfast.android.data.AgentModelThinkingProfile(
+            resolvedProtocol = "deepseek",
+            resolvedFormat = "openai",
+            supportsThinking = true,
+            supportsDisable = false,
+            minEnabledEffort = "low",
+            supportedEfforts = listOf("default", "minimal", "low", "high"),
+        )
+        assertEquals("low", com.playfast.android.data.AgentSettingsLogic.snapEffortToProfile("disabled", minLowProf, isSlowSlot = false))
+        assertTrue(dsProf.supportsThinking && dsProf.supportsDisable)
+        val glm53Prof = com.playfast.android.data.AgentSettingsLogic.inferModelThinkingProfile(
+            model = "glm-5.3-flash",
+            dialect = "deepseek",
+            thinkingFormat = "auto",
+            baseUrl = "https://open.bigmodel.cn/api/paas/v4",
+        )
+        assertTrue(glm53Prof.supportsThinking && !glm53Prof.supportsDisable)
+
+        // Agent context window contract & clamping parity (C-prototype SET.ai2: 上下文上限 + 64K/128K/200K/256K)
+        assertEquals(
+            thresholds.getInt("agent_min_context_tokens"),
+            com.playfast.android.data.AgentSettingsLogic.MIN_CONTEXT_TOKENS,
+        )
+        assertEquals(
+            thresholds.getInt("agent_max_context_tokens"),
+            com.playfast.android.data.AgentSettingsLogic.MAX_CONTEXT_TOKENS,
+        )
+        assertEquals(
+            thresholds.getInt("agent_default_context_tokens"),
+            com.playfast.android.data.AgentSettingsLogic.DEFAULT_CONTEXT_TOKENS,
+        )
+        assertEquals(131072, PlayfastClientNative.clampContextMaxTokens(0))
+        assertEquals(16384, PlayfastClientNative.clampContextMaxTokens(4096))
+        assertEquals(262144, PlayfastClientNative.clampContextMaxTokens(262144))
+        assertEquals(1048576, PlayfastClientNative.clampContextMaxTokens(9999999))
+        val ctxPresetsArr = contract.getJSONArray("agent_context_window_presets_tokens")
+        val ctxPresets = List(ctxPresetsArr.length()) { ctxPresetsArr.getInt(it) }
+        assertEquals(listOf(65536, 131072, 204800, 262144), ctxPresets)
+        val agentSettingsUiSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/agent/AgentSettingsContent.kt",
+        ).readText(Charsets.UTF_8)
+        assertTrue(agentSettingsUiSrc.contains("上下文上限"))
+        for (presetLabel in listOf("64K", "128K", "200K", "256K")) {
+            assertTrue("AgentSettingsContent.kt missing preset '$presetLabel'", agentSettingsUiSrc.contains(presetLabel))
         }
 
         // Unlock credential kinds contract + local-only unlock history preservation
@@ -279,7 +601,77 @@ class UiParityContractTest {
             "android/app/src/main/kotlin/com/playfast/android/ui/home/HomeScreen.kt",
         ).readText(Charsets.UTF_8)
         assertTrue(sessionSrc.contains("sendRemoteCtrlAltDel"))
+        assertTrue(sessionSrc.contains("togglePrivacyScreen"))
+        assertTrue(sessionSrc.contains("隐私屏"))
+        assertFalse(sessionSrc.contains("隐私黑屏"))
         assertTrue(sessionSrc.contains("DeviceHistoryLogic.isValidUnlockSecret"))
         assertTrue(homeSrc.contains("DeviceHistoryLogic.isValidUnlockSecret"))
+
+        val contract = JSONObject(File(repoRoot, "docs/ui-contract.json").readText(Charsets.UTF_8))
+        val defaultUdpPort = contract.getJSONObject("thresholds").getInt("server_default_port")
+        val defaultHttpsPort = contract.getJSONObject("thresholds").getInt("server_default_https_port")
+        assertEquals(36881, defaultUdpPort)
+        assertEquals(443, defaultHttpsPort)
+        assertEquals(defaultHttpsPort, ServerBundleParser.parseBundle("pf.example.com").port)
+        assertEquals(
+            "https://pf.example.com/",
+            PlayfastClientNative.buildServerWebPortalUrlStr("pf.example.com#inv=PFI-ABCD-1234"),
+        )
+        assertEquals(
+            "http://127.0.0.1:36882/",
+            PlayfastClientNative.buildServerWebPortalUrlStr("http://127.0.0.1:36882"),
+        )
+
+        val settingsSrc = File(
+            repoRoot,
+            "android/app/src/main/kotlin/com/playfast/android/ui/settings/SettingsScreen.kt",
+        ).readText(Charsets.UTF_8)
+        val authModes = contract.getJSONArray("server_auth_modes")
+        for (i in 0 until authModes.length()) {
+            val m = authModes.getString(i)
+            assertTrue("HomeScreen.kt missing auth mode '$m'", homeSrc.contains("\"$m\""))
+        }
+        val androidAuthTerms = listOf(
+            "登录",
+            "未登录",
+            "未填写中转服务器",
+            "中转服务器",
+            "登录账号",
+            "注册账号",
+            "邮箱",
+            "邮箱验证码",
+            "获取验证码",
+            "邀请码",
+            "打开网页",
+            "退出登录",
+            "注销账号",
+            "始终使用中继",
+        )
+        for (term in androidAuthTerms) {
+            assertTrue(
+                "Android UI missing auth/network term '$term'",
+                settingsSrc.contains(term) || homeSrc.contains(term),
+            )
+        }
+
+        // Shared UI state helpers parity (search, input block messages, relay status, connection stage)
+        assertTrue(PlayfastClientNative.deviceMatchesQueryStr("612970771", "AlpsPC", "alps"))
+        assertTrue(PlayfastClientNative.deviceMatchesQueryStr("612970771", "AlpsPC", "612 970"))
+        assertFalse(PlayfastClientNative.deviceMatchesQueryStr("612970771", "AlpsPC", "macbook"))
+
+        assertEquals("", PlayfastClientNative.formatInputBlockMessageStr(false, 3, 0))
+        assertTrue(PlayfastClientNative.formatInputBlockMessageStr(true, 1, 2500).contains("3s"))
+        assertTrue(PlayfastClientNative.formatInputBlockMessageStr(true, 2, 0).contains("仅观看"))
+        assertTrue(PlayfastClientNative.formatInputBlockMessageStr(true, 4, 0).contains("锁屏"))
+
+        assertEquals("unconfigured", PlayfastClientNative.computeRelayStatusStr(false, false, false))
+        assertEquals("connecting", PlayfastClientNative.computeRelayStatusStr(true, false, false))
+        assertEquals("online", PlayfastClientNative.computeRelayStatusStr(true, true, false))
+        assertEquals("unavailable", PlayfastClientNative.computeRelayStatusStr(true, false, true))
+
+        assertEquals("idle", PlayfastClientNative.computeConnectionStageStr(false, false, false))
+        assertEquals("connecting", PlayfastClientNative.computeConnectionStageStr(true, false, false))
+        assertEquals("loading_frame", PlayfastClientNative.computeConnectionStageStr(true, true, false))
+        assertEquals("connected", PlayfastClientNative.computeConnectionStageStr(true, true, true))
     }
 }

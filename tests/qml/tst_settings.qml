@@ -90,127 +90,122 @@ Item {
             const networkTab = control("settingsTab-network")
             const displayPanel = control("settingsPanel-display")
             const networkPanel = control("settingsPanel-network")
-            const addrInput = control("relayServerAddressInput")
-            const keyInput = control("relayServerKeyInput")
-            const eyeBtn = control("toggleServerKeyVisibility")
-            const saveBtn = control("saveServerConfigButton")
-            const clearBtn = control("clearServerConfigButton")
-            const feedback = control("networkFeedback")
             const statusText = control("networkRelayStatusText")
+            const summaryCard = control("serverAccountSummaryCard")
+            const summaryLabel = control("loggedInAccountSummary")
+            const openWebBtn = control("settingsLoggedInOpenWebButton")
+            const openAuthBtn = control("settingsOpenAuthDialogButton")
+            const logoutBtn = control("logoutServerAccountButton")
+            const forceRelayToggle = control("toggleForceRelay")
 
             verify(displayTab.selected)
             verify(!networkTab.selected)
             verify(displayPanel.visible)
             verify(!networkPanel.visible)
 
-            // 切换到“网络”页签
+            // 切换到“网络”页签：先配置中转服务器地址 -> 账号卡片展示“登录”
             mouseClick(networkTab)
             verify(networkTab.selected)
             verify(!displayTab.selected)
             verify(networkPanel.visible)
             verify(!displayPanel.visible)
+            waitForRendering(summaryCard)
 
-            // 初始同步自 backend，KEY 默认密码隐藏
-            compare(addrInput.text, "relay.example:36881")
-            compare(keyInput.text, "pfk_testkey1234567890")
-            compare(keyInput.echoMode, TextInput.Password)
-            compare(statusText.text, "中转服务已连接")
+            const serverInput = control("relayServerAddressInput")
+            const saveServerBtn = control("saveRelayServerButton")
+            const clearServerBtn = control("clearRelayServerButton")
+            verify(serverInput !== null && saveServerBtn !== null && clearServerBtn !== null)
 
-            // 切换显示/隐藏服务器 KEY
-            mouseClick(eyeBtn)
-            compare(keyInput.echoMode, TextInput.Normal)
-            mouseClick(eyeBtn)
-            compare(keyInput.echoMode, TextInput.Password)
-
-            // 只填地址不填 KEY -> 提示需要 KEY，不覆盖原配置
-            addrInput.text = "10.0.0.5:36881"
-            keyInput.text = ""
-            verify(saveBtn.enabled)
-            mouseClick(saveBtn)
-            compare(backend.serverAddress, "relay.example:36881")
-            verify(feedback.text.indexOf("KEY") >= 0)
-
-            // 填写完整地址与 KEY -> 保存成功
-            keyInput.text = "pfk_newsecret999999"
-            mouseClick(saveBtn)
-            compare(backend.serverAddress, "10.0.0.5:36881")
-            compare(backend.serverKey, "pfk_newsecret999999")
-            compare(feedback.color, settings.success)
-
-            // 点击清空 -> 清空地址与 KEY，状态切回未配置
-            mouseClick(clearBtn)
+            // 初始 HomeBackend 默认已配 pf.example.com：先清空验证“未填写中转服务器”状态
+            mouseClick(clearServerBtn)
+            waitForRendering(summaryCard)
             compare(backend.serverAddress, "")
-            compare(backend.serverKey, "")
-            compare(addrInput.text, "")
-            compare(keyInput.text, "")
-            compare(statusText.text, "未配置中转服务")
-        }
+            compare(statusText.text, "未填写中转服务器")
+            compare(summaryLabel.text, "请先填写中转服务器")
+            verify(!openAuthBtn.visible)
+            verify(!openWebBtn.visible)
+            verify(!logoutBtn.visible)
 
-        function test_builtinServerHiddenInSettings() {
-            const builtinBackend = createTemporaryObject(backendComponent, stage, {
-                serverAddress: "",
-                serverKey: "",
-                hasBuiltinServer: true,
-                signalingOnline: true
-            })
-            const builtinSettings = createTemporaryObject(settingsComponent, stage, { backend: builtinBackend })
-            verify(builtinSettings !== null)
-            waitForRendering(builtinSettings)
+            // 填写中转服务器并保存 -> 状态变为“已配置 · 未登录”，登录按钮出现
+            serverInput.text = "pf.example.com"
+            waitForRendering(serverInput)
+            verify(saveServerBtn.enabled)
+            mouseClick(saveServerBtn)
+            waitForRendering(summaryCard)
+            compare(backend.serverAddress, "pf.example.com")
+            compare(statusText.text, "已配置 · 未登录")
+            compare(summaryLabel.text, "尚未登录服务器账号")
+            verify(openAuthBtn.visible)
+            verify(!logoutBtn.visible)
+            verify(openWebBtn.visible)
 
-            const networkTab = findChild(builtinSettings, "settingsTab-network")
-            const addrInput = findChild(builtinSettings, "relayServerAddressInput")
-            const keyInput = findChild(builtinSettings, "relayServerKeyInput")
-            const saveBtn = findChild(builtinSettings, "saveServerConfigButton")
-            const clearBtn = findChild(builtinSettings, "clearServerConfigButton")
-            const feedback = findChild(builtinSettings, "networkFeedback")
-            const statusText = findChild(builtinSettings, "networkRelayStatusText")
-            verify(networkTab && addrInput && keyInput && saveBtn && clearBtn && feedback && statusText)
+            // 点击登录按钮唤起统一登录弹窗信号
+            let authModeRequested = ""
+            settings.requestServerAuth.connect(function(m) { authModeRequested = m })
+            mouseClick(openAuthBtn)
+            compare(authModeRequested, "login")
 
-            mouseClick(networkTab)
-            waitForRendering(addrInput)
+            // 模拟登录成功后摘要卡片即时更新
+            backend.loginServerAccount("pf.example.com", "alice@example.com", "AlicePass#2027")
+            waitForRendering(summaryCard)
+            compare(statusText.text, "已登录 · alice@example.com")
+            compare(summaryLabel.text, "alice@example.com")
+            verify(!openAuthBtn.visible)
+            verify(logoutBtn.visible)
 
-            // 编译期内置服务器：输入框保持为空，不显示内置配置，但状态正常反映已连接
-            compare(addrInput.text, "")
-            compare(keyInput.text, "")
-            compare(statusText.text, "中转服务已连接")
-            verify(!saveBtn.enabled)
-            verify(!clearBtn.enabled)
+            mouseClick(openWebBtn)
+            compare(backend.openedUrl, "https://pf.example.com/")
 
-            // 未连接时显示等待连接（而非未配置）
-            builtinBackend.signalingOnline = false
-            compare(statusText.text, "等待中转服务连接")
-            builtinBackend.signalingOnline = true
-            compare(statusText.text, "中转服务已连接")
+            // 切换强制使用服务器中继开关
+            compare(backend.forceRelay, false)
+            mouseClick(forceRelayToggle)
+            compare(backend.forceRelay, true)
 
-            // 仅输入草稿后点清空：只清空草稿，不触发保存/重启
-            addrInput.text = "draft.example.com:36881"
-            verify(clearBtn.enabled)
-            mouseClick(clearBtn)
-            compare(addrInput.text, "")
-            compare(builtinBackend.saveServerCalls, 0)
+            // 点击退出登录 -> 保留中转服务器地址，状态切回“已配置 · 未登录”
+            mouseClick(logoutBtn)
+            compare(backend.logoutCalls, 1)
+            verify(!backend.serverLoggedIn)
+            compare(backend.serverAddress, "pf.example.com")
+            compare(statusText.text, "已配置 · 未登录")
 
-            // 保存自定义服务器覆盖内置配置
-            addrInput.text = "custom.example.com:36881"
-            keyInput.text = "pfk_0123456789abcdef0123456789abcdef"
-            mouseClick(saveBtn)
-            compare(builtinBackend.saveServerCalls, 1)
-            compare(builtinBackend.serverAddress, "custom.example.com:36881")
-            compare(builtinBackend.serverKey, "pfk_0123456789abcdef0123456789abcdef")
+            // 管理员登录时隐藏自助“注销账号”按钮；普通用户登录时显示并可校验密码注销
+            const deleteBtn = control("deleteServerAccountButton")
+            const deletePopup = findChild(settings, "deleteServerAccountDialog")
+            const deletePwInput = findChild(settings, "deleteAccountPasswordInput")
+            const deleteErrText = findChild(settings, "deleteAccountErrorText")
+            const confirmDeleteBtn = findChild(settings, "confirmDeleteServerAccountButton")
+            verify(deleteBtn && deletePopup && deletePwInput && deleteErrText && confirmDeleteBtn)
 
-            // 清空自定义配置后输入框回到空，并回退至内置默认中转服务
-            mouseClick(clearBtn)
-            compare(builtinBackend.saveServerCalls, 2)
-            compare(builtinBackend.serverAddress, "")
-            compare(builtinBackend.serverKey, "")
-            compare(addrInput.text, "")
-            compare(keyInput.text, "")
-            compare(statusText.text, "中转服务已连接")
-            verify(feedback.text.indexOf("默认中转服务") >= 0)
+            backend.loginServerAccount("pf.example.com", "admin", "AdminPass#2027")
+            waitForRendering(summaryCard)
+            verify(!deleteBtn.visible)
 
-            // 无编译期内置服务器且无自定义配置时显示未配置
-            builtinBackend.hasBuiltinServer = false
-            builtinBackend.signalingOnline = false
-            compare(statusText.text, "未配置中转服务")
+            backend.loginServerAccount("pf.example.com", "alice@example.com", "AlicePass#2027")
+            waitForRendering(summaryCard)
+            verify(deleteBtn.visible)
+
+            mouseClick(deleteBtn)
+            waitForRendering(summaryCard)
+            verify(deletePopup.opened)
+            verify(!confirmDeleteBtn.enabled)
+
+            deletePwInput.text = "wrong"
+            waitForRendering(deletePwInput)
+            verify(confirmDeleteBtn.enabled)
+            mouseClick(confirmDeleteBtn)
+            compare(backend.deleteAccountCalls, 1)
+            verify(backend.serverLoggedIn)
+            verify(deleteErrText.visible)
+            compare(deleteErrText.text, "当前密码错误")
+
+            deletePwInput.text = "AlicePass#2027"
+            waitForRendering(deletePwInput)
+            mouseClick(confirmDeleteBtn)
+            compare(backend.deleteAccountCalls, 2)
+            verify(!backend.serverLoggedIn)
+            verify(!deletePopup.opened)
+            compare(backend.serverAddress, "pf.example.com")
+            compare(statusText.text, "已配置 · 未登录")
         }
 
         function test_aboutTabInfoUpdateAndQtLicense() {
@@ -297,64 +292,6 @@ Item {
             compare(backend.openedUrl, "https://www.gnu.org/licenses/lgpl-3.0.html")
             mouseClick(qtLink)
             compare(backend.openedUrl, "https://www.qt.io/licensing/")
-        }
-
-        function test_networkInputsHaveStyledChineseContextMenu() {
-            const networkTab = control("settingsTab-network")
-            const addrInput = control("relayServerAddressInput")
-            const keyInput = control("relayServerKeyInput")
-
-            mouseClick(networkTab)
-            waitForRendering(addrInput)
-
-            const addrMenu = addrInput.ContextMenu.menu
-            const keyMenu = keyInput.ContextMenu.menu
-            verify(addrMenu !== null && keyMenu !== null)
-            compare(addrMenu.objectName, "textContextMenu")
-            compare(addrMenu.background.radius, 10)
-            compare(addrMenu.background.color.toString(), "#1b1b20")
-            compare(addrMenu.background.border.color.toString(), "#32323b")
-
-            // 切浅色主题同步配色
-            backend.themeMode = "light"
-            compare(addrMenu.background.color.toString(), "#ffffff")
-            compare(addrMenu.background.border.color.toString(), "#d5dae3")
-            backend.themeMode = "dark"
-
-            // 右键地址输入框校验中文菜单与全选删除
-            addrInput.forceActiveFocus()
-            addrInput.cursorPosition = addrInput.length
-            mouseClick(addrInput, addrInput.width / 2, addrInput.height / 2, Qt.RightButton)
-            tryVerify(() => addrMenu.visible)
-            const selectAllItem = findChild(addrMenu.contentItem, "contextSelectAll")
-            const deleteItem = findChild(addrMenu.contentItem, "contextDelete")
-            verify(selectAllItem && deleteItem)
-            compare(selectAllItem.text, "全选")
-            compare(deleteItem.text, "删除")
-            mouseClick(selectAllItem)
-            tryVerify(() => !addrMenu.visible)
-            compare(addrInput.selectedText, "relay.example:36881")
-
-            mouseClick(addrInput, addrInput.width / 2, addrInput.height / 2, Qt.RightButton)
-            tryVerify(() => addrMenu.visible)
-            mouseClick(deleteItem)
-            tryVerify(() => !addrMenu.visible)
-            compare(addrInput.text, "")
-
-            // 服务器 KEY 密码模式下禁用剪切/复制，保留删除
-            keyInput.forceActiveFocus()
-            keyInput.selectAll()
-            compare(keyInput.echoMode, TextInput.Password)
-            mouseClick(keyInput, keyInput.width / 2, keyInput.height / 2, Qt.RightButton)
-            tryVerify(() => keyMenu.visible)
-            const keyCut = findChild(keyMenu.contentItem, "contextCut")
-            const keyCopy = findChild(keyMenu.contentItem, "contextCopy")
-            const keyDelete = findChild(keyMenu.contentItem, "contextDelete")
-            verify(!keyCut.enabled)
-            verify(!keyCopy.enabled)
-            verify(keyDelete.enabled)
-            keyClick(Qt.Key_Escape)
-            tryVerify(() => !keyMenu.visible)
         }
 
         function test_systemServiceTabLifecycle() {

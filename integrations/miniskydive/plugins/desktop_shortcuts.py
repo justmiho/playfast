@@ -16,7 +16,7 @@ from os_backend import get_host_os_backend
 from . import BridgePlugin, PluginManager
 
 
-_WIN_PATH_LIKE_RE = re.compile(r"^(?:[A-Za-z]:\\|\\\\[^\\]+\\)")
+_RAW_UNESCAPED_WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:\\(?!\\)|\\\\[^\\]+\\(?!\\))")
 _DOUBLE_ESCAPE_RE = re.compile(r'\\(["\\nrt])')
 _SINGLE_ESCAPE_RE = re.compile(r"\\(['\\nrt])")
 _ESCAPE_MAP = {'"': '"', "'": "'", "\\": "\\", "n": "\n", "r": "\r", "t": "\t"}
@@ -28,18 +28,20 @@ def _unquote_arg(raw_body: str) -> str:
         return ""
     if body[0] == '"' and body[-1] == '"' and len(body) >= 2:
         inner = body[1:-1]
+        # Intercept unescaped raw Windows paths (e.g. `C:\temp\new\report.txt`) BEFORE json.loads,
+        # which would otherwise turn `\t`, `\n`, `\r`, `\b`, `\f` into control characters.
+        if _RAW_UNESCAPED_WIN_PATH_RE.match(inner):
+            return inner.replace(r"\"", '"')
         try:
             val = json.loads(body)
             if isinstance(val, str):
                 return val
         except Exception:
             pass
-        if _WIN_PATH_LIKE_RE.match(inner):
-            return inner.replace(r"\"", '"')
         return _DOUBLE_ESCAPE_RE.sub(lambda m: _ESCAPE_MAP[m.group(1)], inner)
     if body[0] == "'" and body[-1] == "'" and len(body) >= 2:
         inner = body[1:-1]
-        if _WIN_PATH_LIKE_RE.match(inner):
+        if _RAW_UNESCAPED_WIN_PATH_RE.match(inner):
             return inner.replace(r"\'", "'")
         return _SINGLE_ESCAPE_RE.sub(lambda m: _ESCAPE_MAP[m.group(1)], inner)
     return body
@@ -89,30 +91,29 @@ class DesktopShortcutsPlugin(BridgePlugin):
 
         def _patched_parse_action_line(raw_line: str) -> ActionCommand | None:
             line = parser_mod._clean_line(raw_line)
-            if (
-                line
-                and not line.startswith(("#", "```", "{", "<"))
-                and "DSML|" not in line
-                and "DSML｜" not in line
-            ):
+            if line and not line.startswith(("#", "```", "{", "<")):
                 parts = line.split(None, 1)
                 if parts:
                     verb = parts[0].lower()
                     body = parts[1] if len(parts) == 2 else ""
-                    if verb in ("focus_window", "activate_window"):
-                        if not (body.strip().startswith(('"', "'"))):
-                            body = parser_mod._strip_inline_comment(body)
-                        query = _unquote_arg(body).strip()
-                        if query:
-                            return ActionCommand(verb="focus_window", args={"query": query}, raw=line)
-                    elif verb == "paste":
-                        text_val = _unquote_arg(body)
-                        if text_val != "":
-                            return ActionCommand(verb="paste", args={"text": text_val}, raw=line)
+                    body_s = body.strip()
+                    is_quoted_body = len(body_s) >= 2 and body_s[0] in ('"', "'") and body_s[-1] == body_s[0]
+                    if is_quoted_body or ("DSML|" not in line and "DSML｜" not in line):
+                        if verb in ("focus_window", "activate_window"):
+                            if not body_s.startswith(('"', "'")):
+                                body = parser_mod._strip_inline_comment(body)
+                            query = _unquote_arg(body).strip()
+                            if query:
+                                return ActionCommand(verb="focus_window", args={"query": query}, raw=line)
+                        elif verb == "paste":
+                            text_val = _unquote_arg(body)
+                            if text_val != "":
+                                return ActionCommand(verb="paste", args={"text": text_val}, raw=line)
             return orig_parse_action_line(raw_line)
 
+        dsml_pat = getattr(parser_mod, "_DSML", r"(?:｜｜DSML｜｜|\|\|DSML\|\||[｜|]DSML[｜|])")
         dsml_param_re = re.compile(
-            r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+            rf'<{dsml_pat}\s*parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</{dsml_pat}\s*parameter\s*>',
             re.DOTALL,
         )
 

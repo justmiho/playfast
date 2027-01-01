@@ -14,6 +14,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -23,6 +25,9 @@ constexpr uint16_t kControlProtocolVersion = 2;
 constexpr size_t kControlFrameHeaderSize = 4;
 constexpr size_t kMaxControlPayload = 266240; // 260 KiB（完整容纳 256x256 未压缩 RGBA32 光标或 256 KiB 剪贴板文本 + 协议头）
 constexpr size_t kMaxClipboardBytes = 256 * 1024;
+constexpr size_t kMaxClipboardPngBytes = 32u * 1024u * 1024u; // 32 MiB
+constexpr size_t kMaxFileManifestEntries = 512;
+constexpr size_t kMaxFileRelPathBytes = 512;
 constexpr size_t kMaxDisplayCount = 32;
 constexpr size_t kMaxDisplayModeCount = 64;
 
@@ -111,6 +116,10 @@ enum class ControlMessageType : uint8_t {
     lock_state = 19,
     unlock_request = 20,
     unlock_result = 21,
+    set_privacy_screen = 22,
+    privacy_state = 23,
+    file_clipboard_manifest = 24,
+    file_pull_request = 25,
 };
 
 enum class ClipboardFormat : uint8_t {
@@ -145,6 +154,7 @@ struct AuthInitMsg {
     uint32_t client_codec_mask = 0;
     pf_codec preferred_codec = static_cast<pf_codec>(0);
     pf_chroma preferred_chroma = PF_CHROMA_420;
+    bool use_owner_secret = false; // true = 同账号免配对直连（使用持久 owner_secret 执行 SPAKE2）
     uint32_t preferred_bitrate_kbps = 0;
     uint32_t media_client_id = 0;
     std::string expected_device_id; // 可空（局域网直连未指定 ID 时）
@@ -290,6 +300,65 @@ struct UnlockResultMsg {
     uint32_t request_id = 0; // 可选 trailing u32，用于过滤过期回包
 };
 
+struct SetPrivacyScreenMsg {
+    bool enabled = false;
+};
+
+struct PrivacyStateMsg {
+    bool supported = false;
+    bool enabled = false;
+};
+
+struct FileManifestEntry {
+    bool is_dir = false;
+    uint64_t size_bytes = 0;
+    uint64_t mtime_unix_sec = 0;
+    std::string rel_path_utf8; // 统一使用 '/' 分隔的相对路径，不含 '..' 与盘符
+};
+
+struct FileClipboardManifestMsg {
+    uint64_t manifest_id = 0;
+    std::vector<FileManifestEntry> entries;
+};
+
+struct FilePullRequestMsg {
+    uint64_t request_id = 0;
+    uint64_t manifest_id = 0;
+    uint32_t entry_index = 0;
+};
+
+// QUIC 独立单向数据流（Bulk Unidirectional Stream）首部定义（不占用 Stream 0 控制流，零队头阻塞）。
+enum class BulkStreamKind : uint8_t {
+    clipboard_png = 1,
+    dropped_file = 2,
+    pulled_file = 3,
+};
+
+struct BulkStreamHeader {
+    BulkStreamKind kind = BulkStreamKind::clipboard_png;
+    // clipboard_png / dropped_file / pulled_file 通用净荷字节数
+    uint64_t payload_bytes = 0;
+    // dropped_file 专用字段
+    uint64_t batch_id = 0;
+    uint32_t file_index = 0;
+    uint32_t batch_total_files = 0;
+    uint64_t total_batch_bytes = 0;
+    uint64_t mtime_unix_sec = 0;
+    bool is_dir = false;
+    std::string rel_path_utf8;
+    // pulled_file 专用字段
+    uint64_t request_id = 0;
+    uint64_t manifest_id = 0;
+    uint32_t entry_index = 0;
+    uint8_t status = 0; // 0 = ok, 1 = error / not found / denied
+};
+
+enum class BulkHeaderParseResult : uint8_t {
+    need_more = 0,
+    ok = 1,
+    invalid = 2,
+};
+
 std::vector<uint8_t> encode_auth_init(const AuthInitMsg &msg);
 bool decode_auth_init(const uint8_t *payload, size_t len, AuthInitMsg &out);
 
@@ -344,6 +413,46 @@ bool decode_unlock_request(const uint8_t *payload, size_t len, UnlockRequestMsg 
 std::vector<uint8_t> encode_unlock_result(const UnlockResultMsg &msg);
 bool decode_unlock_result(const uint8_t *payload, size_t len, UnlockResultMsg &out);
 std::vector<uint8_t> encode_agent_session(const uint8_t *payload, size_t len);
+std::vector<uint8_t> encode_set_privacy_screen(const SetPrivacyScreenMsg &msg);
+bool decode_set_privacy_screen(const uint8_t *payload, size_t len, SetPrivacyScreenMsg &out);
+std::vector<uint8_t> encode_privacy_state(const PrivacyStateMsg &msg);
+bool decode_privacy_state(const uint8_t *payload, size_t len, PrivacyStateMsg &out);
+std::vector<uint8_t> encode_file_clipboard_manifest(const FileClipboardManifestMsg &msg);
+bool decode_file_clipboard_manifest(const uint8_t *payload, size_t len, FileClipboardManifestMsg &out);
+std::vector<uint8_t> encode_file_pull_request(const FilePullRequestMsg &msg);
+bool decode_file_pull_request(const uint8_t *payload, size_t len, FilePullRequestMsg &out);
+
+bool is_safe_relative_transfer_path(const std::string &rel_path_utf8);
+std::vector<uint8_t> encode_bulk_clipboard_png_header(uint64_t png_bytes);
+std::vector<uint8_t> encode_bulk_dropped_file_header(const BulkStreamHeader &hdr);
+std::vector<uint8_t> encode_bulk_pulled_file_header(const BulkStreamHeader &hdr);
+BulkHeaderParseResult decode_bulk_stream_header(const uint8_t *data, size_t len, BulkStreamHeader &out,
+                                                size_t &consumed_bytes);
+
+// 多路 QUIC 单向大容量数据流（Bulk Unidirectional Stream）接收解复用器：
+// 自动处理任意分片拆包下的首部解析、最大首部长度保护与流异常中止清理。
+class InboundBulkStreamDemux {
+public:
+    using HeaderCallback = std::function<bool(int64_t stream_id, const BulkStreamHeader &hdr)>;
+    using PayloadCallback =
+        std::function<void(int64_t stream_id, const BulkStreamHeader &hdr, const uint8_t *data, size_t len, bool fin)>;
+    using AbortedCallback = std::function<void(int64_t stream_id)>;
+
+    void on_data(int64_t stream_id, const uint8_t *data, size_t len, bool fin, const HeaderCallback &on_header,
+                 const PayloadCallback &on_payload);
+    void on_closed(int64_t stream_id, bool aborted, const AbortedCallback &on_aborted);
+    void clear();
+
+private:
+    static constexpr size_t kMaxHeaderBufferBytes = 2048;
+    struct StreamSlot {
+        bool header_parsed = false;
+        bool discard = false;
+        BulkStreamHeader header{};
+        std::vector<uint8_t> header_buf;
+    };
+    std::map<int64_t, StreamSlot> streams_;
+};
 
 // 流式帧解码器：应对 QUIC stream 任意拆包/粘包。
 struct DecodedControlFrame {

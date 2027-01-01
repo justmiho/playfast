@@ -73,7 +73,7 @@ private:
     mutable std::mutex mutex_;
     std::mutex held_input_mutex_;
     uint32_t held_mouse_mask_ = 0; // bit0=L, bit1=R, bit2=M, bit3=X1, bit4=X2
-    std::array<bool, 256> held_vks_{};
+    std::array<uint8_t, 256> held_vks_{}; // bit0=held, bit1=KEYEVENTF_EXTENDEDKEY
     void *stdin_write_ = nullptr;
     bool stdin_overlapped_ = false;
     std::atomic<void *> stdin_abort_event_{nullptr};

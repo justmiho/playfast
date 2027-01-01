@@ -1,9 +1,8 @@
-// playfast-server：独立跨平台信令 + 高并发 4 字节裸 UDP 中继服务端。
+// playfast-server：独立跨平台信令 + 高并发 4 字节裸 UDP 中继 + 纯净 HTTP 账密与统一网页门户后端。
 //
 // 特点：
-//   - 默认信令与中继复用单 UDP 端口（PF_DEFAULT_SERVER_PORT = 36881），支持 --port / -p 自定义端口；
-//   - 首次启动自动生成高熵防探测密钥（server.key）并在日志醒目打印一次，后续启动静默加载绝不打印明文；
-//     传入 --reset-key 启动可重新生成密钥、废止旧会话并再次打印一次；
+//   - UDP :36881 承载信令与 4B 零拷贝中继；HTTP 127.0.0.1:36882 承载 /api/v1/* 与统一网页门户（公网 HTTPS 交由前置 Caddy 处理）；
+//   - 首次启动自动创建 admin 管理员账号并单次醒目打印初始密码；
 //   - 零 GUI / FFmpeg / D3D11 依赖，Windows 原生 RIO 与 Linux SO_REUSEPORT+CBPF+recvmmsg/sendmmsg 双高性能后端。
 
 #include "server_instance.h"
@@ -44,14 +43,17 @@ bool parse_u32(const char *s, uint32_t max_val, uint32_t &out)
 void print_usage()
 {
     std::fprintf(stderr,
-                 "playfast-server %s - single-port signaling & zero-copy 4B UDP relay server\n"
+                 "playfast-server %s - UDP signaling/relay + HTTP account & web portal backend\n"
                  "\n"
                  "usage: playfast-server [options]\n"
-                 "  -p, --port <1..65535>        Single UDP port for signaling + relay (default: %u)\n"
-                 "  --bind <ipv4>                Local bind IPv4 address (default: 0.0.0.0)\n"
-                 "  --reset-key                  Regenerate server.key, print the new key once, and run\n"
-                 "  --data-dir <dir>             Directory for server.key and devices.tab (default: ./data)\n"
-                 "  --max-session-kbps <kbps>    Per-session relay bandwidth cap, 0=unlimited (default: 20000)\n"
+                 "  -p, --port <1..65535>        UDP port for signaling & relay (default: %u)\n"
+                 "  --http-port <1..65535>       TCP port for HTTP API & Web Portal behind Caddy (default: 36882)\n"
+                 "  --http-bind <ipv4>           Bind IPv4 for HTTP API & Web Portal (default: 127.0.0.1)\n"
+                 "  --bind <ipv4>                Local bind IPv4 address for UDP relay (default: 0.0.0.0)\n"
+                 "  --data-dir <dir>             Directory for auth_store.json & devices.tab (default: ./data)\n"
+                 "  --reset-admin-password       Reset 'admin' password, print the new password once, and run\n"
+                 "  --admin-password <pw>        Set initial/reset 'admin' password explicitly (or env PF_ADMIN_PASSWORD)\n"
+                 "  --max-session-kbps <kbps>    Default per-session relay bandwidth cap, 0=unlimited (default: 20000)\n"
                  "  --workers <n>                Relay worker threads (Linux single-port CBPF or multi-port)\n"
                  "  --relay-port <base_port>     Optional extra relay port base for multi-core Windows pools\n"
                  "  --public-ip <ipv4>           Optional public IPv4 advertised in relay grants\n"
@@ -71,6 +73,23 @@ int main(int argc, char *argv[])
     pf::srv::ServerConfig cfg{};
     uint32_t stats_interval_sec = 30;
     uint32_t duration_sec = 0;
+
+#if defined(_WIN32)
+    {
+        char *env_pw = nullptr;
+        size_t env_len = 0;
+        if (_dupenv_s(&env_pw, &env_len, "PF_ADMIN_PASSWORD") == 0 && env_pw != nullptr) {
+            if (*env_pw != '\0') {
+                cfg.admin_password_override = env_pw;
+            }
+            std::free(env_pw);
+        }
+    }
+#else
+    if (const char *env_pw = std::getenv("PF_ADMIN_PASSWORD"); env_pw != nullptr && *env_pw != '\0') {
+        cfg.admin_password_override = env_pw;
+    }
+#endif
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -94,12 +113,34 @@ int main(int argc, char *argv[])
                 return 2;
             }
             cfg.port = static_cast<uint16_t>(p);
+        } else if (arg == "--http-port" || arg == "--https-port") {
+            const char *val = need("--http-port");
+            uint32_t hp = 0;
+            if (val == nullptr || !parse_u32(val, 65535u, hp) || hp == 0) {
+                std::fprintf(stderr, "playfast-server: invalid --http-port (must be 1..65535)\n");
+                return 2;
+            }
+            cfg.http_port = static_cast<uint16_t>(hp);
         } else if (arg == "--bind") {
             const char *val = need("--bind");
             if (val == nullptr) {
                 return 2;
             }
             cfg.bind_ip = val;
+        } else if (arg == "--http-bind" || arg == "--admin-bind") {
+            const char *val = need("--http-bind");
+            if (val == nullptr) {
+                return 2;
+            }
+            cfg.http_bind_ip = val;
+        } else if (arg == "--reset-admin-password") {
+            cfg.reset_admin_password = true;
+        } else if (arg == "--admin-password") {
+            const char *val = need("--admin-password");
+            if (val == nullptr) {
+                return 2;
+            }
+            cfg.admin_password_override = val;
         } else if (arg == "--reset-key") {
             cfg.reset_key = true;
         } else if (arg == "--data-dir") {
@@ -186,11 +227,11 @@ int main(int argc, char *argv[])
     }
 
     const pf::srv::ServerStatsSnapshot init_s = server.snapshot_stats();
+    const std::string http_ip = cfg.http_bind_ip.empty() ? "127.0.0.1" : cfg.http_bind_ip;
     std::fprintf(stderr,
-                 "[server] listening on UDP %s:%u (single-port signaling+relay, backend=%s, workers=%zu, "
-                 "max_session_kbps=%u, key_id=%s)\n",
+                 "[server] listening on UDP %s:%u (signaling+relay, backend=%s, workers=%zu) & HTTP %s:%u (portal+API)\n",
                  cfg.bind_ip.c_str(), static_cast<unsigned>(init_s.signaling_port), init_s.io_backend.c_str(),
-                 init_s.relay_ports.size(), cfg.max_session_kbps, init_s.key_id_hex.c_str());
+                 init_s.relay_ports.size(), http_ip.c_str(), static_cast<unsigned>(init_s.http_port));
     std::fflush(stderr);
 
     const auto start_tp = std::chrono::steady_clock::now();

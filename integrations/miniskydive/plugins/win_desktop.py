@@ -5,12 +5,14 @@ process launch, UIPI error rewriting) live strictly inside `os_backend/` per
 `docs/miniskydive-upstream-sync.md` §一.2.
 
 Surface philosophy ("Minimalist Prompt, Complete Underlying State Machine"):
-  - Zero new mouse tool names added to the AI System Prompt (only tiny optional `[left|right|middle]`,
-    `[MS]`, and `[X Y]` parameter tags on existing upstream `click`, `drag`, `mouse_down`, `mouse_up`).
+  - Zero new mouse tool names added to the AI System Prompt (only tiny optional `[left|right|middle]`
+    and `[MS]` parameter tags on existing upstream `click` and `drag`, while `mouse_down` / `mouse_up`
+    — like `long_press`, `triple_click`, and `hover` — are hidden from the System Prompt to reduce
+    fast-executor cognitive load and kept silently compatible in the underlying layers).
   - Tolerant parser + wire translator supporting:
       * `click X Y [left|right|middle] [MS]` (single click, right/middle click, or timed hold-and-release)
       * `drag X1 Y1 X2 Y2 [X3 Y3 ...] [left|right|middle]` + DSML `drag(x, y, x2, y2)` aliases
-      * `mouse_down [X Y] [left|right|middle]` & `mouse_up [X Y] [left|right|middle]` (in-place or drag release)
+      * `mouse_down [X Y] [left|right|middle]` & `mouse_up [X Y] [left|right|middle]` (silent compatibility: in-place or drag release, crosshair calibration, and anti-stuck release)
       * Silent parser-only aliases (`long_press`, `triple_click`, `hover`) without prompt bloat
   - Automatic anti-stuck-button release whenever a task finishes, fails, pauses, aborts, or disconnects.
 """
@@ -109,18 +111,27 @@ class WinDesktopPlugin(BridgePlugin):
         from skydive_agent.types import ActionCommand, ActionResult
 
         # 1. Minimalist Prompt update: 0 new verb names, 0 extra prose rules — only compact optional tags
-        #    on the 4 existing upstream mouse lines.
-        prompt_replacements = (
+        #    on `click` and `drag`, while removing `mouse_down` and `mouse_up` from the System Prompt
+        #    (kept silently compatible in parser / DSML / wire / executor / anti-stuck release).
+        prompt_tag_replacements = (
             ("     click X Y [left|right|middle]\n", "     click X Y [left|right|middle] [MS]\n"),
             ("     drag X1 Y1 X2 Y2\n", "     drag X1 Y1 X2 Y2 [left|right|middle]\n"),
-            ("     mouse_down X Y\n", "     mouse_down X Y [left|right|middle]\n"),
-            ("     mouse_up X Y\n", "     mouse_up [X Y]\n"),
+        )
+        prompt_removals = (
+            "     mouse_down X Y [left|right|middle]\n",
+            "     mouse_down X Y\n",
+            "     mouse_up [X Y]\n",
+            "     mouse_up X Y\n",
         )
         tpl = prompts_mod._SYSTEM_PROMPT_TEMPLATE
         tpl_changed = False
-        for old_line, new_line in prompt_replacements:
+        for old_line, new_line in prompt_tag_replacements:
             if new_line not in tpl and old_line in tpl:
                 tpl = tpl.replace(old_line, new_line, 1)
+                tpl_changed = True
+        for rm_line in prompt_removals:
+            if rm_line in tpl:
+                tpl = tpl.replace(rm_line, "")
                 tpl_changed = True
         if tpl_changed:
             prompts_mod._SYSTEM_PROMPT_TEMPLATE = tpl
@@ -143,7 +154,7 @@ class WinDesktopPlugin(BridgePlugin):
                     verb = parts[0].lower()
                     body = parts[1].strip() if len(parts) == 2 else ""
 
-                    if verb in ("click", "right_click"):
+                    if verb in ("click", "right_click", "middle_click"):
                         toks = _split_clean_tokens(body)
                         coords, btn, hold_ms, count = _extract_button_and_options(
                             toks, parse_wait_ms=parser_mod._parse_wait_ms
@@ -154,13 +165,18 @@ class WinDesktopPlugin(BridgePlugin):
                                 if len(coords) >= 3 and hold_ms is None:
                                     hold_ms = max(40, min(10000, int(parser_mod._parse_wait_ms(coords[2]))))
                                 args: dict[str, Any] = {"x": x, "y": y}
-                                if verb == "click" and btn is not None:
-                                    args["button"] = btn
+                                if verb == "middle_click":
+                                    args["button"] = "middle"
+                                    out_verb = "click"
+                                else:
+                                    out_verb = verb
+                                    if verb == "click" and btn is not None:
+                                        args["button"] = btn
                                 if hold_ms is not None:
                                     args["ms"] = hold_ms
                                 if count is not None and count > 1:
                                     args["count"] = count
-                                return ActionCommand(verb=verb, args=args, raw=stripped)
+                                return ActionCommand(verb=out_verb, args=args, raw=stripped)
                             except (ValueError, TypeError, OverflowError):
                                 pass
 
@@ -259,8 +275,9 @@ class WinDesktopPlugin(BridgePlugin):
 
             return orig_parse_action_line(raw_line)
 
+        dsml_pat = getattr(parser_mod, "_DSML", r"(?:｜｜DSML｜｜|\|\|DSML\|\||[｜|]DSML[｜|])")
         dsml_param_re = re.compile(
-            r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+            rf'<{dsml_pat}\s*parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</{dsml_pat}\s*parameter\s*>',
             re.DOTALL,
         )
 
@@ -276,6 +293,11 @@ class WinDesktopPlugin(BridgePlugin):
                 if x1 is not None and y1 is not None and x2 is not None and y2 is not None:
                     suffix = f" {btn}" if btn in _BUTTON_NAMES else ""
                     return f"drag {x1} {y1} {x2} {y2}{suffix}"
+            if v == "middle_click":
+                x_val = params.get("x", params.get("cx"))
+                y_val = params.get("y", params.get("cy"))
+                if x_val is not None and y_val is not None:
+                    return f"click {x_val} {y_val} middle"
             if v == "click":
                 x_val = params.get("x", params.get("cx"))
                 y_val = params.get("y", params.get("cy"))
@@ -423,7 +445,7 @@ class WinDesktopPlugin(BridgePlugin):
                 if rv in ("long_press", "mouse_down", "mouse_up") and "x" in ra and "y" in ra:
                     proxy_cmd = ActionCommand(verb="click", args={"x": ra["x"], "y": ra["y"]}, raw=r.command.raw)
                     if roi_zoom_mod is not None:
-                        act_fr = roi_zoom_mod._CMD_ACTION_FRAMES.get(id(r.command))
+                        act_fr = roi_zoom_mod.get_cmd_action_frame(r.command)
                         if act_fr is not None:
                             roi_zoom_mod.record_cmd_action_frame(proxy_cmd, act_fr)
                     adapted.append(

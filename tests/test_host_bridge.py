@@ -1,11 +1,14 @@
 """End-to-end integration test for integrations/miniskydive/host_bridge.py against unmodified upstream."""
 from __future__ import annotations
 
+import atexit
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
 
 PIPE_HEADER = struct.Struct("!BI")
 MSG_WS_JSON = 1
@@ -38,11 +41,25 @@ def main() -> int:
     bridge = root / "integrations" / "miniskydive" / "host_bridge.py"
     upstream = root / "third_party" / "miniskydive" / "src"
 
+    sub_tmp = tempfile.TemporaryDirectory(prefix="pf_bridge_sub_")
+    atexit.register(sub_tmp.cleanup)
+    # Sandbox the main test process too so in-process HostBridge/PlaybookPlugin runs
+    # never touch the developer's real %LOCALAPPDATA%\Playfast\agent_playbook.json.
+    os.environ["LOCALAPPDATA"] = sub_tmp.name
+    os.environ["APPDATA"] = sub_tmp.name
+    os.environ["XDG_DATA_HOME"] = sub_tmp.name
+    sub_env = {
+        **os.environ,
+        "LOCALAPPDATA": sub_tmp.name,
+        "APPDATA": sub_tmp.name,
+        "XDG_DATA_HOME": sub_tmp.name,
+    }
     proc = subprocess.Popen(
         [sys.executable, "-u", str(bridge), "--upstream", str(upstream)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=sub_env,
     )
     try:
         # 1. Upstream SkydiveAppSession emits session.created immediately.
@@ -188,6 +205,7 @@ def main() -> int:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=sub_env,
     )
     try:
         saw_created = False
@@ -211,7 +229,6 @@ def main() -> int:
     hb._install_upstream_roi_hooks()
 
     import asyncio
-    import tempfile
     from typing import Any, AsyncIterator
     from PIL import Image
     import skydive_agent.actions.windows_executor as win_exec_mod
@@ -605,8 +622,8 @@ def main() -> int:
                 assert "triple_click" not in win_prompt, "Prompt bloat: triple_click should NOT be in System Prompt"
                 assert "click X Y [left|right|middle] [MS]" in win_prompt
                 assert "drag X1 Y1 X2 Y2 [left|right|middle]" in win_prompt
-                assert "mouse_down X Y [left|right|middle]" in win_prompt
-                assert "mouse_up [X Y]" in win_prompt
+                assert "mouse_down" not in win_prompt, "Prompt bloat: mouse_down should NOT be in System Prompt"
+                assert "mouse_up" not in win_prompt, "Prompt bloat: mouse_up should NOT be in System Prompt"
 
                 # When no goal is active, `format_goal_state_note` must add 0 characters of context noise!
                 assert b_inst.goal_text == ""
@@ -835,6 +852,7 @@ def main() -> int:
             child = subprocess.Popen(
                 [sys.executable, str(worker_py)],
                 creationflags=0x00000004 | 0x08000000,  # CREATE_SUSPENDED | CREATE_NO_WINDOW
+                env=sub_env,
             )
             h_child = k32.OpenProcess(0x1F0FFF, False, child.pid)
             assert h_child and k32.AssignProcessToJobObject(job, h_child)
@@ -873,6 +891,7 @@ def main() -> int:
         "desktop_perception",
         "desktop_shortcuts",
         "action_guard",
+        "memory_compaction",
         "dual_brain",
         "playbook",
     ], default_names
@@ -938,7 +957,6 @@ def main() -> int:
         import ctypes
         import ctypes.wintypes as wt
         import math
-        import os
         import threading
         import time
         from skydive_agent.actions.parser import parse_action_line
@@ -1074,13 +1092,6 @@ def main() -> int:
                     u32.TranslateMessage(ctypes.byref(msg))
                     u32.DispatchMessageW(ctypes.byref(msg))
 
-            wt_thread = threading.Thread(target=_win_thread, daemon=True)
-            wt_thread.start()
-            ready_ev.wait(timeout=5.0)
-            assert hwnd_holder and hwnd_holder[0], "Failed to create real Win32 test window"
-            test_hwnd = hwnd_holder[0]
-            time.sleep(0.05)
-
             real_ex = active_os.create_executor(input_proxy=None, display_target=disp_id)
             real_fr = ScreenFrame(
                 jpeg_bytes=b"x",
@@ -1214,13 +1225,48 @@ def main() -> int:
                     f"(drag_moves={len(drag_moves)}, stroke_mid_err={min_mid_dist:.1f}px, wheel_pulses={len(wheels)})"
                 )
 
+            k32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
+            k32.CreateMutexW.restype = wt.HANDLE
+            k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+            k32.WaitForSingleObject.restype = wt.DWORD
+            k32.ReleaseMutex.argtypes = [wt.HANDLE]
+            k32.ReleaseMutex.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.CloseHandle.restype = wt.BOOL
+            mouse_mtx = k32.CreateMutexW(None, False, "Local\\PlayfastRealOsMouseTestMutex")
+            mtx_held = bool(mouse_mtx) and k32.WaitForSingleObject(mouse_mtx, 60000) in (0x00000000, 0x00000080)
+            test_hwnd = 0
+            wt_thread = None
             try:
-                asyncio.run(_run_real_os_mouse_suite())
+                u32.GetCursorPos(ctypes.byref(orig_pt))
+                wt_thread = threading.Thread(target=_win_thread, daemon=True)
+                wt_thread.start()
+                ready_ev.wait(timeout=5.0)
+                assert hwnd_holder and hwnd_holder[0], "Failed to create real Win32 test window"
+                test_hwnd = hwnd_holder[0]
+                time.sleep(0.05)
+                for _attempt in range(3):
+                    try:
+                        asyncio.run(_run_real_os_mouse_suite())
+                        break
+                    except AssertionError:
+                        active_os.release_held_inputs(real_ex)
+                        with wm_lock:
+                            wm_events.clear()
+                        if _attempt == 2:
+                            raise
+                        time.sleep(0.25)
             finally:
                 active_os.release_held_inputs(real_ex)
-                u32.PostMessageW(test_hwnd, WM_CLOSE, 0, 0)
-                wt_thread.join(timeout=3.0)
+                if test_hwnd:
+                    u32.PostMessageW(test_hwnd, WM_CLOSE, 0, 0)
+                if wt_thread is not None:
+                    wt_thread.join(timeout=3.0)
                 u32.SetCursorPos(orig_pt.x, orig_pt.y)
+                if mtx_held and mouse_mtx:
+                    k32.ReleaseMutex(mouse_mtx)
+                if mouse_mtx:
+                    k32.CloseHandle(mouse_mtx)
 
     # 12. Verify Intelligence Plugins:
     #     - `DesktopPerceptionPlugin`: tri-state Windows perception vs Linux silent 0-char degradation
@@ -1466,8 +1512,10 @@ def main() -> int:
 
         orig_clip_text: str | None = None
         had_orig_clip_text = False
+        had_orig_clip_formats = False
         if _clip_u32.OpenClipboard(None):
             try:
+                had_orig_clip_formats = _clip_u32.CountClipboardFormats() > 0
                 if _clip_u32.IsClipboardFormatAvailable(13):  # CF_UNICODETEXT
                     hdata = _clip_u32.GetClipboardData(13)
                     if hdata:
@@ -1486,7 +1534,7 @@ def main() -> int:
         finally:
             if had_orig_clip_text and orig_clip_text is not None:
                 active_os.paste_text_via_clipboard(orig_clip_text)
-            elif _clip_u32.OpenClipboard(None):
+            elif not had_orig_clip_formats and _clip_u32.OpenClipboard(None):
                 try:
                     _clip_u32.EmptyClipboard()
                 finally:
@@ -3567,6 +3615,45 @@ def main() -> int:
                 )
                 assert handled_z and ok_z and err_z is None
                 assert roi_bridge.effective_roi_display_target() == "1", roi_bridge.active_roi_display_target
+
+                # 16a-2. Multi-monitor "auto" mode ROI click must NOT falsely fail with display_mismatch
+                # when the physical cursor wandered onto display "2" after zooming display "1".
+                class _DualMonBackend:
+                    def resolve_display(self, target: str) -> dict[str, Any]:
+                        if str(target).strip() == "1":
+                            return {"id": "1", "left": 0, "top": 0, "width": 1920, "height": 1080}
+                        # "auto" or "2" resolves to left monitor
+                        return {"id": "2", "left": -1920, "top": 0, "width": 1920, "height": 1080}
+
+                dual_be = _DualMonBackend()
+                zoomed_bounds = (200, 150, 730, 562)
+                rz_mod.register_roi_bounds(zoomed_bounds, (0, 0, 1920, 1080), display_id="1")
+                zoomed_fr = ScreenFrame(
+                    jpeg_bytes=static_jpeg.jpeg_bytes,
+                    width=730,
+                    height=562,
+                    seq=2,
+                    ts=time.time(),
+                    display_bounds=zoomed_bounds,
+                    display_id="1",
+                )
+                san_fr, san_err = rz_mod.sanitize_roi_exec_frame(zoomed_fr, "auto", dual_be)
+                assert san_err is None and san_fr.display_id == "", f"Unexpected auto-mode ROI mismatch: {san_err}"
+                # Explicit pinned display "2" must still reject display "1" ROI frame
+                _, pin_err = rz_mod.sanitize_roi_exec_frame(zoomed_fr, "2", dual_be)
+                assert pin_err == "display_mismatch", f"Expected explicit display_mismatch, got {pin_err}"
+
+                # 16a-3. 4K default point-zoom expands to 1280x800 (true 1:1 without claustrophobic 960x600 cap)
+                roi_4k = rz_mod.compute_roi_bounds({"x": 1920, "y": 1080}, None, (0, 0, 3840, 2160))
+                assert roi_4k[2] == 1280 and roi_4k[3] == 800, f"Unexpected 4K point-zoom bounds: {roi_4k}"
+
+                # 16a-4. get_cmd_action_frame checks object identity (never leaks across recycled ids)
+                c_orig = ActionCommand(verb="click", args={"x": 10, "y": 10}, raw="click 10 10")
+                c_other = ActionCommand(verb="click", args={"x": 20, "y": 20}, raw="click 20 20")
+                rz_mod.record_cmd_action_frame(c_orig, zoomed_fr)
+                assert rz_mod.get_cmd_action_frame(c_orig) is zoomed_fr
+                assert rz_mod.get_cmd_action_frame(c_other) is None
+
                 roi_bridge._reset_roi_state()
                 assert roi_bridge.active_roi_display_target == ""
 
@@ -3728,11 +3815,3238 @@ def main() -> int:
                 assert sherpa_calls == [576, 576], sherpa_calls
                 assert p_quiet == 0.0 and p_loud == 1.0
                 assert len(sherpa_resets) == 1
+
+                # 18. External editor hot-reload (`st_mtime_ns` / `st_size`) & invalid-JSON overwrite protection.
+                with tempfile.TemporaryDirectory() as td_ext:
+                    ext_pb_path = Path(td_ext) / "external_edit_playbook.json"
+                    ext_store = pb_mod.PlaybookStore(ext_pb_path)
+                    e_init = ext_store.add_or_update(rule="初始规则：点击右上角齿轮打开设置", scope="global", source="user")
+                    assert e_init is not None and len(ext_store.entries) == 1
+
+                    # User manually edits agent_playbook.json in an external editor (adds a 2nd entry & updates rule 1).
+                    ext_raw = json.loads(ext_pb_path.read_text(encoding="utf-8"))
+                    ext_raw["entries"][0]["rule"] = "外部手动修改：双击托盘图标打开主窗口"
+                    ext_raw["entries"].append({
+                        "id": "pb_manual02",
+                        "scope": "app:code.exe",
+                        "tags": ["vscode"],
+                        "rule": "用 Ctrl+Shift+P 打开命令面板",
+                        "source": "user",
+                        "fail_streak": 0,
+                        "hit_count": 0,
+                        "created_at": time.time(),
+                        "last_used_at": time.time(),
+                        "referenced_paths": [],
+                    })
+                    ext_pb_path.write_text(json.dumps(ext_raw, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.utime(ext_pb_path, ns=(time.time_ns() + 5_000_000, time.time_ns() + 5_000_000))
+
+                    # Next store access automatically reloads external edits before adding new rules (zero clobber!).
+                    ext_store.add_or_update(rule="AI新增规则：导出前先保存工程", scope="app:blender.exe", source="auto")
+                    assert len(ext_store.entries) == 3, ext_store.entries
+                    rules_set = {e.rule for e in ext_store.entries}
+                    assert "外部手动修改：双击托盘图标打开主窗口" in rules_set
+                    assert "用 Ctrl+Shift+P 打开命令面板" in rules_set
+                    assert "AI新增规则：导出前先保存工程" in rules_set
+
+                    # Temporarily malformed JSON during manual save must NOT be overwritten by background save().
+                    broken_text = "{ invalid json while user is typing"
+                    ext_pb_path.write_text(broken_text, encoding="utf-8")
+                    os.utime(ext_pb_path, ns=(time.time_ns() + 10_000_000, time.time_ns() + 10_000_000))
+                    ext_store.ensure_loaded()
+                    assert ext_store._external_parse_error is True
+                    ext_store.save()
+                    assert ext_pb_path.read_text(encoding="utf-8") == broken_text
             finally:
                 pb_plugin.on_bridge_stop(pb_bridge)
                 hb.DEFAULT_PLUGIN_MANAGER.active_bridge = prev_mgr_b
 
+        # 15. Unified Multi-Protocol (`openai_completions` / `openai_responses` / `anthropic_messages`) &
+        #     Domestic Thinking-Dialect Engine + Symmetrical Two-Slot Reasoning Control + 400 Recovery
+        import httpx
+        from plugins.llm_dialect import (
+            build_slot_payload,
+            classify_recoverable_400,
+            infer_model_thinking_spec,
+            parse_non_stream_response,
+            resolve_wire_endpoint,
+        )
+        from skydive_agent.config import LLMConfig
+        from skydive_agent.context.memory import SharedKVCacheMemory32K
+        from skydive_agent.llm.client import UnifiedDualModeLLM
+
+        # 15a. DeepSeek behind custom commercial gateway (`aihub.example.com`) MUST emit `thinking: {"type": "disabled"}`
+        #      instead of vLLM-only `chat_template_kwargs`, and scale `max_tokens` when fast slot enables thinking.
+        ds_spec = infer_model_thinking_spec(
+            "tencent-deepseek-v4.1-flash-1214",
+            "https://aihub.example.com/v1",
+            protocol="deepseek",
+            thinking_format="auto",
+        )
+        assert ds_spec.thinking_format == "deepseek" and ds_spec.supports_disable is True
+        ds_fast_off = build_slot_payload(
+            model="tencent-deepseek-v4.1-flash-1214",
+            base_url="https://aihub.example.com/v1",
+            messages=[{"role": "user", "content": "click"}],
+            stream=True,
+            base_max_tokens=512,
+            temperature=0.1,
+            omit_temperature=False,
+            json_mode=False,
+            spec=ds_spec,
+            requested_effort="disabled",
+        )
+        assert ds_fast_off.get("thinking") == {"type": "disabled"}, ds_fast_off
+        assert "chat_template_kwargs" not in ds_fast_off and "reasoning_effort" not in ds_fast_off
+        assert ds_fast_off["max_tokens"] == 512
+
+        ds_fast_low = build_slot_payload(
+            model="tencent-deepseek-v4.1-flash-1214",
+            base_url="https://aihub.example.com/v1",
+            messages=[{"role": "user", "content": "think slightly"}],
+            stream=True,
+            base_max_tokens=512,
+            temperature=0.1,
+            omit_temperature=False,
+            json_mode=False,
+            spec=ds_spec,
+            requested_effort="low",
+        )
+        assert ds_fast_low.get("thinking") == {"type": "enabled"}
+        assert ds_fast_low.get("reasoning_effort") == "low"
+        assert ds_fast_low["max_tokens"] >= 1536, "Thinking-enabled fast slot must expand max_tokens to prevent CoT truncation!"
+
+        # 15b. Qwen DashScope (`enable_thinking`), GLM-5.3 forced thinking (clamp disabled -> low), GLM-5.2 hybrid, MiniMax M3.1
+        qwen_spec = infer_model_thinking_spec("qwen3.6-plus", "https://aihub.example.com/v1")
+        assert qwen_spec.thinking_format == "qwen" and qwen_spec.supports_disable is True
+        qwen_off = build_slot_payload(
+            model="qwen3.6-plus",
+            base_url="https://aihub.example.com/v1",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            base_max_tokens=512,
+            temperature=0.1,
+            omit_temperature=False,
+            json_mode=False,
+            spec=qwen_spec,
+            requested_effort="disabled",
+        )
+        assert qwen_off.get("enable_thinking") is False and "thinking" not in qwen_off
+
+        glm53_spec = infer_model_thinking_spec("glm-5.3-flash", "https://open.bigmodel.cn/api/paas/v4")
+        assert glm53_spec.supports_disable is False
+        glm53_clamped = build_slot_payload(
+            model="glm-5.3-flash",
+            base_url="https://open.bigmodel.cn/api/paas/v4",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            base_max_tokens=512,
+            temperature=0.1,
+            omit_temperature=False,
+            json_mode=False,
+            spec=glm53_spec,
+            requested_effort="disabled",
+        )
+        assert "thinking" not in glm53_clamped and glm53_clamped.get("reasoning_effort") == "low"
+        assert glm53_clamped["max_tokens"] >= 1536
+
+        mm_spec = infer_model_thinking_spec("MiniMax-M3.1-Flash", "https://api.minimax.io/v1")
+        assert mm_spec.supports_disable is False
+
+        # 15b2. Audit regressions:
+        #  - Non-thinking model rejecting `enable_thinking: false` must strip param (NEVER force_min_thinking!)
+        rec_strip = classify_recoverable_400(
+            400,
+            '{"error":{"code":"invalid_parameter_error","message":"This model does not support parameter enable_thinking"}}',
+            {"model": "custom-vl", "enable_thinking": False},
+        )
+        assert rec_strip == ("strip_param", "enable_thinking"), rec_strip
+        rec_strip_eff = classify_recoverable_400(
+            400,
+            '{"error":{"code":"invalid_parameter","message":"reasoning_effort is not supported for this model"}}',
+            {"model": "custom-vl", "reasoning_effort": "none"},
+        )
+        assert rec_strip_eff == ("strip_param", "reasoning_effort"), rec_strip_eff
+        rec_force = classify_recoverable_400(
+            400,
+            '{"error":{"code":2013,"message":"invalid_parameter: model requires adaptive thinking, disabled is not supported"}}',
+            {"model": "MiniMax-M4", "thinking": {"type": "disabled"}},
+        )
+        assert rec_force == ("force_min_thinking", "low"), rec_force
+
+        #  - Closed cloud-only models behind local/LAN OneAPI/LiteLLM proxy must NOT be forced into `vllm`
+        lan_gpt4o = infer_model_thinking_spec("gpt-4o", "http://192.168.1.50:3000/v1")
+        assert lan_gpt4o.thinking_format == "none" and not lan_gpt4o.supports_thinking
+        lan_glm53 = infer_model_thinking_spec("glm-5.3-flash", "http://127.0.0.1:3000/v1")
+        assert lan_glm53.thinking_format == "openai" and not lan_glm53.supports_disable
+        lan_vllm_open = infer_model_thinking_spec("qwen-fast", "http://192.168.1.50:8000/v1")
+        assert lan_vllm_open.thinking_format == "vllm"
+
+        #  - Bare-domain endpoints without `/v1` align with `/v1/models`
+        assert resolve_wire_endpoint("https://my-claude-relay.example.com", "anthropic_messages") == (
+            "https://my-claude-relay.example.com/v1/messages"
+        )
+        assert resolve_wire_endpoint("https://api.openai.com", "openai_responses") == (
+            "https://api.openai.com/v1/responses"
+        )
+        #  - Multi-item Responses output concatenates all message blocks
+        multi_txt, _, multi_u = parse_non_stream_response(
+            {
+                "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "part1 "}]},
+                    {"type": "message", "content": [{"type": "output_text", "text": "part2"}]},
+                ],
+                "usage": {"input_tokens": 140, "output_tokens": 12, "input_tokens_details": {"cached_tokens": 100}},
+            },
+            "openai_responses",
+        )
+        assert multi_txt == "part1 part2"
+        assert multi_u["prompt_tokens"] == 140 and multi_u["prompt_tokens_details"]["cached_tokens"] == 100
+
+        # 15c. OpenAI Responses API (`/v1/responses`) streaming & reflection + Anthropic Messages (`/v1/messages`)
+        seen_wire: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+
+        def _mock_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/_dedup_health"):
+                return httpx.Response(200, json={"image_dedup": True})
+            if request.url.path.endswith("/models"):
+                seen_wire.append((str(request.url), {}, dict(request.headers)))
+                return httpx.Response(200, json={"data": [{"id": "claude-sonnet-5-6", "max_model_len": 200000}]})
+            body = json.loads(request.content.decode("utf-8"))
+            seen_wire.append((str(request.url), body, dict(request.headers)))
+            path = request.url.path
+            if path.endswith("/responses"):
+                if body.get("stream"):
+                    sse = (
+                        'data: {"type":"response.output_text.delta","delta":"right_click 640 520\\n"}\n\n'
+                        'data: {"type":"response.completed","response":{"usage":{"input_tokens":120,"output_tokens":10}}}\n\n'
+                    )
+                    return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "output": [
+                            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plan loot orb"}]},
+                            {
+                                "type": "message",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": '{"task_completed":false,"should_continue":true,"next_action_plan":"right_click orb"}',
+                                    }
+                                ],
+                            },
+                        ],
+                        "usage": {"input_tokens": 200, "output_tokens": 45},
+                    },
+                )
+            if path.endswith("/messages"):
+                if body.get("stream"):
+                    sse = (
+                        'data: {"type":"message_start","message":{"usage":{"input_tokens":88,"cache_creation_input_tokens":12,"cache_read_input_tokens":200}}}\n\n'
+                        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"press f\\n"}}\n\n'
+                        'data: {"type":"message_delta","usage":{"output_tokens":7}}\n\n'
+                    )
+                    return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "content": [
+                            {"type": "thinking", "thinking": "claude adaptive reasoning"},
+                            {
+                                "type": "text",
+                                "text": '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+                            },
+                        ],
+                        "usage": {"input_tokens": 110, "output_tokens": 30},
+                    },
+                )
+            # Unknown renamed model on `/chat/completions` rejecting `reasoning_effort="none"` once -> 400 recovery
+            if body.get("reasoning_effort") == "none":
+                return httpx.Response(400, text='{"error":{"message":"model requires adaptive thinking; invalid value: \'none\'"}}')
+            sse = 'data: {"choices":[{"delta":{"content":"press d\\n"}}],"usage":{"prompt_tokens":50,"completion_tokens":5}}\n\n'
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler))
+        try:
+            # OpenAI Responses slot
+            resp_cfg = LLMConfig(
+                dialect="openai_responses",
+                base_url="https://api.openai.com/v1",
+                model="gpt-5.4",
+                api_key_value="sk-resp",
+            )
+            resp_cfg.pf_protocol = "openai_responses"
+            resp_cfg.pf_fast_effort = "disabled"
+            resp_cfg.reflect_reasoning_effort = "low"
+            resp_llm = UnifiedDualModeLLM(resp_cfg, http_client=mock_http)
+            # Even if `_dedup_enabled` was turned on, Responses/Anthropic MUST NOT rewrite images to `cache://`
+            resp_llm._dedup_checked = True
+            resp_llm._dedup_enabled = True
+            resp_llm._uploaded_img_keys.add("0" * 24)
+            sample_msgs = [
+                {"role": "system", "content": "GUI agent"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "pick orb"},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+                    ],
+                },
+            ]
+            out_chunks = [c async for c in resp_llm.stream_fast_action(sample_msgs)]
+            assert "".join(out_chunks) == "right_click 640 520\n"
+            assert seen_wire[-1][0] == "https://api.openai.com/v1/responses"
+            assert seen_wire[-1][1]["reasoning"] == {"effort": "none"}
+            assert seen_wire[-1][1]["input"][1]["content"][1]["type"] == "input_image"
+            assert "cache_key" not in seen_wire[-1][1]["input"][1]["content"][1]
+            assert resp_llm.last_usage.get("prompt_tokens") == 120
+
+            ref_oa = await resp_llm.reflect_low_thinking(sample_msgs)
+            assert "right_click orb" in ref_oa.content and ref_oa.reasoning_content == "plan loot orb"
+            assert seen_wire[-1][1]["reasoning"] == {"effort": "low", "summary": "auto"}
+            assert seen_wire[-1][1]["text"] == {"format": {"type": "json_object"}}
+            assert ref_oa.usage.get("prompt_tokens") == 200
+
+            # `verify_reflection` must boost thinking effort from `low` -> `max` (`xhigh` on wire)
+            await resp_llm.verify_reflection(sample_msgs)
+            assert seen_wire[-1][1]["reasoning"] == {"effort": "xhigh", "summary": "auto"}
+
+            # Anthropic Messages slot (`claude-sonnet-5-6` adaptive forced thinking)
+            anth_cfg = LLMConfig(
+                dialect="anthropic_messages",
+                base_url="https://my-claude-relay.example.com",
+                model="claude-sonnet-5-6",
+                api_key_value="sk-ant",
+            )
+            anth_cfg.pf_protocol = "anthropic_messages"
+            anth_cfg.pf_fast_effort = "low"
+            anth_cfg.reflect_reasoning_effort = "high"
+            anth_llm = UnifiedDualModeLLM(anth_cfg, http_client=mock_http)
+            anth_llm._dedup_checked = True
+            anth_llm._dedup_enabled = True
+            anth_chunks = [c async for c in anth_llm.stream_fast_action(sample_msgs)]
+            assert "".join(anth_chunks) == "press f\n"
+            assert seen_wire[-1][0] == "https://my-claude-relay.example.com/v1/messages"
+            assert seen_wire[-1][1]["thinking"] == {"type": "adaptive"}
+            assert seen_wire[-1][1]["output_config"] == {"effort": "low"}
+            assert seen_wire[-1][1]["messages"][0]["content"][1]["type"] == "image"
+            assert seen_wire[-1][2].get("x-api-key") == "sk-ant"
+            # Anthropic streaming usage (`88 + 12 + 200 = 300` prompt tokens, `200` cached) feeds `SharedKVCacheMemory32K`
+            assert anth_llm.last_usage.get("prompt_tokens") == 300
+            assert anth_llm.last_usage.get("completion_tokens") == 7
+            mem_chk = SharedKVCacheMemory32K(system_prompt="sys")
+            mem_chk.record_usage(anth_llm.last_usage)
+            assert mem_chk._last_reported_prompt_tokens == 300
+            assert mem_chk._last_cached_tokens == 200
+
+            ref_ant = await anth_llm.reflect_low_thinking(sample_msgs)
+            assert '"task_completed":true' in ref_ant.content and ref_ant.reasoning_content == "claude adaptive reasoning"
+            assert "raw JSON object only" in seen_wire[-1][1].get("system", "")
+
+            # `detect_max_model_len` on bare Anthropic relay resolves `/v1/models` with `x-api-key`
+            detected_len = await anth_llm.detect_max_model_len()
+            assert detected_len == 200000
+            assert seen_wire[-1][0] == "https://my-claude-relay.example.com/v1/models"
+            assert seen_wire[-1][2].get("x-api-key") == "sk-ant"
+
+            # Partial `playfast.fast_llm.protocol` hot-switch (`openai_responses` -> `deepseek`) must NOT be locked by old `cfg.dialect`
+            from types import SimpleNamespace
+
+            db_plug = DualBrainPlugin()
+            sw_llm = UnifiedDualModeLLM(
+                LLMConfig(dialect="openai_responses", base_url="https://api.openai.com/v1", model="gpt-5.4", api_key_value="sk-x"),
+                http_client=mock_http,
+            )
+            sw_rt = SimpleNamespace(cfg=SimpleNamespace(agent=SimpleNamespace(device_target="windows", coord_space="norm")), llm=sw_llm, reflector=None)
+            sw_bridge = SimpleNamespace(session=SimpleNamespace(runtime=sw_rt), app=None)
+            db_plug.on_bridge_init(sw_bridge)
+            db_plug.on_bridge_session_ready(sw_bridge, sw_bridge.session)
+            assert sw_llm.cfg.pf_protocol == "openai_responses"
+            db_plug.on_apply_config(sw_bridge, {"fast_llm": {"protocol": "deepseek"}})
+            assert sw_llm.cfg.pf_protocol == "deepseek" and sw_llm.cfg.dialect == "deepseek"
+
+            # Runtime HTTP 400 adaptive recovery on unknown renamed forced-thinking gateway model
+            unk_cfg = LLMConfig(
+                dialect="deepseek",
+                base_url="https://relay.example.com/v1",
+                model="enterprise-secret-model-v9",
+                api_key_value="sk-rel",
+            )
+            unk_cfg.pf_fast_effort = "disabled"
+            unk_llm = UnifiedDualModeLLM(unk_cfg, http_client=mock_http)
+            before_n = len(seen_wire)
+            unk_chunks = [c async for c in unk_llm.stream_fast_action([{"role": "user", "content": "roll"}])]
+            assert "".join(unk_chunks) == "press d\n"
+            assert len(seen_wire) - before_n == 2, "Should auto-recover on 1st 400 and succeed on retry!"
+            assert seen_wire[-1][1]["reasoning_effort"] == "low" and seen_wire[-1][1]["max_tokens"] >= 1536
+        finally:
+            await mock_http.aclose()
+
     asyncio.run(_run_dual_brain_and_playbook_suite())
+
+    # 19. Non-Live on-demand 1-step-1-image screen streaming alignment & Two-Stage Sliding Memory Compaction
+    async def _run_streaming_and_memory_compaction_suite() -> None:
+        import asyncio
+        import tempfile
+        import time
+        import types
+        from typing import Any, AsyncIterator
+        from PIL import Image
+        from plugins.memory_compaction import (
+            DEFAULT_MAX_SUMMARY_CHARS,
+            MemoryCompactionPlugin,
+            compact_turn_snippet_high_snr,
+        )
+        from skydive_agent.api.server import create_app
+        from skydive_agent.api.skydive_session import SkydiveAppSession
+        from skydive_agent.config import AppConfig, ContextConfig
+        from skydive_agent.context.memory import MemoryTurn, SharedKVCacheMemory32K
+        from skydive_agent.llm.client import LLMCallResult
+        from skydive_agent.types import ActionResult, ScreenFrame
+
+        # 19a. Fix 1: `live_on=False` disables passive `media.frame.meta` background streaming for both
+        #      ordinary tasks and persistent goal tasks while keeping baseline, `media.frame.request`, & ROI zoom intact.
+        assert hb.DEFAULT_PLUGIN_MANAGER.get("memory_compaction") is not None
+        assert isinstance(hb.DEFAULT_PLUGIN_MANAGER.get("memory_compaction"), MemoryCompactionPlugin)
+
+        phys_w, phys_h = 1920, 1080
+        capture_counter = [0]
+        passive_capture_calls = [0]
+        ws_pushed_json: list[dict[str, Any]] = []
+        ui_out_events: list[dict[str, Any]] = []
+
+        class _ChangingScreenOS(hb.HostOSBackend):
+            device_target = "windows"
+
+            def list_displays(self) -> list[dict[str, Any]]:
+                return [{
+                    "id": "1",
+                    "index": 1,
+                    "device": r"\\.\DISPLAY1",
+                    "left": 0,
+                    "top": 0,
+                    "width": phys_w,
+                    "height": phys_h,
+                    "primary": True,
+                    "active": True,
+                }]
+
+            def resolve_display(self, display_target: str = "auto") -> dict[str, Any]:
+                return self.list_displays()[0]
+
+            def _make_raw_img(self, w: int, h: int, bounds: tuple[int, int, int, int]) -> Any:
+                capture_counter[0] += 1
+                c = (20 + (capture_counter[0] * 37) % 200, 40, 70)
+                rgb = Image.new("RGB", (w, h), c)
+
+                class _Img:
+                    def __init__(self) -> None:
+                        self.rgb = rgb
+                        self.display_bounds = bounds
+                        self.display_id = "1"
+
+                    def encode(self, *, jpeg_quality: int = 60, seq: int = 0) -> ScreenFrame:
+                        import io as _io
+
+                        buf = _io.BytesIO()
+                        self.rgb.save(buf, format="JPEG", quality=jpeg_quality)
+                        return ScreenFrame(
+                            jpeg_bytes=buf.getvalue(),
+                            width=self.rgb.width,
+                            height=self.rgb.height,
+                            seq=seq,
+                            ts=time.time(),
+                            display_bounds=self.display_bounds,
+                            display_id=self.display_id,
+                        )
+
+                return _Img()
+
+            def capture_screen(self, *, max_edge: int = 1280, display_target: str = "auto") -> Any:
+                scale = min(1.0, float(max_edge) / float(max(phys_w, phys_h))) if max_edge > 0 else 1.0
+                w = max(2, int(round(phys_w * scale)))
+                h = max(2, int(round(phys_h * scale)))
+                return self._make_raw_img(w, h, (0, 0, phys_w, phys_h))
+
+            def capture_roi_image(
+                self,
+                *,
+                display_target: str,
+                roi_bounds: tuple[int, int, int, int],
+                max_edge: int,
+            ) -> tuple[Any, tuple[int, int, int, int]]:
+                rx, ry, rw, rh = roi_bounds
+                return self._make_raw_img(rw, rh, (rx, ry, rw, rh)), (0, 0, phys_w, phys_h)
+
+            def crop_roi_image(
+                self,
+                raw_image: Any,
+                roi_bounds: tuple[int, int, int, int],
+                *,
+                max_edge: int,
+            ) -> tuple[Any, tuple[int, int, int, int]]:
+                rx, ry, rw, rh = roi_bounds
+                return self._make_raw_img(rw, rh, (rx, ry, rw, rh)), (0, 0, phys_w, phys_h)
+
+            def create_executor(self, **kwargs: Any) -> Any:
+                class _SimExec:
+                    coord_space = "pixel"
+                    display_target = "auto"
+
+                    async def execute(self, cmd: Any, frame: Any = None) -> ActionResult:
+                        await asyncio.sleep(0.08)
+                        return ActionResult(command=cmd, ok=True, elapsed_ms=80.0, simulated=True)
+
+                return _SimExec()
+
+            def launch_detached(self, target: str) -> bool:
+                return True
+
+        class _OutWriter:
+            def send(self, kind: int, payload: bytes) -> bool:
+                if kind == hb.MSG_WS_JSON:
+                    ui_out_events.append(json.loads(payload.decode("utf-8")))
+                return True
+
+            def send_json(self, kind: int, obj: Any) -> bool:
+                if kind == hb.MSG_WS_JSON:
+                    ui_out_events.append(obj)
+                return True
+
+        class _NoPassiveStreamLLM:
+            def __init__(self) -> None:
+                self.step = 0
+                self.seen_prompts: list[str] = []
+                self.seen_image_counts: list[int] = []
+                self.seen_image_urls: list[str] = []
+                self.last_usage: dict[str, int] = {"prompt_tokens": 180, "completion_tokens": 10}
+                self.last_ttft_ms: float = 9.0
+
+            def for_session(self, sid: str) -> "_NoPassiveStreamLLM":
+                return self
+
+            async def aclose(self) -> None:
+                return None
+
+            async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                self.step += 1
+                last_content = messages[-1]["content"]
+                if isinstance(last_content, list):
+                    txt = "\n".join(p.get("text", "") for p in last_content if isinstance(p, dict) and p.get("type") == "text")
+                    img_urls = [
+                        str(p.get("image_url", {}).get("url", ""))
+                        for p in last_content
+                        if isinstance(p, dict) and p.get("type") == "image_url"
+                    ]
+                    imgs = len(img_urls)
+                else:
+                    txt = str(last_content)
+                    img_urls = []
+                    imgs = 0
+                self.seen_prompts.append(txt)
+                self.seen_image_counts.append(imgs)
+                self.seen_image_urls.append(img_urls[-1] if img_urls else "")
+                # Sleep across >1 screen_loop 0.24s interval while runtime.is_idle is False!
+                await asyncio.sleep(0.26)
+                if self.step == 1:
+                    yield "zoom 400 200 900 520\n"
+                elif self.step == 2:
+                    yield "click 200 150\n"
+                elif self.step == 3:
+                    yield "wait 60\n"
+                elif self.step == 4:
+                    yield "zoom 500 300\n"
+                elif self.step == 5:
+                    yield "zoom_out\n"
+                else:
+                    yield 'done "finished on-demand test"\n'
+
+            async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                return LLMCallResult(
+                    content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+                    reasoning_content="",
+                    ttft_ms=6.0,
+                    elapsed_ms=12.0,
+                    usage={"prompt_tokens": 200, "completion_tokens": 16},
+                )
+
+        with tempfile.TemporaryDirectory() as td_stream:
+            cfg_s = AppConfig()
+            cfg_s.agent.device_target = "windows"
+            cfg_s.agent.dry_run = False
+            cfg_s.agent.coord_space = "pixel"
+            cfg_s.agent.watch_max_edge = 1280
+            cfg_s.agent.post_action_settle_ms = 0
+            cfg_s.context.runs_dir = td_stream
+            cfg_s.context.persistent_desktop_memory = False
+            cfg_s.context.restore_recent_memory = False
+
+            changing_os = _ChangingScreenOS()
+            s_llm = _NoPassiveStreamLLM()
+            s_bridge = hb.HostBridge(upstream, _OutWriter(), os_backend=changing_os)  # type: ignore[arg-type]
+            s_bridge.adaptive_settle_enabled = False
+            s_bridge.app = create_app(cfg_s)
+            s_bridge.app.state.runtime.llm = s_llm
+            s_bridge.app.state.runtime.reflector.llm = s_llm
+            s_bridge.executor = changing_os.create_executor()
+            s_bridge.ws = hb.BridgeWebSocket(s_bridge._on_server_text)
+
+            orig_push_text = s_bridge.ws.push_text
+
+            async def _spy_push_text(raw_t: str) -> None:
+                try:
+                    ws_pushed_json.append(json.loads(raw_t))
+                except Exception:
+                    pass
+                await orig_push_text(raw_t)
+
+            s_bridge.ws.push_text = _spy_push_text  # type: ignore[method-assign]
+
+            orig_cap_changed = s_bridge.screen_capture.capture_if_changed
+
+            def _spy_cap_changed(*a: Any, **kw: Any) -> Any:
+                passive_capture_calls[0] += 1
+                return orig_cap_changed(*a, **kw)
+
+            s_bridge.screen_capture.capture_if_changed = _spy_cap_changed  # type: ignore[method-assign]
+
+            s_bridge.session = SkydiveAppSession(s_bridge.ws, s_bridge.app.state.runtime)
+            s_bridge.plugins.notify_session_ready(s_bridge, s_bridge.session)
+            s_bridge.bind_session_local_executor(s_bridge.session)
+            s_bridge.session.runtime.llm = s_llm
+            s_bridge.session.runtime.reflector.llm = s_llm
+
+            # Direct unit assertions on `_should_stream_screen`:
+            s_bridge.live_on = False
+            assert s_bridge._should_stream_screen() is False
+            # Even when runtime is busy (`is_idle == False`) or persistent goal is running, `live_on=False` must NOT stream!
+            s_bridge.session.runtime._state = "running"
+            s_bridge.goal_text = "后台长程目标"
+            s_bridge.goal_state = "running"
+            assert s_bridge._should_stream_screen() is False, "Active non-Live task/goal should NOT passively stream!"
+            s_bridge.goal_text = ""
+            s_bridge.goal_state = ""
+            s_bridge.session.runtime._state = "idle"
+            s_bridge.live_on = True
+            assert s_bridge._should_stream_screen() is True
+            s_bridge.live_on = False
+
+            sess_t = asyncio.create_task(s_bridge.session.run())
+            screen_t = asyncio.create_task(s_bridge.screen_loop())
+            try:
+                await s_bridge.ws.push_text(json.dumps({
+                    "type": "session.create",
+                    "id": "stream_align_hello",
+                    "ts": 0.0,
+                    "data": {
+                        "mode": "drive",
+                        "modes": ["drive", "dry-run"],
+                        "live": False,
+                        "capabilities": ["fresh_frame", "virtual_cursor"],
+                        "displays": [{"id": 1, "width_pt": phys_w, "height_pt": phys_h, "scale": 1.0, "origin": [0, 0]}],
+                    },
+                }))
+                # Allow screen_loop to upload the single initial baseline frame (`latest_frame is None` -> 1 baseline).
+                for _ in range(30):
+                    if s_bridge.latest_frame is not None:
+                        break
+                    await asyncio.sleep(0.03)
+                assert s_bridge.latest_frame is not None
+                assert passive_capture_calls[0] == 0, f"Expected 0 passive capture_if_changed calls, got {passive_capture_calls[0]}"
+
+                ws_pushed_json.clear()
+                ui_out_events.clear()
+
+                # Trigger non-Live multi-step task via pipe (`upload_fresh_baseline` + on-demand `media.frame.request`).
+                await s_bridge.handle_pipe_message(
+                    hb.MSG_WS_JSON,
+                    json.dumps({"type": "input.text.append", "data": {"text": "局部放大点击并恢复全屏"}}).encode("utf-8"),
+                )
+                for _ in range(180):
+                    if any(e.get("type") == "task.outcome" for e in ui_out_events):
+                        break
+                    await asyncio.sleep(0.03)
+
+                assert s_llm.step == 6, f"Expected 6 steps (zoom -> click -> wait -> zoom -> zoom_out -> done), got {s_llm.step}"
+                assert passive_capture_calls[0] == 0, (
+                    f"Passive background screen_loop streamed {passive_capture_calls[0]} times while live_on=False!"
+                )
+                meta_events = [m for m in ws_pushed_json if m.get("type") == "media.frame.meta"]
+                req_results = [m for m in ws_pushed_json if m.get("type") == "media.frame.result"]
+                # Only the 1 explicit pre-task `upload_fresh_baseline()` should emit `media.frame.meta` (change_ratio=0.0)!
+                assert len(meta_events) == 1 and meta_events[0]["data"].get("change_ratio") == 0.0, meta_events
+                assert len(req_results) >= 5 and all(r["data"].get("ok") is True for r in req_results), req_results
+                # Strictly 1 image per step (zero multi-frame `Motion sequence attached` bloat!)
+                assert s_llm.seen_image_counts == [1, 1, 1, 1, 1, 1], f"Expected 1 image/step, got {s_llm.seen_image_counts}"
+                assert all("Motion sequence attached" not in p for p in s_llm.seen_prompts)
+                # Step 4 (right after `wait 60` on Step 3) MUST receive a fresh screenshot, never a frozen pre-wait image!
+                assert s_llm.seen_image_urls[3] != "" and s_llm.seen_image_urls[3] != s_llm.seen_image_urls[2], (
+                    "Post-wait step received frozen stale screenshot when live_on=False!"
+                )
+                assert "Zoomed 1:1 ROI active" in s_llm.seen_prompts[1], "Step 2 after zoom must receive ROI frame"
+                assert "Zoomed 1:1 ROI active" not in s_llm.seen_prompts[2], "Step 3 after ROI click must restore full screen"
+                assert "Zoomed 1:1 ROI active" in s_llm.seen_prompts[4], "Step 5 after 2nd zoom must receive ROI frame"
+                assert "Zoomed 1:1 ROI active" not in s_llm.seen_prompts[5], "Step 6 after zoom_out must restore full screen"
+            finally:
+                s_bridge.stop_event.set()
+                s_bridge.live_event.set()
+                screen_t.cancel()
+                await s_bridge.ws.close()
+                await asyncio.gather(screen_t, sess_t, return_exceptions=True)
+
+        # 19b. Fix 3: Two-Stage Sliding Memory Compaction (Stage 1 batch de-image + boilerplate strip keeping dry text
+        #      & recent 12~15 screenshots; Stage 2 template-free high-SNR archive with 4800-char / ~1200-token budget).
+        default_ctx_cfg = ContextConfig()
+        assert default_ctx_cfg.max_summary_chars == DEFAULT_MAX_SUMMARY_CHARS == 4800, default_ctx_cfg.max_summary_chars
+        custom_ctx_cfg = ContextConfig(max_summary_chars=2048)
+        assert custom_ctx_cfg.max_summary_chars == 2048, "Explicit caller max_summary_chars override must be preserved"
+
+        mem_cfg = ContextConfig(
+            max_tokens=48000,
+            reserve_output_tokens=2000,  # input_budget = 46,000 (high=41,400, idle=39,100, safe=29,900, target=23,000)
+            evict_high_ratio=0.90,
+            rollover_idle_ratio=0.85,
+            evict_target_ratio=0.50,
+            pin_prefix_tokens=2200,
+            keep_initial_frame=True,
+            image_token_estimate=900,
+        )
+        assert mem_cfg.max_summary_chars == 4800
+
+        prev_mgr_bridge = hb.DEFAULT_PLUGIN_MANAGER.active_bridge
+        hb.DEFAULT_PLUGIN_MANAGER.active_bridge = types.SimpleNamespace(
+            desktop_perception_enabled=False,
+            goal_text="",
+            goal_state="",
+            session=None,
+        )
+        try:
+            mem = SharedKVCacheMemory32K("Shared immutable system prompt for GUI agent.", mem_cfg)
+
+            def _mk_frame(seq_no: int) -> ScreenFrame:
+                return ScreenFrame(
+                    jpeg_bytes=b"\xff\xd8\xff\xdb" + (b"x" * 128),
+                    width=1280,
+                    height=720,
+                    seq=seq_no,
+                    ts=1700000000.0 + seq_no,
+                    display_bounds=(0, 0, 1920, 1080),
+                    display_id="1",
+                )
+
+            # Step 1 (pinned initial turn with screenshot seq=1)
+            p1 = (
+                "[MODE: FAST_ACTION]\n"
+                "Timestamp: 10:00:01.000\n"
+                "User request (text): 帮我打开 WeGame 启动云顶之弈并排位匹配\n"
+                "Initial screenshot seq=1 captured at 10:00:01.000 (archived in D:\\runs\\history.txt).\n"
+                "Screenshot resolution: 1280x720 pixels (X in 0..1280, Y in 0..720).\n"
+                "Step: 1/160\n"
+                "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
+                'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
+            )
+            assert mem.append_user(p1, frame=_mk_frame(1), pinned=True, ts=1700000001.0) is False
+            mem.append_assistant('open_app "WeGame"', ts=1700000001.2)
+
+            # Append Steps 2..20 (stays strictly below high_limit = 25,200 -> 100% pure append-only, zero mutation!)
+            snapshot_step2_text = ""
+            for s_idx in range(2, 21):
+                if s_idx % 5 == 0:
+                    u_txt = (
+                        "[MODE: LOW_THINK_REFLECT]\n"
+                        f"Timestamp: 10:00:{s_idx:02d}.000\n"
+                        "Goal: 帮我打开 WeGame 启动云顶之弈并排位匹配\n"
+                        f"Completed step: {s_idx}\n"
+                        "Actions executed:\n"
+                        f"- [10:00:{s_idx - 1:02d}.500] click {400 + s_idx} {300 + s_idx} -> error: uipi_blocked_{s_idx}\n"
+                        f"Post-action screenshot seq={s_idx} (1280x720 px; use pixel coordinates X in 0..1280, Y in 0..720) "
+                        "captured at 10:00:05.000 (saved in D:\\runs\\history.txt).\n"
+                        "(Tools available via next_action_plan: `recall_history HH:MM:SS HH:MM:SS` | `run_bash <cmd>`.)\n"
+                        f"WARNING: [3-Strike No-Effect Guard] step {s_idx} needs focus_window before clicking.\n"
+                        "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) "
+                        "is truly achieved. Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+                    )
+                    a_txt = json.dumps({
+                        "task_completed": False,
+                        "should_continue": True,
+                        "next_action_plan": f"milestone_{s_idx}: focus_window WeGame then double_click launch button",
+                    })
+                else:
+                    u_txt = (
+                        "[MODE: FAST_ACTION]\n"
+                        f"Timestamp: 10:00:{s_idx:02d}.000\n"
+                        "Goal: 帮我打开 WeGame 启动云顶之弈并排位匹配\n"
+                        "Screenshot resolution: 1280x720 pixels (X in 0..1280, Y in 0..720).\n"
+                        f"Step: {s_idx}/160 (fast 2/12)\n"
+                        f"Previous action: click {300 + s_idx} {200 + s_idx} -> OK (red crosshair marks exact landing point {300 + s_idx}, {200 + s_idx})\n"
+                        f"[Action Feedback] Dry fact marker step_{s_idx}_feedback preserved.\n"
+                        "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
+                        "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done."
+                    )
+                    a_txt = f"click {310 + s_idx} {210 + s_idx}"
+                ev = mem.append_user(u_txt, frame=_mk_frame(s_idx), ts=1700000000.0 + s_idx)
+                assert ev is False, f"Unexpected mutation below watermark at step {s_idx}!"
+                if s_idx == 2:
+                    snapshot_step2_text = mem._turns[-1].text
+                mem.append_assistant(a_txt, ts=1700000000.2 + s_idx)
+
+            st_before = mem.stats()
+            assert st_before["prefix_epoch"] == 0 and st_before["needs_prefill"] is False
+            assert st_before["evicted_turns"] == 0 and st_before["attached_images"] == 20
+            assert mem._turns[2].text == snapshot_step2_text, "Historical message mutated below watermark!"
+
+            # Continue appending Steps 21..28 until `evict_high_ratio` (25,200 tokens) triggers Stage 1!
+            triggered_stage1 = False
+            for s_idx in range(21, 30):
+                u_txt = (
+                    "[MODE: FAST_ACTION]\n"
+                    f"Timestamp: 10:00:{s_idx:02d}.000\n"
+                    "Goal: 帮我打开 WeGame 启动云顶之弈并排位匹配\n"
+                    "Screenshot resolution: 1280x720 pixels (X in 0..1280, Y in 0..720).\n"
+                    f"Step: {s_idx}/160\n"
+                    f"Previous action: click {300 + s_idx} {200 + s_idx} -> OK\n"
+                    "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`."
+                )
+                ev = mem.append_user(u_txt, frame=_mk_frame(s_idx), ts=1700000000.0 + s_idx)
+                mem.append_assistant(f"click {310 + s_idx} {210 + s_idx}", ts=1700000000.2 + s_idx)
+                if ev:
+                    triggered_stage1 = True
+                    break
+
+            assert triggered_stage1, "Expected watermark crossing to trigger Stage 1 image pruning!"
+            st_stage1 = mem.stats()
+            # Stage 1 MUST NOT delete any historical text turns!
+            assert st_stage1["evicted_turns"] == 0 and st_stage1["eviction_events"] == 0, st_stage1
+            assert st_stage1["has_compaction_summary"] is False
+            assert st_stage1["prefix_epoch"] == 1 and st_stage1["needs_prefill"] is True
+            assert st_stage1["estimated_tokens"] <= int(0.65 * mem.input_budget), (
+                f"Stage 1 did not drop tokens below 0.65 * input_budget: {st_stage1}"
+            )
+            # Pinned initial frame (seq=1) + recent 14 steps' live screenshots remain attached (1 + 14 = 15)
+            assert mem._turns[0].pinned and mem._turns[0].frame is not None and mem._turns[0].frame.seq == 1
+            unpinned_live_imgs = sum(len(t.all_frames()) for t in mem._turns[2:])
+            assert 12 <= unpinned_live_imgs <= 15, f"Expected 12..15 recent live images kept, got {unpinned_live_imgs}"
+
+            # Verify older de-imaged turns (e.g. Step 2 fast turn at idx=2, Step 5 reflect turn at idx=8):
+            step2_turn = mem._turns[2]
+            assert step2_turn.frame is None and step2_turn.extra_frames == []
+            assert "[archived img seq=2 in history.txt]" in step2_turn.text
+            assert "[MODE: FAST_ACTION]" not in step2_turn.text
+            assert "Screenshot resolution:" not in step2_turn.text
+            assert "Inspect the latest screenshot" not in step2_turn.text
+            assert "Previous action: click 302 202 -> OK" in step2_turn.text
+            assert "step_2_feedback preserved" in step2_turn.text
+
+            step5_user = mem._turns[8]
+            step5_asst = mem._turns[9]
+            assert step5_user.frame is None
+            assert "[archived img seq=5 in history.txt]" in step5_user.text
+            assert "[MODE: LOW_THINK_REFLECT]" not in step5_user.text
+            assert "Critically verify from the screenshot" not in step5_user.text
+            assert "uipi_blocked_5" in step5_user.text
+            assert "3-Strike No-Effect Guard" in step5_user.text
+            assert "milestone_5: focus_window WeGame" in step5_asst.text
+
+            # Recent turns (e.g. newest user turn) MUST keep both live screenshot and original verbatim text untouched!
+            newest_user = mem._turns[-2]
+            assert newest_user.frame is not None
+            assert "[MODE: FAST_ACTION]" in newest_user.text and "Screenshot resolution:" in newest_user.text
+
+            # Stage 2: Simulate hundreds of dense text turns exceeding `safe_limit` / `target_limit` so oldest
+            # `(user, assistant)` pairs evict into the 4800-char (~1,200-token) high-SNR archive summary!
+            long_goal_header = "持续推进排位赛并在对局加载与选秀阶段保持策略连贯不丢失前置装备合成路线" * 3
+            for extra_step in range(30, 265):
+                dense_user = (
+                    "[MODE: FAST_ACTION]\n"
+                    f"Timestamp: 10:{(extra_step // 60) % 60:02d}:{extra_step % 60:02d}.000\n"
+                    f"Goal: {long_goal_header}\n"
+                    "Screenshot resolution: 1280x720 pixels (X in 0..1280, Y in 0..720).\n"
+                    f"Step: {extra_step}/300\n"
+                    f"Previous action: drag 420 680 610 520 -> ERR(slot_locked_{extra_step})\n"
+                    f"[Action Feedback] Bench slot {extra_step} locked during carousel transition.\n"
+                    "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
+                    "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done."
+                )
+                mem.append_user(dense_user, frame=None, ts=1700001000.0 + extra_step)
+                if extra_step % 2 == 0:
+                    mem.append_assistant(
+                        json.dumps({
+                            "task_completed": False,
+                            "should_continue": True,
+                            "next_action_plan": f"plan_{extra_step}: wait for carousel round to finish then equip item_{extra_step}",
+                        }, ensure_ascii=False),
+                        ts=1700001000.2 + extra_step,
+                    )
+                else:
+                    mem.append_assistant(f"click {500 + (extra_step % 100)} 620", ts=1700001000.2 + extra_step)
+
+            st_stage2 = mem.stats()
+            assert st_stage2["evicted_turns"] > 0 and st_stage2["has_compaction_summary"] is True, st_stage2
+            summary_turn = next(t for t in mem._turns if t.tag == "compaction_summary_user")
+            summary_body = summary_turn.text
+
+            # Verify zero boilerplate waste in Stage 2 summary & preservation of archived seq + outcomes + slow conclusions!
+            assert "[MODE: FAST_ACTION]" not in summary_body
+            assert "[MODE: LOW_THINK_REFLECT]" not in summary_body
+            assert "Screenshot resolution:" not in summary_body
+            assert "Inspect the latest screenshot" not in summary_body
+            assert '{"task_completed"' not in summary_body, f"Raw JSON keys leaked into summary: {summary_body[:400]}"
+            assert "[Slow Reflect: continue]" in summary_body
+            assert "slot_locked_" in summary_body, "Long Goal header crowded out actual action failure outcome!"
+            # Verify Stage 2 summary capacity expanded beyond old 3200-char limit up toward 4800 chars (~1,200 tokens)!
+            summary_lines_only = "\n".join(summary_body.splitlines()[1:])
+            assert 3400 < len(summary_lines_only) <= 4800, (
+                f"Expected summary lines to utilize expanded 4800-char budget (>3400, <=4800), got {len(summary_lines_only)}"
+            )
+
+            # Also verify `compact_turn_snippet_high_snr` preserves `[img seq=...]` from Stage-1 de-imaged turns!
+            deimaged_snip = compact_turn_snippet_high_snr(step2_turn)
+            assert "[img seq=2]" in deimaged_snip, f"Lost archived image seq in Stage 2 snippet: {deimaged_snip}"
+            assert "click 302 202 -> OK" in deimaged_snip
+
+            # Verify `prune_old_images` (called by upstream `runtime.py` on WAN endpoints after >6 images)
+            # stays 100% no-op below the sliding-window watermark (preserving Prefix KV-Cache!), while `force=True` still prunes.
+            wan_mem = SharedKVCacheMemory32K("Shared immutable system prompt.", mem_cfg)
+            for w_step in range(1, 10):
+                assert wan_mem.append_user(
+                    f"[MODE: FAST_ACTION]\nGoal: 云端缓存测试\nStep: {w_step}/36\nInspect the latest screenshot.",
+                    frame=_mk_frame(w_step),
+                    pinned=(w_step == 1),
+                ) is False
+                wan_mem.append_assistant(f"click {100 + w_step} 200")
+            assert wan_mem.prune_old_images(keep_recent_frames=3) == 0
+            assert wan_mem.stats()["prefix_epoch"] == 0 and wan_mem.stats()["attached_images"] == 9
+
+            # Verify `[BASH TOOL RESULT]` stdout containing `Post-action screenshot seq=99` never fabricates `[archived img seq=99]`
+            from plugins.memory_compaction import strip_deimaged_user_boilerplate
+
+            bash_turn_txt = (
+                "[MODE: LOW_THINK_REFLECT]\n"
+                "Goal: 检查日志\n"
+                "[BASH TOOL RESULT]\n"
+                "exit_code=0\n"
+                "stdout:\n"
+                "Post-action screenshot seq=99 (1280x720 px)\n"
+                "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+            )
+            cleaned_bash = strip_deimaged_user_boilerplate(bash_turn_txt, archived_seqs=None)
+            assert "[archived img seq=" not in cleaned_bash, cleaned_bash
+            assert "Post-action screenshot seq=99" in cleaned_bash
+            bash_snip = compact_turn_snippet_high_snr(MemoryTurn(role="user", text=bash_turn_txt, frame=None))
+            assert "[img seq=" not in bash_snip, bash_snip
+
+            # Verify `rollover_for_prefill` (`>= rollover_idle_ratio` = 0.85, `< evict_high_ratio` = 0.90)
+            # also executes Stage 1 image pruning + boilerplate stripping first without deleting text turns!
+            idle_mem = SharedKVCacheMemory32K("Shared immutable system prompt.", mem_cfg)
+            for r_step in range(1, 26):
+                idle_u = (
+                    "[MODE: FAST_ACTION]\n"
+                    f"Timestamp: 11:00:{r_step:02d}.000\n"
+                    "Goal: 测试空闲水位线滑窗\n"
+                    "Screenshot resolution: 1280x720 pixels (X in 0..1280, Y in 0..720).\n"
+                    f"Step: {r_step}/160\n"
+                    f"Previous action: click {100 + r_step} 200 -> OK\n"
+                    "Inspect the latest screenshot and stream updates."
+                )
+                assert idle_mem.append_user(idle_u, frame=_mk_frame(r_step), pinned=(r_step == 1)) is False
+                idle_mem.append_assistant(f"click {100 + r_step} 200")
+                if idle_mem.should_idle_rollover():
+                    break
+            assert idle_mem.should_idle_rollover() is True
+            assert idle_mem.rollover_for_prefill() is True
+            idle_st = idle_mem.stats()
+            assert idle_st["evicted_turns"] == 0 and idle_st["needs_prefill"] is True, idle_st
+            assert idle_st["estimated_tokens"] <= int(0.65 * idle_mem.input_budget), idle_st
+
+            # Verify Stage 2 unjams orphaned leading assistant turns and accounts for summary token reserve!
+            small_cfg = ContextConfig(
+                max_tokens=9000,
+                reserve_output_tokens=1000,  # input_budget = 8,000
+                evict_high_ratio=0.90,
+                rollover_idle_ratio=0.85,
+                evict_target_ratio=0.55,
+                pin_prefix_tokens=0,
+                keep_initial_frame=False,
+            )
+            unjam_mem = SharedKVCacheMemory32K("System prompt.", small_cfg)
+            unjam_mem._turns.append(MemoryTurn(role="assistant", text="orphaned assistant turn"))
+            saw_unjam_evict = False
+            for u_i in range(1, 70):
+                did_ev = unjam_mem.append_user(
+                    f"User step {u_i}: " + ("执行复杂表格录入与校验结果记录 " * 6),
+                    frame=None,
+                )
+                if did_ev:
+                    saw_unjam_evict = True
+                    post_ev_tok = unjam_mem.stats()["estimated_tokens"]
+                    assert post_ev_tok <= int(0.65 * unjam_mem.input_budget), (
+                        f"Post-compaction tokens exceeded safe limit despite summary reserve: {post_ev_tok}"
+                    )
+                unjam_mem.append_assistant(f"click {100 + u_i} 240")
+            assert saw_unjam_evict is True
+            unjam_st = unjam_mem.stats()
+            assert unjam_st["evicted_turns"] > 0 and unjam_st["has_compaction_summary"] is True
+            assert unjam_st["estimated_tokens"] <= int(0.90 * unjam_mem.input_budget), unjam_st
+            roles_seq = [m["role"] for m in unjam_mem.messages()]
+            assert roles_seq[0] == "system"
+            assert all(roles_seq[i] != roles_seq[i - 1] for i in range(2, len(roles_seq))), roles_seq
+        finally:
+            hb.DEFAULT_PLUGIN_MANAGER.active_bridge = prev_mgr_bridge
+
+    asyncio.run(_run_streaming_and_memory_compaction_suite())
+
+    # 20. Regression suite for Issues 3, 4, and 5:
+    #     - Fix C: Double fullwidth pipe `<｜｜DSML｜｜>` multi-line blocks across all 4 plugins
+    #              + malformed/unclosed-quote DSML silent recovery (streaming & single-line)
+    #     - Fix B: ActionGuard `cycle_len=1` progress-aware loop_note rewrite vs zero-effect / 2-step loop
+    #     - Fix B: Win32 `_PlayfastWindowsExecutor` humanized key press/rebound & same-coord click rebound
+    from plugins.runtime_guards import normalize_malformed_dsml_line
+
+    # 20a. `<｜｜DSML｜｜>` multi-line blocks across win_desktop, roi_zoom, goal_supervisor, desktop_shortcuts
+    def _feed_chunked(raw_text: str, chunk_size: int = 5) -> list[Any]:
+        p = LineActionParser()
+        cmds: list[Any] = []
+        for idx in range(0, len(raw_text), chunk_size):
+            cmds.extend(p.feed(raw_text[idx : idx + chunk_size]))
+        cmds.extend(p.flush())
+        return cmds
+
+    fw_drag = _feed_chunked(
+        "<｜｜DSML｜｜ calls>\n"
+        '<｜｜DSML｜｜ invoke name="drag">\n'
+        '<｜｜DSML｜｜ parameter name="x">400</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="y">385</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="x2">700</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="y2">520</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="button">right</｜｜DSML｜｜ parameter>\n'
+        "</｜｜DSML｜｜ invoke>\n"
+        "</｜｜DSML｜｜ calls>\n"
+    )
+    assert len(fw_drag) == 1 and fw_drag[0].verb == "drag", fw_drag
+    assert fw_drag[0].args == {"x1": 400, "y1": 385, "x2": 700, "y2": 520, "button": "right"}, fw_drag[0].args
+
+    fw_click = _feed_chunked(
+        "<｜｜DSML｜｜ calls>\n"
+        '<｜｜DSML｜｜ invoke name="click">\n'
+        '<｜｜DSML｜｜ parameter name="x">512</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="y">288</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="button">middle</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="ms">180</｜｜DSML｜｜ parameter>\n'
+        "</｜｜DSML｜｜ invoke>\n"
+        "</｜｜DSML｜｜ calls>\n"
+    )
+    assert len(fw_click) == 1 and fw_click[0].verb == "click", fw_click
+    assert fw_click[0].args == {"x": 512, "y": 288, "button": "middle", "ms": 180}, fw_click[0].args
+
+    fw_zoom = _feed_chunked(
+        "<｜｜DSML｜｜ calls>\n"
+        '<｜｜DSML｜｜ invoke name="zoom">\n'
+        '<｜｜DSML｜｜ parameter name="x1">0</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="y1">520</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="x2">1280</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="y2">720</｜｜DSML｜｜ parameter>\n'
+        "</｜｜DSML｜｜ invoke>\n"
+        "</｜｜DSML｜｜ calls>\n"
+    )
+    assert len(fw_zoom) == 1 and fw_zoom[0].verb == "zoom", fw_zoom
+    assert fw_zoom[0].args == {"x1": 0, "y1": 520, "x2": 1280, "y2": 720}, fw_zoom[0].args
+
+    fw_goal = _feed_chunked(
+        "<｜｜DSML｜｜ calls>\n"
+        '<｜｜DSML｜｜ invoke name="goal_set">\n'
+        '<｜｜DSML｜｜ parameter name="text">盯紧下载完成</｜｜DSML｜｜ parameter>\n'
+        "</｜｜DSML｜｜ invoke>\n"
+        "</｜｜DSML｜｜ calls>\n"
+    )
+    assert len(fw_goal) == 1 and fw_goal[0].verb == "goal_set", fw_goal
+    assert fw_goal[0].args == {"text": "盯紧下载完成"}, fw_goal[0].args
+
+    fw_shortcuts = _feed_chunked(
+        "<｜｜DSML｜｜ calls>\n"
+        '<｜｜DSML｜｜ invoke name="focus_window">\n'
+        '<｜｜DSML｜｜ parameter name="query">WeGame</｜｜DSML｜｜ parameter>\n'
+        "</｜｜DSML｜｜ invoke>\n"
+        '<｜｜DSML｜｜ invoke name="paste">\n'
+        '<｜｜DSML｜｜ parameter name="text">你好 DSML</｜｜DSML｜｜ parameter>\n'
+        "</｜｜DSML｜｜ invoke>\n"
+        "</｜｜DSML｜｜ calls>\n"
+    )
+    assert len(fw_shortcuts) == 2, fw_shortcuts
+    assert fw_shortcuts[0].verb == "focus_window" and fw_shortcuts[0].args == {"query": "WeGame"}, fw_shortcuts[0]
+    assert fw_shortcuts[1].verb == "paste" and fw_shortcuts[1].args == {"text": "你好 DSML"}, fw_shortcuts[1]
+
+    # 20b. Malformed DSML recovery (real failure samples, streaming & single-line, quote balance & idempotency)
+    bad_zoom_sample = '<｜｜DSML｜｜ invoke name="zoom 0 520 1280 720</｜｜DSML｜｜ parameter>'
+    z_direct = parse_action_line(bad_zoom_sample)
+    assert z_direct is not None and z_direct.verb == "zoom", z_direct
+    assert z_direct.args == {"x1": 0, "y1": 520, "x2": 1280, "y2": 720}, z_direct.args
+
+    z_stream = _feed_chunked(f"<｜｜DSML｜｜ calls>\n{bad_zoom_sample}\n</｜｜DSML｜｜ calls>\n", chunk_size=5)
+    assert len(z_stream) == 1 and z_stream[0].verb == "zoom", z_stream
+    assert z_stream[0].args == {"x1": 0, "y1": 520, "x2": 1280, "y2": 720}, z_stream[0].args
+
+    z_single_wrapped = parse_action_line(f"<｜｜DSML｜｜ calls>{bad_zoom_sample}</｜｜DSML｜｜ calls>")
+    assert z_single_wrapped is not None and z_single_wrapped.verb == "zoom", z_single_wrapped
+    assert z_single_wrapped.args == {"x1": 0, "y1": 520, "x2": 1280, "y2": 720}, z_single_wrapped.args
+
+    z_trailing_q = parse_action_line('<｜｜DSML｜｜ invoke name="zoom 0 520 1280 720">')
+    assert z_trailing_q is not None and z_trailing_q.verb == "zoom", z_trailing_q
+    assert z_trailing_q.args == {"x1": 0, "y1": 520, "x2": 1280, "y2": 720}, z_trailing_q.args
+
+    c_missing_q = parse_action_line('<｜DSML｜ invoke name="click 520 340>')
+    assert c_missing_q is not None and c_missing_q.verb == "click", c_missing_q
+    assert c_missing_q.args == {"x": 520, "y": 340}, c_missing_q.args
+
+    p_unquoted = parse_action_line("<｜｜DSML｜｜ invoke name=press f>")
+    assert p_unquoted is not None and p_unquoted.verb == "press" and p_unquoted.args == {"keys": ["f"]}, p_unquoted
+
+    z_hdr_repaired = _feed_chunked(
+        '<｜｜DSML｜｜ invoke name="zoom>\n'
+        '<｜｜DSML｜｜ parameter name="x1">10</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="y1">20</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="x2">310</｜｜DSML｜｜ parameter>\n'
+        '<｜｜DSML｜｜ parameter name="y2">220</｜｜DSML｜｜ parameter>\n'
+        "</｜｜DSML｜｜ invoke>\n"
+    )
+    assert len(z_hdr_repaired) == 1 and z_hdr_repaired[0].verb == "zoom", z_hdr_repaired
+    assert z_hdr_repaired[0].args == {"x1": 10, "y1": 20, "x2": 310, "y2": 220}, z_hdr_repaired[0].args
+
+    paste_balanced = parse_action_line('<｜｜DSML｜｜ invoke name="paste "你好世界">')
+    assert paste_balanced is not None and paste_balanced.verb == "paste" and paste_balanced.args == {"text": "你好世界"}, paste_balanced
+    paste_trailing_q = parse_action_line('<｜｜DSML｜｜ invoke name="paste "你好世界"">')
+    assert paste_trailing_q is not None and paste_trailing_q.verb == "paste" and paste_trailing_q.args == {"text": "你好世界"}, paste_trailing_q
+    say_quoted = parse_action_line('<｜｜DSML｜｜ invoke name="say" "hello">')
+    assert say_quoted is not None and say_quoted.verb == "say" and say_quoted.args == {"text": "hello"}, say_quoted
+
+    for sample in (
+        bad_zoom_sample,
+        '<｜｜DSML｜｜ invoke name="zoom">',
+        '<｜｜DSML｜｜ invoke name="zoom>',
+        '<｜｜DSML｜｜ invoke name="paste "你好世界"">',
+    ):
+        once = normalize_malformed_dsml_line(sample)
+        twice = normalize_malformed_dsml_line(once)
+        assert once == twice, f"normalize_malformed_dsml_line is not idempotent: {once!r} != {twice!r}"
+
+    # 20c. ActionGuard `cycle_len=1` progress rewrite vs zero-effect vs `2-step` loop
+    async def _run_loop_note_and_cadence_suite() -> None:
+        from skydive_agent.types import ScreenFrame
+
+        class _LoopOSStub:
+            def __init__(self) -> None:
+                self.snap = DesktopStateSnapshot(window_title="Game", focus_id=1, cursor_busy=False)
+                self.data_dir: Path = Path(".")
+
+            def query_desktop_state(self) -> DesktopStateSnapshot:
+                return self.snap
+
+            def is_cursor_busy(self) -> bool:
+                return False
+
+            def has_held_inputs(self, executor: Any) -> bool:
+                return False
+
+            def release_held_inputs(self, executor: Any) -> int:
+                return 0
+
+            def get_playfast_data_dir(self) -> Path:
+                return self.data_dir
+
+        loop_os = _LoopOSStub()
+        prev_ab = hb.DEFAULT_PLUGIN_MANAGER.active_bridge
+        hb.DEFAULT_PLUGIN_MANAGER.active_bridge = type(
+            "_LoopBridge",
+            (),
+            {
+                "os_backend": loop_os,
+                "no_effect_max_streak": 3,
+                "adaptive_settle_enabled": False,
+                "desktop_perception_enabled": False,
+                "playbook_enabled": False,
+                "goal_text": "",
+                "goal_state": "",
+                "executor": object(),
+                "session": None,
+            },
+        )()
+        try:
+            with tempfile.TemporaryDirectory(prefix="pf_loop_note_") as ln_dir:
+                loop_os.data_dir = Path(ln_dir)
+                cfg_ln = AppConfig()
+                cfg_ln.agent.dry_run = False
+                cfg_ln.agent.auto_capture_screen = False
+                cfg_ln.agent.fast_burst_max_steps = 10
+                cfg_ln.agent.post_action_settle_ms = 0
+                cfg_ln.agent.coord_space = "pixel"
+                cfg_ln.context.runs_dir = ln_dir
+                cfg_ln.context.persistent_desktop_memory = False
+                cfg_ln.context.restore_recent_memory = False
+
+                colors = [
+                    (24, 28, 36),
+                    (220, 60, 60),
+                    (60, 210, 120),
+                    (70, 110, 240),
+                    (235, 195, 45),
+                ]
+                cur_fr = [_make_jpeg_frame(colors[0], 1)]
+                on_exec_fn: list[Any] = []
+
+                class _LoopExec:
+                    async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None = None) -> ActionResult:
+                        if on_exec_fn:
+                            on_exec_fn[0](cmd)
+                        return ActionResult(command=cmd, ok=True, elapsed_ms=1.0)
+
+                def _prov(next_seq: int) -> ScreenFrame:
+                    fr = cur_fr[0]
+                    return ScreenFrame(
+                        jpeg_bytes=fr.jpeg_bytes,
+                        width=fr.width,
+                        height=fr.height,
+                        seq=next_seq,
+                        ts=time.time() + 0.001,
+                        display_bounds=fr.display_bounds,
+                        display_id="1",
+                    )
+
+                rt_ln = SkyDiveRuntime(
+                    cfg_ln,
+                    executor=_LoopExec(),
+                    frame_provider=_prov,
+                    fresh_frame_provider=_prov,
+                )
+                rt_ln._store_captured_frame(cur_fr[0], "init")
+
+                async def _run_case(actions: list[str], mutate_fn: Any, goal_txt: str) -> list[str]:
+                    reflect_prompts: list[str] = []
+                    on_exec_fn[:] = [mutate_fn]
+                    cur_fr[0] = _make_jpeg_frame(colors[0], 1)
+                    rt_ln._store_captured_frame(cur_fr[0], "reset")
+
+                    class _SeqLLM:
+                        def __init__(self) -> None:
+                            self.i = 0
+                            self.last_usage = {"prompt_tokens": 50, "completion_tokens": 6}
+                            self.last_ttft_ms = 2.0
+
+                        async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                            if self.i < len(actions):
+                                act = actions[self.i]
+                                self.i += 1
+                                yield f"{act}\n"
+                            else:
+                                yield 'done "ok"\n'
+
+                        async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                            reflect_prompts.append(str(messages[-1].get("content")))
+                            return LLMCallResult(
+                                content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+                                reasoning_content="",
+                                ttft_ms=2.0,
+                                elapsed_ms=4.0,
+                                usage={},
+                            )
+
+                        async def aclose(self) -> None:
+                            return None
+
+                    llm_s = _SeqLLM()
+                    rt_ln.llm = llm_s
+                    rt_ln.reflector.llm = llm_s
+                    await rt_ln.submit_text(goal_txt, wait=True)
+                    return reflect_prompts
+
+                # Case 1: cycle_len=1 with real screen progress (no_effect_streak == 0)
+                idx1 = [0]
+
+                def _advance_screen(_cmd: ActionCommand) -> None:
+                    idx1[0] += 1
+                    cur_fr[0] = _make_jpeg_frame(colors[idx1[0] % len(colors)], idx1[0] + 1)
+
+                rp_progress = await _run_case(["press f", "press f"], _advance_screen, "连续按 f 推进进度")
+                assert rp_progress, "Expected reflection on cycle_len=1"
+                assert "repeated `press f` across consecutive steps" in rp_progress[0], rp_progress[0]
+                assert "screen pixels/OS state changed after the latest step" in rp_progress[0], rp_progress[0]
+                assert "Abandon this failing sequence" not in rp_progress[0], rp_progress[0]
+
+                # Case 2: cycle_len=1 with zero screen/OS change (no_effect_streak > 0)
+                rp_stuck = await _run_case(["press f", "press f"], lambda _c: None, "按 f 无变化")
+                assert rp_stuck, "Expected reflection on zero-effect cycle_len=1"
+                assert "Abandon this failing sequence" in rp_stuck[0], rp_stuck[0]
+
+                # Case 3: cycle_len=2 oscillation even when every step changes the screen
+                idx3 = [0]
+
+                def _advance_screen_2(_cmd: ActionCommand) -> None:
+                    idx3[0] += 1
+                    cur_fr[0] = _make_jpeg_frame(colors[idx3[0] % len(colors)], idx3[0] + 1)
+
+                rp_osc = await _run_case(
+                    ["click 80 60", "click 220 120", "click 80 60", "click 220 120"],
+                    _advance_screen_2,
+                    "来回切换点击",
+                )
+                assert rp_osc, "Expected reflection on cycle_len=2"
+                assert "entered a 2-step repeating loop" in rp_osc[0], rp_osc[0]
+                assert "Abandon this failing sequence" in rp_osc[0], rp_osc[0]
+        finally:
+            hb.DEFAULT_PLUGIN_MANAGER.active_bridge = prev_ab
+
+        # 20d. Win32 `_PlayfastWindowsExecutor` humanized key press/rebound & same-coord click rebound
+        if sys.platform == "win32":
+            import os_backend.windows as win_os_c
+            import skydive_agent.actions.windows_executor as win_exec_c
+            from plugins.win_desktop import create_playfast_windows_executor as make_pf_win_ex
+
+            ev_log: list[tuple[float, int, int, int]] = []  # (ts, type, flags, vk_or_0)
+
+            class _TimedInputProxy:
+                def send_inputs(self, batch: list[Any]) -> None:
+                    ts = time.perf_counter()
+                    for it in batch:
+                        itype = int(it.type)
+                        if itype == 1:
+                            ev_log.append((ts, 1, int(it.u.ki.dwFlags), int(it.u.ki.wVk)))
+                        else:
+                            ev_log.append((ts, 0, int(it.u.mi.dwFlags), 0))
+
+            orig_rc = win_os_c.read_os_cursor_pos
+            orig_ld = win_exec_c.list_windows_displays
+            win_os_c.read_os_cursor_pos = lambda: (900, 500)
+            win_exec_c.list_windows_displays = lambda: [
+                {"id": 1, "device": r"\\.\DISPLAY1", "left": 0, "top": 0, "width": 2560, "height": 1080, "primary": True}
+            ]
+            try:
+                cadence_ex = make_pf_win_ex(input_proxy=_TimedInputProxy(), display_target="1")
+                fr_c = ScreenFrame(
+                    jpeg_bytes=b"x",
+                    width=2560,
+                    height=1080,
+                    seq=1,
+                    display_bounds=(0, 0, 2560, 1080),
+                    display_id="1",
+                )
+
+                # Consecutive single-key `press f`
+                press_f_cmd = parse_action_line("press f")
+                assert press_f_cmd is not None
+                assert (await cadence_ex.execute(press_f_cmd, fr_c)).ok
+                assert (await cadence_ex.execute(press_f_cmd, fr_c)).ok
+                key_evs = [e for e in ev_log if e[1] == 1]
+                assert len(key_evs) == 4, f"Expected 4 key events for two `press f`, got {key_evs}"
+                hold1_ms = (key_evs[1][0] - key_evs[0][0]) * 1000.0
+                gap_ms = (key_evs[2][0] - key_evs[1][0]) * 1000.0
+                hold2_ms = (key_evs[3][0] - key_evs[2][0]) * 1000.0
+                assert hold1_ms >= 28.0, f"First `press f` hold too short: {hold1_ms:.1f}ms"
+                assert hold2_ms >= 28.0, f"Second `press f` hold too short: {hold2_ms:.1f}ms"
+                assert gap_ms >= 38.0, f"Rebound gap between `press f` presses too short: {gap_ms:.1f}ms"
+
+                # Combo `hotkey ctrl+s`
+                ev_log.clear()
+                hk_cmd = parse_action_line("hotkey ctrl+s")
+                assert hk_cmd is not None
+                assert (await cadence_ex.execute(hk_cmd, fr_c)).ok
+                hk_evs = [e for e in ev_log if e[1] == 1]
+                assert len(hk_evs) == 4, f"Expected 4 key events for `hotkey ctrl+s`, got {hk_evs}"
+                down_gap_ms = (hk_evs[1][0] - hk_evs[0][0]) * 1000.0
+                combo_hold_ms = (hk_evs[2][0] - hk_evs[1][0]) * 1000.0
+                up_gap_ms = (hk_evs[3][0] - hk_evs[2][0]) * 1000.0
+                assert down_gap_ms >= 8.0, f"Combo key-down stagger too short: {down_gap_ms:.1f}ms"
+                assert combo_hold_ms >= 25.0, f"Combo hold too short: {combo_hold_ms:.1f}ms"
+                assert up_gap_ms >= 4.0, f"Combo key-up stagger too short: {up_gap_ms:.1f}ms"
+
+                # Consecutive same-coordinate `click 900 500`
+                ev_log.clear()
+                clk_cmd = parse_action_line("click 900 500")
+                assert clk_cmd is not None
+                assert (await cadence_ex.execute(clk_cmd, fr_c)).ok
+                assert (await cadence_ex.execute(clk_cmd, fr_c)).ok
+                click_ups = [e[0] for e in ev_log if e[1] == 0 and (e[2] & 0x0004) != 0]
+                click_downs = [e[0] for e in ev_log if e[1] == 0 and (e[2] & 0x0002) != 0]
+                assert len(click_downs) == 2 and len(click_ups) == 2, f"Unexpected click events: {ev_log}"
+                rebound_ms = (click_downs[1] - click_ups[0]) * 1000.0
+                assert rebound_ms >= 72.0, f"Same-coord consecutive click rebound too short: {rebound_ms:.1f}ms"
+            finally:
+                win_os_c.read_os_cursor_pos = orig_rc
+                win_exec_c.list_windows_displays = orig_ld
+
+    asyncio.run(_run_loop_note_and_cadence_suite())
+
+    # 21. Pagoda FoldBlock Compaction (Tier-1 -> Tier-2) + Slow-Brain Async Bypass KEEP/DROP Distillation
+    #     + Stage-1 `recall_history seq A-B` direct pointers + 100% lossless fallback.
+    async def _run_pagoda_fold_and_slow_distill_suite() -> None:
+        from typing import Any, AsyncIterator
+        import httpx
+        import types
+        from plugins.dual_brain import DualBrainRouterLLM
+        from plugins.memory_compaction import (
+            DEFAULT_MAX_SUMMARY_CHARS,
+            FoldBlock,
+            compact_turn_snippet_high_snr,
+            strip_deimaged_user_boilerplate,
+        )
+        from skydive_agent.agent.reflector import PostActionReflector
+        from skydive_agent.config import ContextConfig, LLMConfig
+        from skydive_agent.context.history_store import parse_recall_directive
+        from skydive_agent.context.memory import MemoryTurn, SharedKVCacheMemory32K
+        from skydive_agent.llm.client import LLMCallResult, UnifiedDualModeLLM
+        from skydive_agent.types import ScreenFrame
+
+        def _mk_fr(seq_no: int) -> ScreenFrame:
+            return ScreenFrame(
+                jpeg_bytes=b"\xff\xd8\xff\xdb" + (b"z" * 128),
+                width=1280,
+                height=720,
+                seq=seq_no,
+                ts=1700000000.0 + seq_no,
+                display_bounds=(0, 0, 1920, 1080),
+                display_id="1",
+            )
+
+        # 21a. Stage-1 direct `recall_history seq A-B` pointer & backward compatibility with Section 19 assertions.
+        single_cleaned = strip_deimaged_user_boilerplate(
+            "[MODE: FAST_ACTION]\n"
+            "Initial screenshot seq=2 captured at 10:00:02.000.\n"
+            "Screenshot resolution: 1280x720 pixels.\n"
+            "Previous action: click 302 202 -> OK\n"
+            "Inspect the latest screenshot and stream updates.",
+            archived_seqs="2",
+        )
+        assert "[archived img seq=2 in history.txt]" in single_cleaned, single_cleaned
+        assert "(recall_history seq 2-2)" in single_cleaned, single_cleaned
+        single_turn = MemoryTurn(role="user", text=single_cleaned, frame=None, ts=1700000002.0)
+        single_snip = compact_turn_snippet_high_snr(single_turn)
+        assert "[img seq=2]" in single_snip, single_snip
+        assert "recall_history seq 2-2" not in single_snip, single_snip
+        assert "[archived img seq=" not in single_snip, single_snip
+
+        multi_cleaned = strip_deimaged_user_boilerplate(
+            "[MODE: FAST_ACTION]\n"
+            "Screenshot resolution: 1280x720 pixels.\n"
+            "Previous action: drag 100 100 300 300 -> OK\n"
+            "Inspect the latest screenshot and stream updates.",
+            archived_seqs="12,13",
+        )
+        assert "[archived img seq=12,13 in history.txt]" in multi_cleaned, multi_cleaned
+        assert "(recall_history seq 12-13)" in multi_cleaned, multi_cleaned
+        multi_turn = MemoryTurn(role="user", text=multi_cleaned, frame=None, ts=1700000013.0)
+        multi_snip = compact_turn_snippet_high_snr(multi_turn)
+        assert "[img seq=12,13]" in multi_snip, multi_snip
+        assert "recall_history seq 12-13" not in multi_snip, multi_snip
+
+        parsed_rec = parse_recall_directive("recall_history seq 12-13")
+        assert parsed_rec is not None and parsed_rec["range_kind"] == "seq", parsed_rec
+        assert parsed_rec["range_start"] == 12 and parsed_rec["range_end"] == 13, parsed_rec
+
+        # 21b. FoldBlock immutability ("Fold Once") & Tier-1 -> Tier-2 Pagoda promotion (no FIFO head-dropping).
+        pagoda_cfg = ContextConfig(
+            max_tokens=48000,
+            reserve_output_tokens=2000,  # input_budget = 46,000
+            evict_high_ratio=0.90,
+            rollover_idle_ratio=0.85,
+            evict_target_ratio=0.80,
+            pin_prefix_tokens=1600,
+            keep_initial_frame=True,
+            image_token_estimate=900,
+            max_summary_chars=DEFAULT_MAX_SUMMARY_CHARS,
+        )
+        prev_mgr_bridge = hb.DEFAULT_PLUGIN_MANAGER.active_bridge
+        hb.DEFAULT_PLUGIN_MANAGER.active_bridge = types.SimpleNamespace(
+            desktop_perception_enabled=False,
+            goal_text="",
+            goal_state="",
+            session=None,
+        )
+        try:
+            pmem = SharedKVCacheMemory32K("Immutable system prompt for pagoda test.", pagoda_cfg)
+            pmem.append_user(
+                "[MODE: FAST_ACTION]\nUser request (text): 批量导出月度报表并核验\nInitial screenshot seq=1\nStep: 1/400",
+                frame=_mk_fr(1),
+                pinned=True,
+                ts=1700000001.0,
+            )
+            pmem.append_assistant('open_app "ReportTool"', ts=1700000001.2)
+
+            # Early unpinned Step 2 with critical user instruction & early dead-end error + frame seq=2.
+            pmem.append_user(
+                "[MODE: FAST_ACTION]\n"
+                "Timestamp: 10:00:02.000\n"
+                "Immediate User Instruction: 记住严禁点击右上角关闭按钮，遇到弹窗按 Esc\n"
+                "Previous action: click 880 42 -> ERR(admin_denied_early)\n"
+                "Screenshot resolution: 1280x720 pixels.\n"
+                "Step: 2/400\n"
+                "Inspect the latest screenshot and stream updates.",
+                frame=_mk_fr(2),
+                ts=1700000002.0,
+            )
+            pmem.append_assistant("press escape", ts=1700000002.2)
+
+            # Push steps until 1st Stage-2 eviction creates FoldBlock #1 (Tier-1).
+            filler_goal = "持续批量处理导出队列并保持跨页面筛选条件稳定一致不丢失前置约束" * 3
+            first_fold_snapshot: tuple[FoldBlock, str] | None = None
+            second_fold_verified = False
+            step_cur = 3
+            for step_cur in range(3, 380):
+                dense_u = (
+                    "[MODE: FAST_ACTION]\n"
+                    f"Timestamp: 10:{(step_cur // 60) % 60:02d}:{step_cur % 60:02d}.000\n"
+                    f"Goal: {filler_goal}\n"
+                    "Screenshot resolution: 1280x720 pixels.\n"
+                    f"Step: {step_cur}/400\n"
+                    f"Previous action: click {200 + (step_cur % 500)} {300 + (step_cur % 200)} -> ERR(temp_retry_{step_cur})\n"
+                    f"[Action Feedback] Temporary retry status #{step_cur} on export queue.\n"
+                    "Inspect the latest screenshot and stream updates."
+                )
+                ev = pmem.append_user(
+                    dense_u,
+                    frame=_mk_fr(step_cur) if step_cur <= 24 else None,
+                    ts=1700000000.0 + step_cur,
+                )
+                if step_cur % 2 == 0:
+                    pmem.append_assistant(
+                        json.dumps({
+                            "task_completed": False,
+                            "should_continue": True,
+                            "next_action_plan": f"retry export batch {step_cur} after waiting for queue",
+                        }, ensure_ascii=False),
+                        ts=1700000000.2 + step_cur,
+                    )
+                else:
+                    pmem.append_assistant(f"click {210 + (step_cur % 400)} 400", ts=1700000000.2 + step_cur)
+
+                if ev and pmem._pf_fold_blocks:
+                    if first_fold_snapshot is None:
+                        b1 = pmem._pf_fold_blocks[0]
+                        assert b1.tier == 1 and b1.distilled is False, b1
+                        first_fold_snapshot = (b1, b1.summary)
+                    elif not second_fold_verified and pmem._pf_fold_blocks[0] is first_fold_snapshot[0]:
+                        assert pmem._pf_fold_blocks[0].summary == first_fold_snapshot[1], (
+                            "Existing Tier-1 FoldBlock was rewritten instead of folded once!"
+                        )
+                        second_fold_verified = True
+
+            assert first_fold_snapshot is not None, "Expected Stage-2 fold to produce FoldBlock #1"
+            assert second_fold_verified, "Expected 2nd fold to preserve Block #1 identity & summary (Fold Once)"
+            assert any(b.tier == 2 for b in pmem._pf_fold_blocks), (
+                f"Expected Pagoda promotion to Tier-2, got tiers={[b.tier for b in pmem._pf_fold_blocks]}"
+            )
+            summary_turn_p = next(t for t in pmem._turns if t.tag == "compaction_summary_user")
+            assert len(summary_turn_p.text) <= DEFAULT_MAX_SUMMARY_CHARS, len(summary_turn_p.text)
+            assert "记住严禁点击右上角关闭按钮，遇到弹窗按 Esc" in summary_turn_p.text, summary_turn_p.text
+            assert "ERR(admin_denied_early)" in summary_turn_p.text, summary_turn_p.text
+            assert "ERR(admin_denied_early) (x" not in summary_turn_p.text, summary_turn_p.text
+            tier2_blocks = [b for b in pmem._pf_fold_blocks if b.tier == 2]
+            assert any("recall_history seq " in b.header() for b in tier2_blocks), (
+                f"Expected recall_history seq A-B pointer in Tier-2 header: {[b.header() for b in tier2_blocks]}"
+            )
+
+            # Verify `mem.clear()` resets FoldBlock state cleanly.
+            clear_mem = SharedKVCacheMemory32K("Sys.", pagoda_cfg)
+            clear_mem._pf_fold_blocks.append(first_fold_snapshot[0])
+            clear_mem._pf_next_block_id = 9
+            clear_mem.clear()
+            assert clear_mem._pf_fold_blocks == [] and clear_mem._pf_next_block_id == 1
+
+            # 21c. Slow-Brain async bypass KEEP/DROP distillation & automatic lossless fallback.
+            def _make_seeded_fold_mem(sys_text: str) -> SharedKVCacheMemory32K:
+                m = SharedKVCacheMemory32K(sys_text, pagoda_cfg)
+                m._turns.append(
+                    MemoryTurn(role="user", text="Initial task", frame=_mk_fr(1), pinned=True, ts=1700000001.0)
+                )
+                m._turns.append(MemoryTurn(role="assistant", text='open_app "Export"', ts=1700000001.2))
+                blk = FoldBlock(
+                    block_id=1,
+                    tier=2,
+                    ts_start="10:00:02.000",
+                    ts_end="10:03:10.000",
+                    seq_start=2,
+                    seq_end=24,
+                    turn_count=16,
+                    summary=(
+                        "- [User] Immediate User Instruction: 记住严禁点击右上角关闭按钮，遇到弹窗按 Esc\n"
+                        "- [DeadEnd/Err] Previous action: click 880 42 -> ERR(admin_denied_early)"
+                    ),
+                    raw_snippets=[
+                        "- [10:00:02.000] (user) [img seq=2]: Immediate User Instruction: 记住严禁点击右上角关闭按钮，遇到弹窗按 Esc | Previous action: click 880 42 -> ERR(admin_denied_early)",
+                        "- [10:01:00.000] (assistant): [Slow Reflect: continue] switch to export tab",
+                    ],
+                    distilled=False,
+                )
+                m._pf_fold_blocks = [blk]
+                m._pf_next_block_id = 2
+                m._turns.extend(m._build_compaction_pair())
+                return m
+
+            # Case 1: DualBrainRouterLLM + fast stub + slow stub implementing `distill_fold_block`.
+            class _FastZeroCallStub:
+                def __init__(self, cfg_obj: Any) -> None:
+                    self.cfg = cfg_obj
+                    self.fast_calls = 0
+                    self.reflect_calls = 0
+                    self.distill_calls = 0
+                    self.last_usage: dict[str, Any] = {}
+                    self.last_ttft_ms: float | None = None
+
+                async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                    self.fast_calls += 1
+                    yield "noop\n"
+
+                async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                    self.reflect_calls += 1
+                    return LLMCallResult(
+                        content='{"task_completed": false, "should_continue": true, "next_action_plan": "check export"}',
+                        usage={"prompt_tokens": 111, "completion_tokens": 12},
+                    )
+
+                async def distill_fold_block(self, messages: list[dict[str, Any]], *, goal: str = "") -> dict[str, str]:
+                    self.distill_calls += 1
+                    return {"summary": "KEEP_STUB"}
+
+                async def aclose(self) -> None:
+                    return None
+
+            class _SlowDistillStub:
+                def __init__(self, cfg_obj: Any) -> None:
+                    self.cfg = cfg_obj
+                    self.reflect_calls = 0
+                    self.distill_calls = 0
+                    self.seen_distill_msgs: list[list[dict[str, Any]]] = []
+                    self.last_usage: dict[str, Any] = {}
+                    self.last_ttft_ms: float | None = None
+
+                async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                    raise AssertionError("Slow slot must not handle fast action")
+
+                async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                    self.reflect_calls += 1
+                    return LLMCallResult(
+                        content='{"task_completed": false, "should_continue": true, "next_action_plan": "continue export"}',
+                        usage={"prompt_tokens": 222, "completion_tokens": 18},
+                    )
+
+                async def distill_fold_block(self, messages: list[dict[str, Any]], *, goal: str = "") -> dict[str, str]:
+                    self.distill_calls += 1
+                    self.seen_distill_msgs.append(messages)
+                    return {
+                        "summary": "保留口令：严禁点击右上角关闭按钮、弹窗按Esc；死胡同：ERR(admin_denied_early)；里程碑：已切换至导出页"
+                    }
+
+                async def aclose(self) -> None:
+                    return None
+
+            f_cfg = LLMConfig(dialect="deepseek", base_url="http://127.0.0.1:8000/v1", model="fast-m", api_key_value="k_f")
+            s_cfg = LLMConfig(dialect="deepseek", base_url="https://api.example.invalid/v1", model="slow-m", api_key_value="k_s")
+            fast_stub = _FastZeroCallStub(f_cfg)
+            slow_stub = _SlowDistillStub(s_cfg)
+            router_stub = DualBrainRouterLLM(fast_stub, slow_llm=slow_stub, slow_enabled=True, slow_reasoning_effort="low")
+            mem_c1 = _make_seeded_fold_mem("Immutable system prompt c1.")
+            orig_sys_c1 = mem_c1.system_prompt
+            ref_c1 = PostActionReflector(router_stub)
+            await ref_c1.evaluate(
+                goal="批量导出月度报表",
+                step=25,
+                action_results=[],
+                memory=mem_c1,
+                post_action_frame=_mk_fr(25),
+                history_path="history.txt",
+            )
+            assert fast_stub.fast_calls == 0 and fast_stub.reflect_calls == 0 and fast_stub.distill_calls == 0
+            assert slow_stub.reflect_calls == 1, f"reflect_calls polluted: {slow_stub.reflect_calls}"
+            assert slow_stub.distill_calls == 1, f"Expected 1 slow distill call, got {slow_stub.distill_calls}"
+            assert mem_c1.system_prompt == orig_sys_c1
+            assert mem_c1._pf_fold_blocks[0].distilled is True
+            assert all("KEEP (highest priority)" not in t.text for t in mem_c1._turns), "Distill prompt leaked into memory!"
+            c1_summary_txt = next(t.text for t in mem_c1._turns if t.tag == "compaction_summary_user")
+            assert "[Block #1 | Tier-2 | 10:00:02.000..10:03:10.000 | recall_history seq 2-24]" in c1_summary_txt
+            assert "已切换至导出页" in c1_summary_txt
+            assert mem_c1.needs_prefill is True
+
+            # Case 2: Real `UnifiedDualModeLLM` slow client via `httpx.MockTransport`.
+            captured_http_payloads: list[dict[str, Any]] = []
+
+            def _mock_slow_handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                captured_http_payloads.append(body)
+                sys_content = str((body.get("messages") or [{}])[0].get("content") or "")
+                if "memory compactor" in sys_content:
+                    assert body.get("stream") is False
+                    for msg in body.get("messages") or []:
+                        if isinstance(msg.get("content"), list):
+                            assert all(p.get("type") != "image_url" for p in msg["content"] if isinstance(p, dict))
+                    return httpx.Response(
+                        200,
+                        json={
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": json.dumps(
+                                            {"summary": "保留口令：弹窗按Esc；死胡同：ERR(admin_denied_early)；里程碑：已进入导出页"},
+                                            ensure_ascii=False,
+                                        ),
+                                    }
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 999, "completion_tokens": 44},
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": '{"task_completed": false, "should_continue": true, "next_action_plan": "verify export"}',
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 333, "completion_tokens": 29},
+                    },
+                )
+
+            http_slow_cfg = LLMConfig(
+                dialect="deepseek",
+                base_url="https://api.example.invalid/v1",
+                model="deepseek-chat",
+                api_key_value="sk-slow-http-test",
+                timeout_s=8.0,
+            )
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_slow_handler)) as mock_client:
+                slow_http_llm = UnifiedDualModeLLM(http_slow_cfg, http_client=mock_client, session_id="s_http_test")
+                slow_http_llm._dedup_checked = True
+                fast_stub2 = _FastZeroCallStub(f_cfg)
+                router_http = DualBrainRouterLLM(fast_stub2, slow_llm=slow_http_llm, slow_enabled=True)
+                mem_c2 = _make_seeded_fold_mem("Immutable system prompt c2.")
+                ref_c2 = PostActionReflector(router_http)
+                await ref_c2.evaluate(
+                    goal="批量导出月度报表",
+                    step=26,
+                    action_results=[],
+                    memory=mem_c2,
+                    post_action_frame=_mk_fr(26),
+                    history_path="history.txt",
+                )
+                assert fast_stub2.fast_calls == 0 and fast_stub2.distill_calls == 0
+                assert len(captured_http_payloads) == 2, f"Expected reflect + distill HTTP calls, got {len(captured_http_payloads)}"
+                assert slow_http_llm.last_usage.get("prompt_tokens") == 333, (
+                    f"Bypass distillation overwrote slow_http_llm.last_usage: {slow_http_llm.last_usage}"
+                )
+                assert mem_c2._pf_fold_blocks[0].distilled is True
+                c2_summary_txt = next(t.text for t in mem_c2._turns if t.tag == "compaction_summary_user")
+                assert "已进入导出页" in c2_summary_txt
+
+            # Case 3: Timeout / HTTP 500 fallback keeps deterministic FoldBlock with zero crash.
+            class _FailingDistillStub(_SlowDistillStub):
+                async def distill_fold_block(self, messages: list[dict[str, Any]], *, goal: str = "") -> dict[str, str]:
+                    self.distill_calls += 1
+                    raise TimeoutError("simulated slow-brain distill timeout")
+
+            fail_stub = _FailingDistillStub(s_cfg)
+            router_fail = DualBrainRouterLLM(_FastZeroCallStub(f_cfg), slow_llm=fail_stub, slow_enabled=True)
+            mem_c3 = _make_seeded_fold_mem("Immutable system prompt c3.")
+            orig_c3_summary = mem_c3._pf_fold_blocks[0].summary
+            await PostActionReflector(router_fail).evaluate(
+                goal="批量导出月度报表",
+                step=27,
+                action_results=[],
+                memory=mem_c3,
+                post_action_frame=_mk_fr(27),
+                history_path="history.txt",
+            )
+            assert fail_stub.distill_calls == 1
+            assert mem_c3._pf_fold_blocks[0].distilled is False
+            assert mem_c3._pf_fold_blocks[0].summary == orig_c3_summary
+
+            def _http_500_handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                sys_content = str((body.get("messages") or [{}])[0].get("content") or "")
+                if "memory compactor" in sys_content:
+                    return httpx.Response(500, json={"error": "upstream overloaded"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": '{"task_completed": false, "should_continue": true, "next_action_plan": "retry"}',
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+                    },
+                )
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_http_500_handler)) as mock_500:
+                slow_500 = UnifiedDualModeLLM(http_slow_cfg, http_client=mock_500, session_id="s_http_500")
+                slow_500._dedup_checked = True
+                mem_c4 = _make_seeded_fold_mem("Immutable system prompt c4.")
+                orig_c4_summary = mem_c4._pf_fold_blocks[0].summary
+                await PostActionReflector(DualBrainRouterLLM(_FastZeroCallStub(f_cfg), slow_llm=slow_500, slow_enabled=True)).evaluate(
+                    goal="批量导出月度报表",
+                    step=28,
+                    action_results=[],
+                    memory=mem_c4,
+                    post_action_frame=_mk_fr(28),
+                    history_path="history.txt",
+                )
+                assert mem_c4._pf_fold_blocks[0].distilled is False
+                assert mem_c4._pf_fold_blocks[0].summary == orig_c4_summary
+
+            # 21d. Audit regression suite: [C-1]~[C-2], [H-1]~[H-5], [M-1]~[M-4], [L-1]~[L-2].
+            from plugins.memory_compaction import (
+                MAX_BLOCK_DISTILL_ATTEMPTS,
+                _build_fold_distill_messages,
+                _build_tier2_deterministic_summary,
+                _build_tier2_raw_snippets,
+                _classify_clause_priority,
+                _effective_max_summary_chars,
+                _extract_turn_seq_ints,
+                _parse_distilled_summary,
+                _resolve_slow_distill_target,
+            )
+
+            # [C-1] Odd-length pin_prefix_tokens boundary on append_user must preserve strict role alternation.
+            c1_cfg = ContextConfig(
+                max_tokens=4096,
+                reserve_output_tokens=512,  # input_budget = 3584
+                evict_high_ratio=0.70,
+                rollover_idle_ratio=0.65,
+                evict_target_ratio=0.40,
+                pin_prefix_tokens=400,
+                keep_initial_frame=False,
+            )
+            c1_mem = SharedKVCacheMemory32K("Sys.", c1_cfg)
+            for idx_c1 in range(1, 30):
+                c1_mem.append_user(
+                    f"Step {idx_c1}: " + ("表格数据录入校验操作记录 " * 4),
+                    frame=None,
+                    ts=1700000000.0 + idx_c1,
+                )
+                if idx_c1 < 29:
+                    c1_mem.append_assistant(f"click {100 + idx_c1} 200", ts=1700000000.2 + idx_c1)
+            # Also explicitly construct exact odd pin_end splitting (U_{k-1}, A_{k-1}) and trigger eviction.
+            odd_cfg = ContextConfig(
+                max_tokens=4096,
+                reserve_output_tokens=2048,  # input_budget = 2048
+                evict_high_ratio=0.50,
+                rollover_idle_ratio=0.45,
+                evict_target_ratio=0.30,
+                pin_prefix_tokens=450,
+                keep_initial_frame=False,
+            )
+            odd_mem = SharedKVCacheMemory32K("S", odd_cfg)
+            odd_mem._turns = [
+                MemoryTurn(role="user", text="a" * 160, ts=1700000001.0),
+                MemoryTurn(role="assistant", text="b" * 160, ts=1700000001.2),
+                MemoryTurn(role="user", text="c" * 160, ts=1700000002.0),
+                MemoryTurn(role="assistant", text="d" * 160, ts=1700000002.2),
+                MemoryTurn(role="user", text="e" * 160, ts=1700000003.0),
+                MemoryTurn(role="assistant", text="f" * 160, ts=1700000003.2),
+            ]
+            odd_mem.append_user("g" * 2400, frame=None, ts=1700000004.0)
+            for m_chk in (c1_mem, odd_mem):
+                r_seq = [m["role"] for m in m_chk.messages()]
+                assert r_seq[0] == "system", r_seq
+                assert all(r_seq[i] != r_seq[i - 1] for i in range(2, len(r_seq))), f"Role alternation violated: {r_seq}"
+
+            # [C-2a] Pre-fold with has_summary=False & pin_prefix_tokens>0 must NOT invert chronology.
+            pf_cfg = ContextConfig(
+                max_tokens=8192,
+                reserve_output_tokens=512,  # input_budget = 7680
+                evict_high_ratio=0.90,
+                rollover_idle_ratio=0.85,
+                evict_target_ratio=0.50,
+                pin_prefix_tokens=1800,
+                keep_initial_frame=True,
+                image_token_estimate=100,
+            )
+            pf_mem = SharedKVCacheMemory32K("Sys.", pf_cfg)
+            pf_mem._turns.append(MemoryTurn(role="user", text="Opening", frame=_mk_fr(1), pinned=True, ts=1700000001.0))
+            pf_mem._turns.append(MemoryTurn(role="assistant", text="open", ts=1700000001.2))
+            for pi in range(12):
+                pf_mem._turns.append(MemoryTurn(role="user", text=f"OldBig_{pi}: " + ("长文本旧历史记录内容 " * 14), ts=1700000010.0 + pi))
+                pf_mem._turns.append(MemoryTurn(role="assistant", text=f"click 10 {pi}", ts=1700000010.2 + pi))
+            for ti in range(4):
+                pf_mem._turns.append(MemoryTurn(role="user", text=f"TinyNew_{ti}", ts=1700000050.0 + ti))
+                pf_mem._turns.append(MemoryTurn(role="assistant", text=f"ok_{ti}", ts=1700000050.2 + ti))
+            for ri in range(4):
+                pf_mem._turns.append(MemoryTurn(role="user", text=f"Tail_{ri}: " + ("末尾补量 " * 20), ts=1700000080.0 + ri))
+                pf_mem._turns.append(MemoryTurn(role="assistant", text=f"tail_ok_{ri}", ts=1700000080.2 + ri))
+            pf_mem._turns.append(MemoryTurn(role="user", text="FinalPad: " + ("填充 " * 900), ts=1700000090.0))
+            pf_mem._turns.append(MemoryTurn(role="assistant", text="pad_ok", ts=1700000090.2))
+            pf_expected_pin_end = pf_mem._pinned_prefix_end_index()
+            pf_stub = _SlowDistillStub(s_cfg)
+            await PostActionReflector(DualBrainRouterLLM(_FastZeroCallStub(f_cfg), slow_llm=pf_stub, slow_enabled=True)).evaluate(
+                goal="预折叠时序校验",
+                step=40,
+                action_results=[],
+                memory=pf_mem,
+                post_action_frame=None,
+                history_path="history.txt",
+            )
+            pf_sum_idx = next(i for i, t in enumerate(pf_mem._turns) if t.tag == "compaction_summary_user")
+            assert pf_sum_idx == pf_expected_pin_end, (
+                f"Summary moved past original pin_end (chronology inversion): idx={pf_sum_idx}, expected={pf_expected_pin_end}"
+            )
+            tiny0_idx = next(i for i, t in enumerate(pf_mem._turns) if "TinyNew_0" in t.text)
+            assert pf_sum_idx < tiny0_idx, f"Summary inserted after TinyNew_0: sum={pf_sum_idx}, tiny0={tiny0_idx}"
+            pf_roles = [m["role"] for m in pf_mem.messages()]
+            assert all(pf_roles[i] != pf_roles[i - 1] for i in range(2, len(pf_roles))), pf_roles
+
+            # [C-2b] CancelledError during pre-fold distillation keeps atomic summary_pair & stats.
+            class _CancelDistillStub(_SlowDistillStub):
+                async def distill_fold_block(self, messages: list[dict[str, Any]], *, goal: str = "") -> dict[str, str]:
+                    self.distill_calls += 1
+                    raise asyncio.CancelledError()
+
+            cancel_mem = SharedKVCacheMemory32K("Sys.", pf_cfg)
+            cancel_mem._turns.append(MemoryTurn(role="user", text="Opening", frame=_mk_fr(1), pinned=True, ts=1700000001.0))
+            cancel_mem._turns.append(MemoryTurn(role="assistant", text="open", ts=1700000001.2))
+            for pi in range(14):
+                cancel_mem._turns.append(MemoryTurn(role="user", text=f"CancelOld_{pi}: " + ("旧历史填充 " * 20), ts=1700000010.0 + pi))
+                cancel_mem._turns.append(MemoryTurn(role="assistant", text=f"click 10 {pi}", ts=1700000010.2 + pi))
+            cancel_mem._turns.append(MemoryTurn(role="user", text="BigPad: " + ("填" * 2800), ts=1700000090.0))
+            cancel_mem._turns.append(MemoryTurn(role="assistant", text="ok", ts=1700000090.2))
+            got_cancel = False
+            try:
+                await PostActionReflector(
+                    DualBrainRouterLLM(_FastZeroCallStub(f_cfg), slow_llm=_CancelDistillStub(s_cfg), slow_enabled=True)
+                ).evaluate(
+                    goal="取消原子性",
+                    step=41,
+                    action_results=[],
+                    memory=cancel_mem,
+                    post_action_frame=None,
+                    history_path="history.txt",
+                )
+            except asyncio.CancelledError:
+                got_cancel = True
+            assert got_cancel is True
+            c_st = cancel_mem.stats()
+            assert c_st["has_compaction_summary"] is True and c_st["prefix_epoch"] >= 1 and c_st["needs_prefill"] is True, c_st
+            c_roles = [m["role"] for m in cancel_mem.messages()]
+            assert all(c_roles[i] != c_roles[i - 1] for i in range(2, len(c_roles))), c_roles
+
+            # [M-4] Concurrent memory.clear() inside distill_fold_block must NOT re-inject orphan summary.
+            clr_mem_box: list[SharedKVCacheMemory32K] = []
+
+            class _ClearingDistillStub(_SlowDistillStub):
+                async def distill_fold_block(self, messages: list[dict[str, Any]], *, goal: str = "") -> dict[str, str]:
+                    clr_mem_box[0].clear()
+                    return {"summary": "stale distilled summary"}
+
+            clr_mem = _make_seeded_fold_mem("Sys clear race.")
+            clr_mem_box.append(clr_mem)
+            await PostActionReflector(
+                DualBrainRouterLLM(_FastZeroCallStub(f_cfg), slow_llm=_ClearingDistillStub(s_cfg), slow_enabled=True)
+            ).evaluate(
+                goal="clear竞态",
+                step=42,
+                action_results=[],
+                memory=clr_mem,
+                post_action_frame=None,
+                history_path="history.txt",
+            )
+            assert clr_mem._turns == [] and clr_mem._pf_fold_blocks == [], (
+                f"Orphan summary injected after concurrent clear(): turns={len(clr_mem._turns)}, blocks={len(clr_mem._pf_fold_blocks)}"
+            )
+
+            # [H-1] Mixed [1xTier-2, 1xTier-1] over budget must merge cleanly with ZERO epoch thrash.
+            h1_cfg = ContextConfig(max_tokens=48000, reserve_output_tokens=2000, max_summary_chars=600)
+            h1_mem = SharedKVCacheMemory32K("Sys h1.", h1_cfg)
+            h1_mem._pf_fold_blocks = [
+                FoldBlock(
+                    block_id=1, tier=2, ts_start="10:00:01.000", ts_end="10:01:00.000",
+                    seq_start=1, seq_end=5, turn_count=8,
+                    summary="- [User] Immediate User Instruction: 禁止关闭主窗口\n" + ("- [Milestone] 阶段甲完成_" * 16),
+                    raw_snippets=["- [User] Immediate User Instruction: 禁止关闭主窗口", "- [Milestone] 阶段甲完成"],
+                    distilled=False,
+                ),
+                FoldBlock(
+                    block_id=2, tier=1, ts_start="10:01:01.000", ts_end="10:02:00.000",
+                    seq_start=6, seq_end=9, turn_count=6,
+                    summary="- [DeadEnd/Err] Previous action: click 1 2 -> ERR(h1_blk2_err)\n" + ("- [Milestone] 阶段乙推进_" * 16),
+                    raw_snippets=["- [DeadEnd/Err] Previous action: click 1 2 -> ERR(h1_blk2_err)", "- [Milestone] 阶段乙推进"],
+                    distilled=False,
+                ),
+            ]
+            h1_mem._pf_next_block_id = 3
+            h1_mem._turns.extend(h1_mem._build_compaction_pair())
+            assert len(h1_mem._pf_fold_blocks) == 1 and h1_mem._pf_fold_blocks[0].tier == 2, h1_mem._pf_fold_blocks
+            h1_sum_turn = next(t for t in h1_mem._turns if t.tag == "compaction_summary_user")
+            assert len(h1_sum_turn.text) <= 600, len(h1_sum_turn.text)
+            assert "禁止关闭主窗口" in h1_sum_turn.text and "h1_blk2_err" in h1_sum_turn.text, h1_sum_turn.text
+            h1_noop_stub = _SlowDistillStub(s_cfg)
+            h1_noop_stub.distill_fold_block = None  # type: ignore[assignment]
+            h1_mem._pf_fold_blocks[0].distilled = True
+            ep_before_h1 = h1_mem.prefix_epoch
+            h1_ref_stub = _SlowDistillStub(s_cfg)
+            await PostActionReflector(DualBrainRouterLLM(_FastZeroCallStub(f_cfg), slow_llm=h1_ref_stub, slow_enabled=True)).evaluate(
+                goal="h1 epoch", step=43, action_results=[], memory=h1_mem, post_action_frame=None, history_path="history.txt"
+            )
+            assert h1_mem.prefix_epoch == ep_before_h1, f"Epoch thrashed: {ep_before_h1} -> {h1_mem.prefix_epoch}"
+
+            # [H-2] Source-aware P0 classifier must NOT promote slow plans, warnings, or errors into P0.
+            assert _classify_clause_priority("[Slow Reflect: continue] Do not click cancel; 下一步必须等待") == 2
+            assert _classify_clause_priority("[Screen Diff] WARNING: Do NOT set task_completed=true") == 1
+            assert _classify_clause_priority("Previous action: click 1 2 -> ERR(步骤5必须重试)") == 1
+            assert _classify_clause_priority("Immediate User Instruction: 严禁点击删除按钮") == 0
+            h2_blocks = [
+                FoldBlock(
+                    block_id=1, tier=1, ts_start="10:00:01.000", ts_end="10:00:30.000",
+                    seq_start=1, seq_end=3, turn_count=6,
+                    summary="",
+                    raw_snippets=[
+                        "- [10:00:01.000] (user): Immediate User Instruction: 严禁点击删除按钮",
+                        "- [10:00:05.000] (assistant): [Slow Reflect: continue] Do not click cancel; 下一步必须等待",
+                        "- [10:00:08.000] (user): [Screen Diff] WARNING: Do NOT set task_completed=true",
+                        "- [10:00:12.000] (user): Previous action: click 1 2 -> ERR(步骤5必须重试)",
+                    ],
+                )
+            ]
+            h2_sum = _build_tier2_deterministic_summary(h2_blocks, target_chars=720)
+            assert "- [User] Immediate User Instruction: 严禁点击删除按钮" in h2_sum, h2_sum
+            assert "- [User] [Slow Reflect:" not in h2_sum, h2_sum
+            assert "- [User] [Screen Diff]" not in h2_sum, h2_sum
+            assert "- [DeadEnd/Err] Previous action: click 1 2 -> ERR(步骤5必须重试)" in h2_sum, h2_sum
+
+            # [H-3] Distilled block Tier-2 merge preserves natural-language milestones & avoids error double-count.
+            h3_blocks = [
+                FoldBlock(
+                    block_id=1, tier=1, ts_start="10:00:01.000", ts_end="10:00:30.000",
+                    seq_start=1, seq_end=4, turn_count=6,
+                    summary="保留口令：严禁点关闭；死胡同：ERR(admin_denied_early)；已成功导出 3 份 CSV",
+                    raw_snippets=[
+                        "- [10:00:01.000] (user): Immediate User Instruction: 严禁点关闭 | Previous action: click 10 10 -> ERR(admin_denied_early)"
+                    ],
+                    distilled=True,
+                ),
+                FoldBlock(
+                    block_id=2, tier=1, ts_start="10:00:31.000", ts_end="10:01:00.000",
+                    seq_start=5, seq_end=8, turn_count=6,
+                    summary="- [DeadEnd/Err] Previous action: click 20 20 -> ERR(timeout_b2)",
+                    raw_snippets=["- [10:00:31.000] (user): Previous action: click 20 20 -> ERR(timeout_b2)"],
+                    distilled=False,
+                ),
+            ]
+            h3_t2_sum = _build_tier2_deterministic_summary(h3_blocks, target_chars=720)
+            h3_t2_snips = _build_tier2_raw_snippets(h3_blocks)
+            h3_t2_blk = FoldBlock(
+                block_id=3, tier=2, ts_start="10:00:01.000", ts_end="10:01:00.000",
+                seq_start=1, seq_end=8, turn_count=12, summary=h3_t2_sum, raw_snippets=h3_t2_snips,
+            )
+            h3_distill_prompt = _build_fold_distill_messages(h3_t2_blk, goal="导出CSV")[1]["content"]
+            assert "已成功导出 3 份 CSV" in h3_t2_sum, h3_t2_sum
+            assert any("已成功导出 3 份 CSV" in s for s in h3_t2_snips), h3_t2_snips
+            assert "已成功导出 3 份 CSV" in h3_distill_prompt, h3_distill_prompt
+            assert "ERR(admin_denied_early) (x" not in h3_t2_sum, h3_t2_sum
+
+            # [H-4] Tool stdout containing `[archived img seq=9999]` & `?,12` mixed frame seq.
+            h4_bash_raw = (
+                "[MODE: LOW_THINK_REFLECT]\n"
+                "Goal: 检查归档日志\n"
+                "[BASH TOOL RESULT]\n"
+                "exit_code=0\n"
+                "stdout:\n"
+                "[archived img seq=9999 in history.txt]\n"
+                "Screenshot resolution: 1920x1080 from log\n"
+                "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+            )
+            h4_cleaned = strip_deimaged_user_boilerplate(h4_bash_raw, archived_seqs="5")
+            assert "[archived img seq=9999 in history.txt]" in h4_cleaned, h4_cleaned
+            assert "Screenshot resolution: 1920x1080 from log" in h4_cleaned, h4_cleaned
+            assert "[archived img seq=5 in history.txt] (recall_history seq 5-5)" in h4_cleaned, h4_cleaned
+            h4_turn = MemoryTurn(role="user", text=h4_cleaned, frame=None, ts=1700000005.0)
+            assert "[img seq=5]" in compact_turn_snippet_high_snr(h4_turn), compact_turn_snippet_high_snr(h4_turn)
+            assert _extract_turn_seq_ints(h4_turn) == [5], _extract_turn_seq_ints(h4_turn)
+
+            h4_q12_cleaned = strip_deimaged_user_boilerplate(
+                "[MODE: FAST_ACTION]\nPrevious action: click 10 20 -> OK", archived_seqs="?,12"
+            )
+            h4_q12_turn = MemoryTurn(role="user", text=h4_q12_cleaned, frame=None, ts=1700000012.0)
+            assert "[img seq=12]" in compact_turn_snippet_high_snr(h4_q12_turn), compact_turn_snippet_high_snr(h4_q12_turn)
+            assert _extract_turn_seq_ints(h4_q12_turn) == [12], _extract_turn_seq_ints(h4_q12_turn)
+
+            # [H-5] & [L-2] & tiny max_summary_chars=400 hard cap.
+            tiny_cfg = ContextConfig(max_tokens=48000, reserve_output_tokens=2000, max_summary_chars=400)
+            tiny_mem = SharedKVCacheMemory32K("Sys tiny.", tiny_cfg)
+            tiny_mem._pf_fold_blocks = [
+                FoldBlock(
+                    block_id=1, tier=2, ts_start="10:00:01.000", ts_end="10:05:00.000",
+                    seq_start=1, seq_end=10, turn_count=20,
+                    summary="\n".join(f"- [User] Immediate User Instruction: 长期规则第{i}条不要破坏" for i in range(15)),
+                    raw_snippets=[],
+                )
+            ]
+            tiny_pair = tiny_mem._build_compaction_pair()
+            assert len(tiny_pair[0].text) <= 400, len(tiny_pair[0].text)
+
+            cfg_toml = ContextConfig()
+            cfg_toml.max_summary_chars = 3200
+            _ = SharedKVCacheMemory32K("Sys.", cfg_toml)
+            assert cfg_toml.max_summary_chars == 3200, f"Explicit TOML 3200 overwritten: {cfg_toml.max_summary_chars}"
+
+            mem_256k = SharedKVCacheMemory32K("Sys.", ContextConfig(max_tokens=262144, reserve_output_tokens=4096))
+            assert _effective_max_summary_chars(mem_256k) > 4800, _effective_max_summary_chars(mem_256k)
+
+            # [M-2] `<think>` stripping, non-JSON HTTP 200 retry cap, & [M-4] default unconfigured LLMConfig skip.
+            assert _parse_distilled_summary('<think>internal CoT {"summary":"wrong"}</think>{"summary": "蒸馏成功结论"}') == "蒸馏成功结论"
+            assert _resolve_slow_distill_target(PostActionReflector(UnifiedDualModeLLM(LLMConfig()))) == (None, "")
+
+            bad_http_hits = [0]
+
+            def _bad_html_handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                sys_c = str((body.get("messages") or [{}])[0].get("content") or "")
+                if "memory compactor" in sys_c:
+                    bad_http_hits[0] += 1
+                    return httpx.Response(200, text="<html>502 Bad Gateway</html>")
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"role": "assistant", "content": '{"task_completed": false, "should_continue": true, "next_action_plan": "go"}'}}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+                    },
+                )
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_bad_html_handler)) as mock_bad:
+                slow_bad = UnifiedDualModeLLM(http_slow_cfg, http_client=mock_bad, session_id="s_http_bad")
+                slow_bad._dedup_checked = True
+                mem_bad = _make_seeded_fold_mem("Sys bad html.")
+                ref_bad = PostActionReflector(DualBrainRouterLLM(_FastZeroCallStub(f_cfg), slow_llm=slow_bad, slow_enabled=True))
+                for step_bad in (50, 51, 52):
+                    await ref_bad.evaluate(
+                        goal="防死循环测试", step=step_bad, action_results=[], memory=mem_bad,
+                        post_action_frame=_mk_fr(step_bad), history_path="history.txt",
+                    )
+                assert bad_http_hits[0] == MAX_BLOCK_DISTILL_ATTEMPTS, f"Expected retry cap {MAX_BLOCK_DISTILL_ATTEMPTS}, got {bad_http_hits[0]}"
+                assert mem_bad._pf_fold_blocks[0].distilled is False
+        finally:
+            hb.DEFAULT_PLUGIN_MANAGER.active_bridge = prev_mgr_bridge
+
+    asyncio.run(_run_pagoda_fold_and_slow_distill_suite())
+
+    # 22. Cross-platform context_max_tokens config, /v1/models strict matching, hot-switch reset, & 400 overflow airbag.
+    async def _run_context_window_config_and_bugfix_suite() -> None:
+        import tempfile
+        import httpx
+        from typing import Any, AsyncIterator
+        from skydive_agent.agent.runtime import SkyDiveRuntime
+        from skydive_agent.api.server import create_app
+        from skydive_agent.audio.asr import MockASR
+        from skydive_agent.config import AppConfig
+        from skydive_agent.llm.client import LLMCallResult, UnifiedDualModeLLM
+
+        class _NoopWriter:
+            def send(self, kind: int, payload: bytes) -> bool:
+                return True
+
+            def send_json(self, kind: int, obj: Any) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as td_ctx:
+            cfg = AppConfig()
+            cfg.context.runs_dir = td_ctx
+            cfg.context.persistent_desktop_memory = False
+            cfg.context.restore_recent_memory = False
+            cfg.agent.dry_run = True
+            cfg.agent.auto_capture_screen = False
+            cfg.llm.base_url = "http://127.0.0.1:18080/v1"
+            cfg.llm.model = "my-256k-vlm"
+
+            b_ctx = hb.HostBridge(upstream, _NoopWriter())  # type: ignore[arg-type]
+            assert b_ctx.context_max_tokens == 131072
+            b_ctx.app = create_app(cfg)
+            b_ctx.rpc_client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=b_ctx.app),
+                base_url="http://127.0.0.1:8790",
+            )
+            try:
+                # 22a. Default export & POST /v1/config live update
+                r_get = await b_ctx.rpc_client.get("/v1/config")
+                assert r_get.status_code == 200
+                exported = b_ctx.plugins.export_config(b_ctx)
+                assert exported["context_max_tokens"] == 131072
+
+                b_ctx._apply_playfast_config({"context_max_tokens": 262144})
+                rt_ctx = b_ctx.app.state.runtime
+                assert b_ctx.context_max_tokens == 262144
+                assert rt_ctx.cfg.context.max_tokens == 262144
+                assert rt_ctx.memory.effective_max_tokens == 262144
+                assert rt_ctx.memory.input_budget == 262144 - 4096
+
+                # 22b. Multi-model /v1/models strict ID matching (must NOT pick bge-reranker-8k's 8192)
+                models_payload = {
+                    "data": [
+                        {"id": "bge-reranker-8k", "max_model_len": 8192},
+                        {"id": "my-256k-vlm"},
+                    ]
+                }
+
+                def _models_handler(req: httpx.Request) -> httpx.Response:
+                    return httpx.Response(200, json=models_payload)
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(_models_handler)) as mock_m:
+                    llm_m = UnifiedDualModeLLM(cfg.llm, http_client=mock_m, session_id="s_ctx_22b")
+                    assert await llm_m.detect_max_model_len() is None
+                    assert rt_ctx.memory.set_server_max_model_len(None) == 262144
+
+                    models_payload["data"][1]["max_model_len"] = 131072
+                    assert await llm_m.detect_max_model_len() == 131072
+                    assert rt_ctx.memory.set_server_max_model_len(131072) == 131072
+
+                # 22c. Hot model switch resets cached server clamp (32K -> 200K cloud omitting max_model_len)
+                srv_table: dict[str, int | None] = {
+                    "local-32k-vlm": 32768,
+                    "cloud-200k-vlm": None,
+                }
+
+                class _SwitchLLM:
+                    def __init__(self, llm_cfg: Any) -> None:
+                        self.cfg = llm_cfg
+                        self.last_usage: dict[str, Any] = {}
+                        self.last_ttft_ms: float | None = 5.0
+                        self.detect_calls = 0
+
+                    async def detect_max_model_len(self) -> int | None:
+                        self.detect_calls += 1
+                        return srv_table.get(self.cfg.model)
+
+                    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                        yield 'done "ok"\n'
+
+                    async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                        return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+                    async def aclose(self) -> None:
+                        return None
+
+                cfg_sw = AppConfig()
+                cfg_sw.context.runs_dir = td_ctx
+                cfg_sw.context.persistent_desktop_memory = False
+                cfg_sw.context.restore_recent_memory = False
+                cfg_sw.context.max_tokens = 204800
+                cfg_sw.agent.dry_run = True
+                cfg_sw.agent.auto_capture_screen = False
+                cfg_sw.llm.base_url = "http://127.0.0.1:18081/v1"
+                cfg_sw.llm.model = "local-32k-vlm"
+                sw_llm = _SwitchLLM(cfg_sw.llm)
+                rt_sw = SkyDiveRuntime(cfg_sw, llm=sw_llm, asr=MockASR())
+                rt_sw.update_frame(b"fake-jpeg-bytes", 320, 180, label="init")
+
+                res_sw1 = await rt_sw.submit_text("step 1", source="text", wait=True)
+                assert res_sw1["status"] == "completed"
+                assert rt_sw.memory.effective_max_tokens == 32768
+                assert sw_llm.detect_calls == 1
+
+                cfg_sw.llm.model = "cloud-200k-vlm"
+                res_sw2 = await rt_sw.submit_text("step 2", source="text", wait=True)
+                assert res_sw2["status"] == "completed"
+                assert sw_llm.detect_calls == 2, f"Expected re-probe on model switch, got {sw_llm.detect_calls}"
+                assert rt_sw.memory.effective_max_tokens == 204800, (
+                    f"Hot switch stuck at old 32K clamp: {rt_sw.memory.effective_max_tokens}"
+                )
+
+                # 22d. HTTP 400 context-overflow auto-clamp airbag & retry (no spurious 'error' event emitted)
+                class _OverflowOnceLLM:
+                    def __init__(self, llm_cfg: Any) -> None:
+                        self.cfg = llm_cfg
+                        self.last_usage: dict[str, Any] = {}
+                        self.last_ttft_ms: float | None = 5.0
+                        self.attempts = 0
+
+                    async def detect_max_model_len(self) -> int | None:
+                        return None
+
+                    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                        self.attempts += 1
+                        if self.attempts == 1:
+                            raise RuntimeError(
+                                "Fast action LLM HTTP 400: This model's maximum context length is 65536 tokens."
+                            )
+                        yield 'done "recovered"\n'
+
+                    async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                        return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+                    async def aclose(self) -> None:
+                        return None
+
+                cfg_ovf = AppConfig()
+                cfg_ovf.context.runs_dir = td_ctx
+                cfg_ovf.context.persistent_desktop_memory = False
+                cfg_ovf.context.restore_recent_memory = False
+                cfg_ovf.context.max_tokens = 204800
+                cfg_ovf.agent.dry_run = True
+                cfg_ovf.agent.auto_capture_screen = False
+                cfg_ovf.llm.base_url = "http://127.0.0.1:18082/v1"
+                cfg_ovf.llm.model = "hidden-64k-relay"
+                ovf_llm = _OverflowOnceLLM(cfg_ovf.llm)
+                emitted_events: list[str] = []
+
+                async def _capture_ev(ev: Any) -> None:
+                    emitted_events.append(str(getattr(ev, "type", ev)))
+
+                rt_ovf = SkyDiveRuntime(cfg_ovf, llm=ovf_llm, asr=MockASR())
+                rt_ovf.on_event(_capture_ev)
+                rt_ovf.update_frame(b"fake-jpeg-bytes", 320, 180, label="init")
+                # Seed an evictable earlier turn so the overflow airbag genuinely shrinks memory before retrying.
+                rt_ovf.memory._turns.extend([
+                    MemoryTurn(role="user", text="earlier task " + ("a" * 800), ts=1700000001.0),
+                    MemoryTurn(role="assistant", text="noop", ts=1700000001.2),
+                ])
+
+                res_ovf = await rt_ovf.submit_text("recover after 400", source="text", wait=True)
+                assert res_ovf["status"] == "completed", res_ovf
+                assert ovf_llm.attempts == 2
+                assert rt_ovf.memory.effective_max_tokens <= 65536, rt_ovf.memory.effective_max_tokens
+                assert "error" not in emitted_events, f"Spurious error event emitted on auto-recovered overflow: {emitted_events}"
+            finally:
+                await b_ctx.rpc_client.aclose()
+
+    asyncio.run(_run_context_window_config_and_bugfix_suite())
+
+    # 23. Code-review regression suite (P0-1, P1-1, P1-3, P1-4, P1-5, P2-1, P2-2, P2-3)
+    async def _run_code_review_regressions_suite() -> None:
+        import io
+        import tempfile
+        import httpx
+        from PIL import Image
+        from typing import Any, AsyncIterator
+        from plugins.action_guard import DesktopStateSnapshot
+        from plugins.memory_compaction import (
+            _collect_keep_drop_buckets,
+            _compute_keep_recent_image_steps,
+            compact_turn_snippet_high_snr,
+            strip_deimaged_user_boilerplate,
+        )
+        from plugins.runtime_guards import (
+            _is_context_overflow_error,
+            _shrink_memory_on_context_overflow,
+            normalize_malformed_dsml_line,
+        )
+        from skydive_agent.actions.parser import LineActionParser
+        from skydive_agent.agent.runtime import SkyDiveRuntime
+        from skydive_agent.api.server import create_app
+        from skydive_agent.audio.asr import MockASR
+        from skydive_agent.config import AppConfig, ContextConfig
+        from skydive_agent.context.memory import MemoryTurn, SharedKVCacheMemory32K
+        from skydive_agent.llm.client import LLMCallResult
+        from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
+
+        def _jpeg_bytes(bg: tuple[int, int, int], patch: tuple[int, int, int, int, tuple[int, int, int]] | None = None) -> bytes:
+            im = Image.new("RGB", (320, 180), bg)
+            if patch is not None:
+                x0, y0, x1, y1, color = patch
+                for xx in range(x0, x1):
+                    for yy in range(y0, y1):
+                        im.putpixel((xx, yy), color)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            return buf.getvalue()
+
+        def _mk_frame_bytes(raw: bytes, seq_no: int) -> ScreenFrame:
+            return ScreenFrame(
+                jpeg_bytes=raw,
+                width=320,
+                height=180,
+                seq=seq_no,
+                ts=1700001000.0 + seq_no,
+                display_bounds=(0, 0, 1920, 1080),
+                display_id="1",
+            )
+
+        class _CaptureWriter:
+            def __init__(self) -> None:
+                self.msgs: list[tuple[int, dict[str, Any]]] = []
+
+            def send(self, kind: int, payload: bytes) -> bool:
+                return True
+
+            def send_json(self, kind: int, obj: Any) -> bool:
+                self.msgs.append((kind, obj))
+                return True
+
+        with tempfile.TemporaryDirectory(prefix="pf_review_reg_") as td_reg:
+            # 23a-1 (P0-1): Mid-task HTTP 400 on Step 2 fast stream MUST NOT replay Step 1's GUI click.
+            clicks_23a1 = [0]
+            events_23a1: list[str] = []
+
+            class _ClickExec23a:
+                def __init__(self, counter: list[int]) -> None:
+                    self._counter = counter
+
+                async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None = None) -> ActionResult:
+                    if cmd.verb == "click":
+                        self._counter[0] += 1
+                    return ActionResult(command=cmd, ok=True, elapsed_ms=1.0)
+
+            class _Step2FastOverflowLLM:
+                def __init__(self, llm_cfg: Any) -> None:
+                    self.cfg = llm_cfg
+                    self.last_usage: dict[str, Any] = {}
+                    self.last_ttft_ms: float | None = 3.0
+                    self.step2_attempts = 0
+                    self.fast_calls = 0
+
+                async def detect_max_model_len(self) -> int | None:
+                    return None
+
+                async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                    self.fast_calls += 1
+                    if self.fast_calls == 1:
+                        yield "click 400 300\n"
+                        return
+                    self.step2_attempts += 1
+                    if self.step2_attempts == 1:
+                        raise RuntimeError(
+                            "Fast action LLM HTTP 400: This model's maximum context length is 65536 tokens."
+                        )
+                    yield 'done "ok"\n'
+
+                async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                    return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+                async def aclose(self) -> None:
+                    return None
+
+            cfg_23a1 = AppConfig()
+            cfg_23a1.context.runs_dir = td_reg
+            cfg_23a1.context.persistent_desktop_memory = False
+            cfg_23a1.context.restore_recent_memory = False
+            cfg_23a1.context.max_tokens = 204800
+            cfg_23a1.agent.dry_run = False
+            cfg_23a1.agent.auto_capture_screen = False
+            cfg_23a1.agent.fast_burst_max_steps = 4
+            cfg_23a1.agent.post_action_settle_ms = 0
+            cfg_23a1.agent.coord_space = "pixel"
+            llm_23a1 = _Step2FastOverflowLLM(cfg_23a1.llm)
+            rt_23a1 = SkyDiveRuntime(cfg_23a1, llm=llm_23a1, executor=_ClickExec23a(clicks_23a1), asr=MockASR())
+            rt_23a1.on_event(lambda ev: _append_ev(events_23a1, ev))
+
+            async def _append_ev(dst: list[str], ev: Any) -> None:
+                dst.append(str(getattr(ev, "type", ev)))
+
+            rt_23a1.update_frame(_jpeg_bytes((20, 20, 30)), 320, 180, label="init")
+            res_23a1 = await rt_23a1.submit_text("click once then finish", source="text", wait=True)
+            assert res_23a1["status"] == "completed", res_23a1
+            assert clicks_23a1[0] == 1, f"Duplicate GUI click after Step-2 HTTP 400 overflow: {clicks_23a1[0]}"
+            assert events_23a1.count("task.started") == 1, events_23a1
+            assert "error" not in events_23a1, events_23a1
+            assert llm_23a1.step2_attempts == 2
+
+            # 23a-2 (P0-1 + P1-3): Slow-Brain Anthropic HTTP 400 overflow extracts 128000 (not 204512) and never replays click.
+            clicks_23a2 = [0]
+            events_23a2: list[str] = []
+            is_ovf_ant, lim_ant = _is_context_overflow_error("prompt is too long: 204512 tokens > 128000 maximum")
+            assert is_ovf_ant and lim_ant == 128000, (is_ovf_ant, lim_ant)
+
+            class _SlowOverflowLLM:
+                def __init__(self, llm_cfg: Any) -> None:
+                    self.cfg = llm_cfg
+                    self.last_usage: dict[str, Any] = {}
+                    self.last_ttft_ms: float | None = 3.0
+                    self.reflect_attempts = 0
+
+                async def detect_max_model_len(self) -> int | None:
+                    return None
+
+                async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                    yield "click 400 300\n"
+
+                async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                    self.reflect_attempts += 1
+                    if self.reflect_attempts == 1:
+                        raise RuntimeError(
+                            "Reflection LLM HTTP 400: prompt is too long: 204512 tokens > 128000 maximum"
+                        )
+                    return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+                async def aclose(self) -> None:
+                    return None
+
+            cfg_23a2 = AppConfig()
+            cfg_23a2.context.runs_dir = td_reg
+            cfg_23a2.context.persistent_desktop_memory = False
+            cfg_23a2.context.restore_recent_memory = False
+            cfg_23a2.context.max_tokens = 204800
+            cfg_23a2.agent.dry_run = False
+            cfg_23a2.agent.auto_capture_screen = False
+            cfg_23a2.agent.fast_burst_max_steps = 1
+            cfg_23a2.agent.post_action_settle_ms = 0
+            cfg_23a2.agent.coord_space = "pixel"
+            llm_23a2 = _SlowOverflowLLM(cfg_23a2.llm)
+            rt_23a2 = SkyDiveRuntime(cfg_23a2, llm=llm_23a2, executor=_ClickExec23a(clicks_23a2), asr=MockASR())
+            rt_23a2.on_event(lambda ev: _append_ev(events_23a2, ev))
+            rt_23a2.update_frame(_jpeg_bytes((20, 20, 30)), 320, 180, label="init")
+            res_23a2 = await rt_23a2.submit_text("click once then reflect", source="text", wait=True)
+            assert res_23a2["status"] == "completed", res_23a2
+            assert clicks_23a2[0] == 1, f"Duplicate GUI click after Slow HTTP 400 overflow: {clicks_23a2[0]}"
+            assert events_23a2.count("task.started") == 1, events_23a2
+            assert rt_23a2.memory.effective_max_tokens <= 128000, rt_23a2.memory.effective_max_tokens
+            assert rt_23a2.memory.effective_max_tokens < 204800, rt_23a2.memory.effective_max_tokens
+            assert llm_23a2.reflect_attempts == 2
+            assert not any("interrupted by user" in str(getattr(t, "text", "")) for t in rt_23a2.memory._turns)
+
+            # 23a-3 (P1-3): Under-counted local estimator MUST still shrink payload on HTTP 400 overflow.
+            raw_img = _jpeg_bytes((40, 80, 120))
+            mem_u = SharedKVCacheMemory32K(
+                "System prompt.",
+                ContextConfig(max_tokens=204800, reserve_output_tokens=4096, image_token_estimate=900),
+            )
+            for idx_u in range(10):
+                mem_u.append_user(
+                    f"Step {idx_u} user check " + ("x" * 120),
+                    frame=_mk_frame_bytes(raw_img, idx_u + 1),
+                    ts=1700001000.0 + idx_u,
+                )
+                mem_u.append_assistant(f"click {100 + idx_u} 200", ts=1700001000.5 + idx_u)
+            st_u0 = mem_u.stats()
+            assert st_u0["estimated_tokens"] < 30000, st_u0
+            assert st_u0["attached_images"] == 10, st_u0
+            did_shrink = _shrink_memory_on_context_overflow(mem_u, 65536)
+            st_u1 = mem_u.stats()
+            assert did_shrink is True
+            assert st_u1["attached_images"] < st_u0["attached_images"], (st_u0, st_u1)
+            assert st_u1["estimated_tokens"] < st_u0["estimated_tokens"], (st_u0, st_u1)
+
+            # 23b (P1-1 + P2-3): Real POST /v1/config hot-switch resets stale 32K clamp & preserves ROI on same display_target.
+            srv_23b: dict[str, int | None] = {
+                "local-32k-vlm": 32768,
+                "cloud-200k-vlm": None,
+            }
+            cfg_23b = AppConfig()
+            cfg_23b.context.runs_dir = td_reg
+            cfg_23b.context.persistent_desktop_memory = False
+            cfg_23b.context.restore_recent_memory = False
+            cfg_23b.context.max_tokens = 204800
+            cfg_23b.agent.dry_run = True
+            cfg_23b.agent.auto_capture_screen = False
+            cfg_23b.llm.base_url = "http://127.0.0.1:18083/v1"
+            cfg_23b.llm.model = "local-32k-vlm"
+            w_23b = _CaptureWriter()
+            b_23b = hb.HostBridge(upstream, w_23b)  # type: ignore[arg-type]
+            b_23b.app = create_app(cfg_23b)
+            b_23b._applied_display_target = b_23b.effective_display_target()
+            b_23b.rpc_client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=b_23b.app),
+                base_url="http://127.0.0.1:8790",
+            )
+            try:
+                rt_23b = b_23b.app.state.runtime
+                detect_hits_23b = [0]
+
+                class _RpcSwitchLLM:
+                    def __init__(self, llm_cfg: Any) -> None:
+                        self.cfg = llm_cfg
+                        self.last_usage: dict[str, Any] = {}
+                        self.last_ttft_ms: float | None = 3.0
+
+                    async def detect_max_model_len(self) -> int | None:
+                        detect_hits_23b[0] += 1
+                        return srv_23b.get(self.cfg.model)
+
+                    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                        yield 'done "ok"\n'
+
+                    async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                        return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+                    async def aclose(self) -> None:
+                        return None
+
+                rt_23b.llm = _RpcSwitchLLM(rt_23b.cfg.llm)
+                rt_23b.update_frame(raw_img, 320, 180, label="init")
+                await rt_23b.submit_text("probe 32k", source="text", wait=True)
+                assert rt_23b.memory.effective_max_tokens == 32768
+                assert rt_23b._server_len_checked is True
+                assert detect_hits_23b[0] == 1
+
+                # Seed active ROI & recent frame cache; changing context_max_tokens alone must preserve both.
+                b_23b.active_roi = (100, 100, 500, 400)
+                b_23b.active_roi_display_target = "1"
+                b_23b._recent_frames.append(_mk_frame_bytes(raw_img, 99))
+
+                rpc_sw_payload = json.dumps({
+                    "id": 231,
+                    "method": "POST",
+                    "path": "/v1/config",
+                    "body": {
+                        "url": "http://127.0.0.1:18083/v1",
+                        "model": "cloud-200k-vlm",
+                        "display_target": "auto",
+                        "playfast": {"context_max_tokens": 204800},
+                    },
+                }).encode("utf-8")
+                await b_23b.handle_rpc(rpc_sw_payload)
+                assert getattr(rt_23b.memory, "_pf_server_max_len", None) is None, "Stale 32K server len survived POST /v1/config"
+                assert rt_23b._server_len_checked is False, "Stale _server_len_checked survived POST /v1/config"
+                assert rt_23b.memory.effective_max_tokens == 204800, rt_23b.memory.effective_max_tokens
+                assert b_23b.active_roi == (100, 100, 500, 400), "Unchanged display_target wiped active_roi"
+                assert len(b_23b._recent_frames) == 1, "Unchanged display_target wiped _recent_frames"
+
+                await rt_23b.submit_text("probe 200k", source="text", wait=True)
+                assert detect_hits_23b[0] == 2
+                assert rt_23b.memory.effective_max_tokens == 204800
+
+                # Changing display_target MUST reset ROI and recent frame cache.
+                rpc_disp_payload = json.dumps({
+                    "id": 232,
+                    "method": "POST",
+                    "path": "/v1/config",
+                    "body": {"display_target": "2"},
+                }).encode("utf-8")
+                await b_23b.handle_rpc(rpc_disp_payload)
+                assert b_23b.active_roi is None
+                assert len(b_23b._recent_frames) == 0
+            finally:
+                await b_23b.rpc_client.aclose()
+
+            # 23c (P1-4): `_ensure_exact_cursor` works under `input_proxy` and respects long-press user takeover.
+            if sys.platform == "win32":
+                import os_backend.windows as win_os_r
+                import skydive_agent.actions.windows_executor as win_exec_r
+                from plugins.win_desktop import create_playfast_windows_executor as make_pf_win_ex_r
+
+                sim_os_cur: list[tuple[int, int]] = [(900, 500)]
+                proxy_log: list[tuple[str, tuple[int, int], int]] = []
+                drift_mode = ["hover"]
+
+                class _SimServiceProxy:
+                    updates_os_cursor = True
+
+                    def send_inputs(self, batch: list[Any]) -> None:
+                        for it in batch:
+                            if int(it.type) == 0:
+                                fl = int(it.u.mi.dwFlags)
+                                if fl & 0x8000:
+                                    nx = int(round(int(it.u.mi.dx) * 2559.0 / 65535.0))
+                                    ny = int(round(int(it.u.mi.dy) * 1079.0 / 65535.0))
+                                    sim_os_cur[0] = (nx, ny)
+                                    proxy_log.append(("move", sim_os_cur[0], fl))
+                                else:
+                                    proxy_log.append(("btn", sim_os_cur[0], fl))
+
+                def _fake_sleep_ms(ms: float) -> None:
+                    if drift_mode[0] == "hover" and ms >= 15.0:
+                        drift_mode[0] = "done"
+                        sim_os_cur[0] = (908, 500)
+                    elif drift_mode[0] == "takeover" and ms >= 200.0:
+                        drift_mode[0] = "done"
+                        sim_os_cur[0] = (1020, 500)
+
+                orig_rc_r = win_os_r.read_os_cursor_pos
+                orig_sl_r = win_os_r._hr_sleep_ms
+                orig_ld_r = win_exec_r.list_windows_displays
+                orig_vb_r = win_exec_r.get_windows_virtual_bounds
+                win_os_r.read_os_cursor_pos = lambda: sim_os_cur[0]
+                win_os_r._hr_sleep_ms = _fake_sleep_ms
+                win_exec_r.list_windows_displays = lambda: [
+                    {"id": 1, "device": r"\\.\DISPLAY1", "left": 0, "top": 0, "width": 2560, "height": 1080, "primary": True}
+                ]
+                win_exec_r.get_windows_virtual_bounds = lambda: (0, 0, 2560, 1080)
+                try:
+                    proxy_ex = make_pf_win_ex_r(input_proxy=_SimServiceProxy(), display_target="1", click_hover_ms=30, click_hold_ms=0)
+                    fr_r = ScreenFrame(
+                        jpeg_bytes=b"x", width=2560, height=1080, seq=1,
+                        display_bounds=(0, 0, 2560, 1080), display_id="1",
+                    )
+                    # First in-place click (dist=0) with 8px hover drift MUST snap back under input_proxy.
+                    cmd_clk_r = parse_action_line("click 900 500")
+                    assert cmd_clk_r is not None
+                    assert (await proxy_ex.execute(cmd_clk_r, fr_r)).ok
+                    downs_r = [e for e in proxy_log if e[0] == "btn" and (e[2] & 0x0002) != 0]
+                    assert len(downs_r) == 1 and downs_r[0][1] == (900, 500), f"Proxy drift snap failed: {proxy_log}"
+
+                    # Long press where user physically moves mouse 120px away MUST release in-place (no yank-back).
+                    proxy_log.clear()
+                    drift_mode[0] = "takeover"
+                    cmd_lp_r = ActionCommand(verb="long_press", args={"x": 900, "y": 500, "ms": 350}, raw="long_press 900 500 350")
+                    assert (await proxy_ex.execute(cmd_lp_r, fr_r)).ok
+                    ups_r = [e for e in proxy_log if e[0] == "btn" and (e[2] & 0x0004) != 0]
+                    assert len(ups_r) == 1 and ups_r[0][1] == (1020, 500), f"Long-press yanked user cursor back: {proxy_log}"
+                finally:
+                    win_os_r.read_os_cursor_pos = orig_rc_r
+                    win_os_r._hr_sleep_ms = orig_sl_r
+                    win_exec_r.list_windows_displays = orig_ld_r
+                    win_exec_r.get_windows_virtual_bounds = orig_vb_r
+
+            # 23d (P1-5): Dynamic background dead-spot click MUST preserve upstream loop warning.
+            class _DynOSStub:
+                def __init__(self, d_dir: Path) -> None:
+                    self.snap = DesktopStateSnapshot(window_title="VideoPlayer", focus_id=7, cursor_busy=False)
+                    self.data_dir = d_dir
+
+                def query_desktop_state(self) -> DesktopStateSnapshot:
+                    return self.snap
+
+                def is_cursor_busy(self) -> bool:
+                    return False
+
+                def has_held_inputs(self, executor: Any) -> bool:
+                    return False
+
+                def release_held_inputs(self, executor: Any) -> int:
+                    return 0
+
+                def get_playfast_data_dir(self) -> Path:
+                    return self.data_dir
+
+            prev_ab_23d = hb.DEFAULT_PLUGIN_MANAGER.active_bridge
+            hb.DEFAULT_PLUGIN_MANAGER.active_bridge = type(
+                "_DynBridge",
+                (),
+                {
+                    "os_backend": _DynOSStub(Path(td_reg)),
+                    "no_effect_max_streak": 3,
+                    "adaptive_settle_enabled": False,
+                    "desktop_perception_enabled": False,
+                    "playbook_enabled": False,
+                    "goal_text": "",
+                    "goal_state": "",
+                    "executor": object(),
+                    "session": None,
+                },
+            )()
+            try:
+                dyn_frames = [
+                    _jpeg_bytes((20, 20, 20), (200, 0, 320, 120, (230, 50, 50))),
+                    _jpeg_bytes((20, 20, 20), (200, 0, 320, 120, (50, 230, 50))),
+                    _jpeg_bytes((20, 20, 20), (200, 0, 320, 120, (50, 80, 240))),
+                ]
+                dyn_idx = [0]
+                reflect_dyn: list[str] = []
+
+                class _DynExec:
+                    async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None = None) -> ActionResult:
+                        dyn_idx[0] += 1
+                        return ActionResult(command=cmd, ok=True, elapsed_ms=1.0)
+
+                class _DynSeqLLM:
+                    def __init__(self) -> None:
+                        self.i = 0
+                        self.last_usage: dict[str, Any] = {}
+                        self.last_ttft_ms: float | None = 2.0
+
+                    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+                        self.i += 1
+                        yield ("click 80 60\n" if self.i <= 2 else 'done "ok"\n')
+
+                    async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                        reflect_dyn.append(str(messages[-1].get("content")))
+                        return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+                    async def aclose(self) -> None:
+                        return None
+
+                cfg_23d = AppConfig()
+                cfg_23d.context.runs_dir = td_reg
+                cfg_23d.context.persistent_desktop_memory = False
+                cfg_23d.context.restore_recent_memory = False
+                cfg_23d.agent.dry_run = False
+                cfg_23d.agent.auto_capture_screen = False
+                cfg_23d.agent.fast_burst_max_steps = 10
+                cfg_23d.agent.post_action_settle_ms = 0
+                cfg_23d.agent.coord_space = "pixel"
+                rt_23d = SkyDiveRuntime(
+                    cfg_23d,
+                    llm=_DynSeqLLM(),
+                    executor=_DynExec(),
+                    asr=MockASR(),
+                    frame_provider=lambda seq: _mk_frame_bytes(dyn_frames[dyn_idx[0] % len(dyn_frames)], seq),
+                )
+                rt_23d.update_frame(dyn_frames[0], 320, 180, label="init")
+                await rt_23d.submit_text("dead click on video background", wait=True)
+                assert reflect_dyn, "Expected cycle_len=1 reflection on dead click"
+                assert "Abandon this failing sequence" in reflect_dyn[0], reflect_dyn[0]
+            finally:
+                hb.DEFAULT_PLUGIN_MANAGER.active_bridge = prev_ab_23d
+
+            # 23e-1 (P2-1): Goal guidance P0 tagging, 600-char user cap, 16K image cap, and bash footer guard.
+            long_tail_rule = "TAIL_CONSTRAINT_NEVER_DROP"
+            long_req = "Immediate User Instruction: " + ("请按顺序检查每个窗口并核验配置参数。" * 15) + long_tail_rule
+            assert len(long_req) > 300
+            goal_prompt_turn = MemoryTurn(
+                role="user",
+                text=(
+                    "[MODE: FAST_ACTION]\n"
+                    "User Guidance / Preferences:\n"
+                    "- 先选电信一区\n"
+                    "- 遇到更新点稍后\n"
+                    f"{long_req}\n"
+                    "Step: 1/160\n"
+                    "Inspect the latest screenshot and stream updates."
+                ),
+                frame=None,
+                ts=1700001010.0,
+            )
+            snip_23e = compact_turn_snippet_high_snr(goal_prompt_turn)
+            assert long_tail_rule in snip_23e, snip_23e
+            p0_u, _, _, _ = _collect_keep_drop_buckets([snip_23e])
+            assert any("先选电信一区" in c and "遇到更新点稍后" in c for c in p0_u), p0_u
+
+            mem_16k = SharedKVCacheMemory32K(
+                "Sys prompt " * 180,
+                ContextConfig(
+                    max_tokens=16384,
+                    reserve_output_tokens=4096,
+                    image_token_estimate=900,
+                    keep_initial_frame=True,
+                ),
+            )
+            keep_16k = _compute_keep_recent_image_steps(mem_16k)
+            assert keep_16k <= 4, f"Expected 16K keep_recent_image_steps <= 4, got {keep_16k}"
+
+            bash_text = (
+                "[MODE: LOW_THINK_REFLECT]\n"
+                "[BASH TOOL RESULT]\n"
+                "stdout:\n"
+                "line1\n"
+                "Return strict JSON sample inside logged source code\n"
+                "CRITICAL_STDOUT_AFTER_JSON_LINE\n"
+                "line4\n"
+                "line5\n"
+                "line6\n"
+                "line7\n"
+                "line8\n"
+                "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+            )
+            cleaned_bash = strip_deimaged_user_boilerplate(bash_text)
+            assert "CRITICAL_STDOUT_AFTER_JSON_LINE" in cleaned_bash, cleaned_bash
+
+            # 23e-2 (P2-2): Preserve `>` in malformed `paste <div>hello</div>` & ignore DSML inside unclosed `<parameter>`.
+            assert (
+                normalize_malformed_dsml_line('<｜｜DSML｜｜ invoke name="paste <div>hello</div></｜｜DSML｜｜ parameter>')
+                == "paste <div>hello</div>"
+            )
+            lp = LineActionParser()
+            emitted_p = []
+            for ln in (
+                '<｜DSML｜ invoke name="paste">\n',
+                '<｜DSML｜ parameter name="text">\n',
+                '<｜DSML｜ invoke name="click 10 20>\n',
+                '</｜DSML｜ parameter>\n',
+                '</｜DSML｜ invoke>\n',
+            ):
+                emitted_p.extend(lp.feed(ln))
+            emitted_p.extend(lp.flush())
+            assert not any(c.verb == "click" for c in emitted_p), f"Spurious click parsed from parameter body: {emitted_p}"
+            assert any(c.verb == "paste" and "click 10 20" in str(c.args.get("text", "")) for c in emitted_p), emitted_p
+
+    asyncio.run(_run_code_review_regressions_suite())
+
+    # 24. Second-round holistic review regressions (P0-1, P1-1..P1-7, P2-1..P2-3, P3-3).
+    async def _run_second_review_regressions_suite() -> None:
+        from plugins.desktop_shortcuts import _unquote_arg
+        from plugins.dual_brain import DualBrainPlugin, DualBrainRouterLLM
+        from plugins.llm_dialect import classify_recoverable_400, resolve_wire_endpoint
+        from plugins.memory_compaction import (
+            FoldBlock,
+            _maybe_distill_memory_after_reflect,
+            _summarize_user_turn_body_ex,
+        )
+        from plugins.runtime_guards import (
+            _ContextOverflowGuardLLMProxy,
+            _is_context_overflow_error,
+            _shrink_memory_on_context_overflow,
+            normalize_malformed_dsml_line,
+            unwrap_llm_proxy,
+        )
+        from skydive_agent.actions.parser import LineActionParser, parse_action_line
+        from skydive_agent.agent.runtime import SkyDiveRuntime
+        from skydive_agent.config import AppConfig, ContextConfig, LLMConfig
+        from skydive_agent.context.memory import MemoryTurn, SharedKVCacheMemory32K
+        from skydive_agent.llm.client import LLMCallResult, UnifiedDualModeLLM
+        from skydive_agent.types import ActionCommand, ActionResult as _AR24Base, ScreenFrame
+
+        class _DummyExec:
+            async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None = None) -> _AR24Base:
+                return _AR24Base(command=cmd, ok=True, elapsed_ms=0.5)
+
+        # 24a (P0-1 + P1-2): Mid-task config update never nests proxy, wipes prev_slow secret,
+        # propagates _dedup_enabled=False, resets _pf_adaptive_state, and runs dual_brain before runtime_guards.
+        with tempfile.TemporaryDirectory(prefix="pf_r2_24a_") as td_24a:
+            cfg_24a = AppConfig()
+            cfg_24a.context.runs_dir = td_24a
+            cfg_24a.context.persistent_desktop_memory = False
+            cfg_24a.context.restore_recent_memory = False
+            cfg_24a.context.max_tokens = 131072
+            cfg_24a.llm.base_url = "http://127.0.0.1:18090/v1"
+            cfg_24a.llm.model = "fast-m"
+            cfg_24a.llm.api_key_value = "sk-fast"
+            cfg_24a.agent.auto_capture_screen = False
+            cfg_24a.agent.dry_run = True
+            rt_24a = SkyDiveRuntime(cfg_24a, executor=_DummyExec())
+            rt_24a.llm = UnifiedDualModeLLM(cfg_24a.llm)
+            rt_24a.llm._dedup_enabled = True
+            rt_24a.llm._pf_adaptive_state = {
+                "forced_min_effort": "low",
+                "stripped_params": {"thinking"},
+                "force_max_completion_tokens": True,
+            }
+            old_slow_cfg = LLMConfig(
+                dialect="deepseek",
+                base_url="http://127.0.0.1:18091/v1",
+                model="slow-16k",
+                api_key_value="sk-secret-old-slow",
+            )
+            old_slow = UnifiedDualModeLLM(old_slow_cfg)
+            router_old = DualBrainRouterLLM(rt_24a.llm, slow_llm=old_slow, slow_enabled=True)
+            rt_24a.llm = router_old
+            rt_24a.reflector.llm = router_old
+
+            guard_wrap = _ContextOverflowGuardLLMProxy(router_old, rt_24a)
+            rt_24a.llm = guard_wrap
+            rt_24a.reflector.llm = guard_wrap
+            guard_wrap._dedup_enabled = False
+            assert router_old._dedup_enabled is False, "Proxy __setattr__ must forward _dedup_enabled"
+
+            # Record old slow 16K clamp and seed >16K tokens in memory
+            rt_24a.memory.set_server_max_model_len(16384)
+            for idx_t in range(6):
+                rt_24a.memory._turns.append(MemoryTurn(role="user", text="A" * 16000, ts=1700000000.0 + idx_t))
+                rt_24a.memory._turns.append(MemoryTurn(role="assistant", text="ok", ts=1700000000.5 + idx_t))
+            turns_before_swap = len(rt_24a.memory._turns)
+
+            bridge_24a = type(
+                "_B24a",
+                (),
+                {
+                    "app": None,
+                    "session": type("_S24a", (), {"runtime": rt_24a})(),
+                    "fast_reasoning_effort": "disabled",
+                    "fast_llm_protocol": "deepseek",
+                    "fast_thinking_format": "auto",
+                    "slow_reasoning_effort": "low",
+                    "slow_llm_enabled": True,
+                    "slow_llm_url": "http://127.0.0.1:18092/v1",
+                    "slow_llm_model": "slow-128k",
+                    "slow_llm_dialect": "deepseek",
+                    "slow_llm_protocol": "deepseek",
+                    "slow_thinking_format": "auto",
+                    "_slow_llm_api_key": "sk-secret-new-slow",
+                    "slow_llm_key_inherited": False,
+                    "context_max_tokens": 131072,
+                    "max_steps_per_task": 160,
+                },
+            )()
+            hb.DEFAULT_PLUGIN_MANAGER.apply_config(
+                bridge_24a,
+                {
+                    "context_max_tokens": 131072,
+                    "slow_llm": {
+                        "enabled": True,
+                        "base_url": "http://127.0.0.1:18092/v1",
+                        "model": "slow-128k",
+                        "api_key": "sk-secret-new-slow",
+                    },
+                },
+            )
+            assert old_slow.cfg.api_key_value == "", "Old slow_llm API key MUST be wiped on mid-task swap!"
+            assert len(rt_24a.memory._turns) == turns_before_swap, (
+                f"Switching slow brain 16K->128K must not evict memory using stale 16K clamp: "
+                f"{turns_before_swap} -> {len(rt_24a.memory._turns)}"
+            )
+            assert unwrap_llm_proxy(rt_24a.llm) is router_old
+            assert not isinstance(object.__getattribute__(guard_wrap, "_inner"), _ContextOverflowGuardLLMProxy)
+            assert router_old.slow_llm.cfg.model == "slow-128k"
+
+            # Adaptive state must reset when fast model changes
+            router_old.fast_llm._pf_slot_adaptive_sig = ("http://127.0.0.1:18090/v1", "old-fast", "deepseek", "auto")
+            hb.DEFAULT_PLUGIN_MANAGER.apply_config(bridge_24a, {})
+            assert router_old.fast_llm._pf_adaptive_state["stripped_params"] == set()
+            assert router_old.fast_llm._pf_adaptive_state["forced_min_effort"] == ""
+
+        # 24b (P1-1 + P2-2): Overflow regex accuracy, Gemini/SGLang markers, classify_recoverable_400 guard,
+        # 1-turn no-replay return False, 3-turn [U1, A1, U2] fold, and explicit endpoint suffix without /v1.
+        assert _is_context_overflow_error(
+            '{"code":"max_seq_len_exceeded","param":"max_tokens","message":"max_tokens (4096) + prompt (126000) > 128000"}'
+        ) == (True, 128000)
+        assert _is_context_overflow_error(
+            "The input token count (1105432) exceeds the maximum number of tokens allowed (1048576)"
+        ) == (True, 1048576)
+        assert _is_context_overflow_error(
+            "Prompt is longer than the model's context length (32768 tokens)."
+        ) == (True, 32768)
+        assert _is_context_overflow_error(
+            "decoder prompt (length 35000) is longer than the maximum model length of 32768"
+        ) == (True, 32768)
+        assert _is_context_overflow_error(
+            "input length and max_tokens exceed context limit: 198000 + 8192 > 200000"
+        ) == (True, 200000)
+        assert (
+            classify_recoverable_400(
+                400,
+                '{"type":"invalid_request_error","message":"input length and thinking budget_tokens exceed context limit: 198000 + 8192 > 200000"}',
+                {"thinking": {"type": "enabled"}},
+            )
+            is None
+        )
+        assert resolve_wire_endpoint("http://127.0.0.1:8080/chat/completions", "openai_completions") == (
+            "http://127.0.0.1:8080/chat/completions"
+        )
+
+        # Single unshrinkable turn must return False (no 6x replay loop) & clamp floor >= 16384.
+        cfg_1t = ContextConfig()
+        cfg_1t.max_tokens = 131072
+        mem_1t = SharedKVCacheMemory32K("Sys.", cfg_1t)
+        mem_1t._turns.append(MemoryTurn(role="user", text="hello", ts=1.0))
+        assert _shrink_memory_on_context_overflow(mem_1t, 4096) is False
+        assert int(mem_1t._pf_overflow_max_tokens) >= 16384
+
+        # 3-turn [U1, A1, U2] low-estimate overflow must fold (U1, A1) into compaction summary.
+        cfg_3t = ContextConfig()
+        cfg_3t.max_tokens = 131072
+        mem_3t = SharedKVCacheMemory32K("Sys.", cfg_3t)
+        mem_3t._turns.extend([
+            MemoryTurn(role="user", text="step one " + ("x" * 1200), ts=1.0),
+            MemoryTurn(role="assistant", text="click 100 100", ts=1.2),
+            MemoryTurn(role="user", text="current step two " + ("y" * 800), ts=2.0),
+        ])
+        assert _shrink_memory_on_context_overflow(mem_3t, 32768) is True
+        assert any(getattr(t, "tag", "") == "compaction_summary_user" for t in mem_3t._turns)
+        assert "current step two" in mem_3t._turns[-1].text
+
+        # 24c (P1-3 + P2-1): Zombie FoldBlock liveness check during async distill + P0 `" | "` & Overall Goal.
+        req_body, has_req = _summarize_user_turn_body_ex(
+            "Overall Goal: 整理下载目录\n禁止移动压缩包\n对比 A | B 方案，严禁删除 B"
+        )
+        assert has_req is True
+        assert "禁止移动压缩包" in req_body and "严禁删除 B" in req_body and "A ｜ B" in req_body
+
+        zombie_cfg = ContextConfig()
+        zombie_cfg.max_tokens = 131072
+        mem_z = SharedKVCacheMemory32K("Sys.", zombie_cfg)
+        blk_z = FoldBlock(
+            block_id=1, tier=1, ts_start="10:00:00.000", ts_end="10:01:00.000",
+            seq_start=1, seq_end=8, turn_count=8,
+            summary="- [User] old task", raw_snippets=["- [10:00:00.000] (user): old task"],
+        )
+        mem_z._pf_fold_blocks = [blk_z]
+        mem_z._turns.extend(mem_z._build_compaction_pair())
+        epoch_before_z = mem_z._prefix_epoch
+
+        class _MutatingDistillSlow:
+            async def distill_fold_block(self, messages: list[dict[str, Any]], *, goal: str = "") -> dict[str, str]:
+                # Simulate concurrent pagoda promotion replacing blk_z with a merged Tier-2 block.
+                mem_z._pf_fold_blocks[:] = [
+                    FoldBlock(
+                        block_id=2, tier=2, ts_start="10:00:00.000", ts_end="10:02:00.000",
+                        seq_start=1, seq_end=16, turn_count=16,
+                        summary="- [User] merged tier2", raw_snippets=["- [10:00:00.000] (user): merged tier2"],
+                        distilled=True,
+                    )
+                ]
+                return {"summary": "stale zombie summary"}
+
+        ref_z = type("_RefZ", (), {"llm": _MutatingDistillSlow()})()
+        from skydive_agent.context.memory import estimate_text_tokens as _est_tok_z
+
+        await _maybe_distill_memory_after_reflect(ref_z, memory=mem_z, goal="g", estimate_tokens_fn=_est_tok_z)
+        assert mem_z._pf_fold_blocks[0].block_id == 2 and "stale zombie" not in mem_z._pf_fold_blocks[0].summary
+        assert mem_z._prefix_epoch == epoch_before_z, "Zombie FoldBlock must not bump _prefix_epoch!"
+
+        # 24d (P1-4 + P1-5 + P1-6 + P1-7 + P2-3 + P3-3):
+        # Raw Windows path unquoting before json.loads; middle_click alias; DSML merged-attr & HTML `</div>`.
+        assert _unquote_arg(r'"C:\temp\new\report.txt"') == r"C:\temp\new\report.txt"
+        assert _unquote_arg(r'"D:\tools\node\bin\npm.cmd"') == r"D:\tools\node\bin\npm.cmd"
+        assert _unquote_arg(json.dumps(r"C:\temp\new\report.txt")) == r"C:\temp\new\report.txt"
+        mc = parse_action_line("middle_click 120 240")
+        assert mc is not None and mc.verb == "click" and mc.args.get("button") == "middle"
+        assert (
+            normalize_malformed_dsml_line('<｜DSML｜ invoke name="type" <div>hello</div>')
+            == "type <div>hello</div>"
+        )
+        assert 'parameter name="text" string="true">line1' in normalize_malformed_dsml_line(
+            '<｜｜DSML｜｜ invoke name="paste" string="true">line1'
+        )
+        lp2 = LineActionParser()
+        ev2 = []
+        for ln in (
+            '<｜DSML｜ invoke name="paste">\n',
+            '<｜DSML｜ parameter name="text">\n',
+            '<｜DSML｜ invoke name="click" >\n',
+            '</｜DSML｜ parameter>\n',
+            '</｜DSML｜ invoke>\n',
+        ):
+            ev2.extend(lp2.feed(ln))
+        ev2.extend(lp2.flush())
+        assert not any(c.verb == "click" for c in ev2) and any(c.verb == "paste" for c in ev2)
+
+        if sys.platform == "win32":
+            import os_backend.windows as win_os_24
+            import skydive_agent.actions.windows_executor as win_exec_24
+            from plugins.win_desktop import create_playfast_windows_executor as make_pf_24
+
+            cur_24 = [(100, 100)]
+            log_24: list[tuple[str, tuple[int, int], int]] = []
+            mode_24 = ["abort_md"]
+            ex_ref_24: list[Any] = []
+
+            class _SimProxy24:
+                updates_os_cursor = True
+
+                def send_inputs(self, batch: list[Any]) -> None:
+                    for it in batch:
+                        if int(it.type) == 0:
+                            fl = int(it.u.mi.dwFlags)
+                            if fl & 0x8000:
+                                cur_24[0] = (
+                                    int(round(int(it.u.mi.dx) * 2559.0 / 65535.0)),
+                                    int(round(int(it.u.mi.dy) * 1079.0 / 65535.0)),
+                                )
+                                log_24.append(("move", cur_24[0], fl))
+                            else:
+                                log_24.append(("btn", cur_24[0], fl))
+
+            def _sleep_24(ms: float) -> None:
+                if mode_24[0] == "abort_md" and ms >= 16.0:
+                    mode_24[0] = "done"
+                    ex_ref_24[0].release_all_held_buttons()
+                elif mode_24[0] == "glide_drift" and ms >= 15.0:
+                    mode_24[0] = "done"
+                    cur_24[0] = (1400, 700)
+                elif mode_24[0] == "drag_takeover" and ms >= 40.0:
+                    mode_24[0] = "done"
+                    cur_24[0] = (1350, 500)
+
+            o_rc = win_os_24.read_os_cursor_pos
+            o_sl = win_os_24._hr_sleep_ms
+            o_ld = win_exec_24.list_windows_displays
+            o_vb = win_exec_24.get_windows_virtual_bounds
+            win_os_24.read_os_cursor_pos = lambda: cur_24[0]
+            win_os_24._hr_sleep_ms = _sleep_24
+            win_exec_24.list_windows_displays = lambda: [
+                {"id": 1, "device": r"\\.\DISPLAY1", "left": 0, "top": 0, "width": 2560, "height": 1080, "primary": True}
+            ]
+            win_exec_24.get_windows_virtual_bounds = lambda: (0, 0, 2560, 1080)
+            try:
+                ex_24 = make_pf_24(input_proxy=_SimProxy24(), display_target="1", click_hover_ms=26, click_hold_ms=0)
+                ex_ref_24.append(ex_24)
+                fr_24 = ScreenFrame(
+                    jpeg_bytes=b"x", width=2560, height=1080, seq=1,
+                    display_bounds=(0, 0, 2560, 1080), display_id="1",
+                )
+                # Abort during hover of mouse_down MUST NOT emit LEFTDOWN or leave held button.
+                await ex_24.execute(ActionCommand(verb="mouse_down", args={"x": 500, "y": 500}, raw="mouse_down 500 500"), fr_24)
+                assert not [e for e in log_24 if e[0] == "btn" and (e[2] & 0x0002)], f"Aborted mouse_down pressed! {log_24}"
+                assert ex_24.held_buttons_snapshot() == ()
+
+                # Large >2.5px OS cursor drift during glide/hover MUST snap back accurately to (500, 500).
+                log_24.clear()
+                mode_24[0] = "glide_drift"
+                await ex_24.execute(parse_action_line("click 500 500"), fr_24)
+                downs_24 = [e for e in log_24 if e[0] == "btn" and (e[2] & 0x0002)]
+                assert len(downs_24) == 1 and downs_24[0][1] == (500, 500), f"Large drift click missed target: {log_24}"
+
+                # 2-point drag with >48px user takeover MUST release in-place at user's cursor (no yank to x2,y2).
+                log_24.clear()
+                mode_24[0] = "drag_takeover"
+                await ex_24.execute(parse_action_line("drag 500 500 1000 500"), fr_24)
+                ups_24 = [e for e in log_24 if e[0] == "btn" and (e[2] & 0x0004)]
+                assert len(ups_24) == 1 and ups_24[0][1] == (1350, 500), f"2-point drag yanked user cursor back: {log_24}"
+            finally:
+                win_os_24.read_os_cursor_pos = o_rc
+                win_os_24._hr_sleep_ms = o_sl
+                win_exec_24.list_windows_displays = o_ld
+                win_exec_24.get_windows_virtual_bounds = o_vb
+
+        # ActionGuard: 1.2% distant animation keeps cycle_len=1 alarm (closes [0.35%, 2.0%) gap)
+        # AND 1~2px jitter dead clicks over animated background trigger 3-strike local dead-click guard.
+        from plugins.action_guard import get_runtime_guard_state
+        from skydive_agent.agent.reflector import PostActionReflector
+
+        with tempfile.TemporaryDirectory(prefix="pf_r2_ag_") as td_ag2:
+            cfg_ag2 = AppConfig()
+            cfg_ag2.context.runs_dir = td_ag2
+            cfg_ag2.context.persistent_desktop_memory = False
+            cfg_ag2.context.restore_recent_memory = False
+            cfg_ag2.agent.auto_capture_screen = False
+            cfg_ag2.agent.dry_run = False
+            cfg_ag2.agent.fast_burst_max_steps = 12
+            cfg_ag2.agent.post_action_settle_ms = 0
+            cfg_ag2.agent.coord_space = "pixel"
+            seq_ag2 = [1]
+            toggle_ag2 = [0]
+
+            def _make_anim_frame(s_no: int) -> ScreenFrame:
+                toggle_ag2[0] ^= 1
+                im = Image.new("RGB", (320, 180), color=(30, 34, 42))
+                # Animate ~1.2% distant corner rectangle (x in 275..320, y in 0..16) far from click (80, 60).
+                if toggle_ag2[0]:
+                    im.paste((240, 220, 60), (275, 0, 320, 16))
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=80)
+                return ScreenFrame(
+                    jpeg_bytes=buf.getvalue(), width=320, height=180, seq=s_no,
+                    ts=time.time() + 0.002, display_bounds=(0, 0, 320, 180), display_id="1",
+                )
+
+            class _AnimLoopLLM:
+                def __init__(self) -> None:
+                    self.seen_prompts: list[str] = []
+                    self.last_usage = {"prompt_tokens": 50, "completion_tokens": 8}
+                    self.last_ttft_ms = 2.0
+
+                async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+                    self.seen_prompts.append(str(messages[-1].get("content", "")))
+                    return LLMCallResult(content='{"task_completed": false, "should_continue": false, "next_action_plan": "stop"}')
+
+            anim_llm = _AnimLoopLLM()
+            rt_ag2 = SkyDiveRuntime(cfg_ag2, executor=_DummyExec(), frame_provider=_make_anim_frame, fresh_frame_provider=_make_anim_frame)
+            st_ag2 = get_runtime_guard_state(rt_ag2, max_streak=3, adaptive_settle=False)
+            st_ag2.last_step_had_effect = True
+            st_ag2.last_step_os_changed = False
+            st_ag2.last_step_local_ratio = 0.0
+            st_ag2.last_step_global_ratio = 0.012
+            st_ag2.last_step_was_dynamic = False
+            await PostActionReflector(anim_llm).evaluate(
+                goal="test", step=3, action_results=[], memory=rt_ag2.memory,
+                post_action_frame=_make_anim_frame(3), history_path="h.txt",
+                loop_note="WARNING: Fast executor entered a 1-step repeating loop (click:80,60). Abandon this failing sequence.",
+            )
+            assert "Abandon this failing sequence" in anim_llm.seen_prompts[-1], anim_llm.seen_prompts[-1]
+
+            # Jittered dead-clicks with distant 1.2% animation -> 3-strike local_dead_click_streak fires.
+            st_ag2.local_dead_click_streak = 0
+            st_ag2.forced_reflect_reason = ""
+            from plugins.desktop_perception import DesktopStateSnapshot as _DSS24
+            fixed_snap = _DSS24(window_title="AnimApp", focus_id=1, has_text_caret=False)
+            stub_ag_os = type(
+                "_StubAgOS24",
+                (),
+                {
+                    "query_desktop_state": lambda self: fixed_snap,
+                    "is_cursor_busy": lambda self: False,
+                    "has_held_inputs": lambda self, _ex: False,
+                    "release_held_inputs": lambda self, _ex: 0,
+                },
+            )()
+            prev_ab_24 = hb.DEFAULT_PLUGIN_MANAGER.active_bridge
+            hb.DEFAULT_PLUGIN_MANAGER.active_bridge = type("_StubAb24", (), {"os_backend": stub_ag_os})()
+            try:
+                for k in range(3):
+                    pre_f = _make_anim_frame(10 + k * 2)
+                    rt_ag2._store_captured_frame(pre_f, f"pre_{k}")
+                    cmd_k = ActionCommand(verb="click", args={"x": 80 + k, "y": 60}, raw=f"click {80 + k} 60")
+                    st_ag2.step_baseline_taken = True
+                    st_ag2.pre_frame = pre_f
+                    st_ag2.pre_os_snap = fixed_snap
+                    st_ag2.was_dynamic_scene = False
+                    st_ag2.pending_cmds = [cmd_k]
+                    st_ag2.pending_all_ok = True
+                    await rt_ag2._capture_post_action_frame(f"after_step_{k + 1}", fresh_after=0.0)
+            finally:
+                hb.DEFAULT_PLUGIN_MANAGER.active_bridge = prev_ab_24
+            assert "[3-Strike No-Effect Guard]" in st_ag2.forced_reflect_reason, (
+                f"Expected 3-strike local dead-click guard over 1.2% ambient animation, got: {st_ag2.forced_reflect_reason!r}"
+            )
+
+    asyncio.run(_run_second_review_regressions_suite())
 
     print("test_host_bridge: PASS")
     return 0

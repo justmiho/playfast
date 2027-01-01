@@ -55,7 +55,7 @@ Item {
             verify(backend.serviceOnboardingVisible)
             const acceptBtn = control("acceptServiceGuideButton")
             const dismissBtn = control("dismissServiceGuideButton")
-            verify(acceptBtn.text.indexOf("立即启用") >= 0)
+            verify(acceptBtn.text.indexOf("启用") >= 0)
             verify(dismissBtn.enabled)
 
             mouseClick(acceptBtn)

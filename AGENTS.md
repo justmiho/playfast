@@ -13,11 +13,13 @@
    - 控制端共享逻辑（AI 协议与配置、设备历史/路由、校验、更新清单与 SHA-256）**只允许改 `core/src/client/`**（补 `tests/client_common_test.cpp`），严禁在 `app/` 或 `android/` 双写；JNI 传文本/JSON 统一走 UTF-8 `jbyteArray`（禁 `NewStringUTF`）。
    - 改动 `app/` 或 `android/` 的 UI/设置/Tokens/术语，**同一任务内必须双向同步另一端**并对齐 `docs/ui-contract.json`；平台专有项须显式挂接 `PlatformCapabilities` 并同步 `docs/android-architecture.md` §7.3。
 7. **双端联检门禁**：涉及 `core/src/client/` 或跨端 UI 的改动，完成前必须跑通 `build\check-all.ps1`。
+8. **UI 设计系统单一真源**：颜色、玻璃、圆角、间距、字号、动效只允许在 `docs/ui-contract.json` 修改，并经 `tools/gen_ui_theme.py` 生成两端主题（生成物提交入库，禁手改）；页面禁止硬编码样式、只能使用 `Pf*` 组件；会话画面之上与视频同窗口叠加的玻璃一律 `overlay` 模式（禁止模糊）；独立顶层浮窗（如 AI 悬浮条）可用系统级背景模糊（Windows DWM 亚克力 / Android 12+ 跨窗口模糊），不支持时回退 `overlay`；界面文案须克制，禁冗余描述、括注、重复副标题、内部实现术语与 Emoji。细则见 [design-system.md](docs/design-system.md)。（过渡期：生成脚本与组件库落地前，新增或修改样式须先写入 `ui-contract.json` 再手工同步两端主题，禁止在页面新增硬编码样式。）
 
 ## 细则索引
 
 - [Android 控制端架构与开发细则](docs/android-architecture.md)
 - [跨端 UI 令牌与能力契约真源](docs/ui-contract.json)
+- [液态玻璃 UI 设计系统规范](docs/design-system.md)（含 [C 方案全套参考原型](docs/design/playfast_c_full_prototype.html)）
 - [`third_party/miniskydive` 外部拓展与上游同步 SOP](docs/miniskydive-upstream-sync.md)
 - [技术方案与架构设计](docs/design.md)
 - [打包发布与里程碑记录](docs/roadmap.md)

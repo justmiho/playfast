@@ -362,8 +362,19 @@ def create_playfast_windows_executor(
             self.click_hover_ms = max(0, int(hover_ms))
             self.click_hold_ms = max(0, int(hold_ms))
             self._last_cursor_xy: tuple[int, int] | None = None
+            self._arrived_os_xy: tuple[int, int] | None = None
+            self._last_key_up_at: float = 0.0
+            self._last_click_up_at: float = 0.0
+            self._last_click_xy: tuple[int, int] | None = None
             self._held_lock = threading.Lock()
             self._held_buttons: list[str] = []
+            self._abort_gen: int = 0
+            self._tls = threading.local()
+            self._real_os_cursor: bool = (input_proxy is None) or bool(getattr(input_proxy, "updates_os_cursor", False))
+
+        def _aborted(self) -> bool:
+            gen0 = getattr(self._tls, "abort_gen0", None)
+            return gen0 is not None and self._abort_gen != gen0
 
         def held_buttons_snapshot(self) -> tuple[str, ...]:
             with self._held_lock:
@@ -384,6 +395,7 @@ def create_playfast_windows_executor(
         def release_all_held_buttons(self) -> int:
             """Guarantee every button pressed via `mouse_down` is cleanly released (anti-stuck safety)."""
             with self._held_lock:
+                self._abort_gen += 1
                 to_release = list(reversed(self._held_buttons))
                 self._held_buttons.clear()
             released = 0
@@ -438,6 +450,36 @@ def create_playfast_windows_executor(
             ax, ay = normalize_to_win32_absolute(int(px), int(py), vbounds)
             self._dispatch_raw([self._mouse_input(move_abs_flags, ax, ay)])
             self._last_cursor_xy = (int(px), int(py))
+            self._arrived_os_xy = read_os_cursor_pos()
+
+        def _ensure_exact_cursor(
+            self,
+            px: int,
+            py: int,
+            vbounds: tuple[int, int, int, int],
+            *,
+            max_snap_dist: float | None = None,
+        ) -> None:
+            if not self._real_os_cursor or self._last_cursor_xy is None:
+                return
+            cur = read_os_cursor_pos()
+            if cur is None or cur == (int(px), int(py)):
+                return
+            # Tolerate 1px Win32 65535 integer quantization if cursor has not moved since arrival.
+            if (
+                self._arrived_os_xy is not None
+                and cur == self._arrived_os_xy
+                and abs(cur[0] - int(px)) <= 1
+                and abs(cur[1] - int(py)) <= 1
+            ):
+                return
+            if max_snap_dist is not None and math.hypot(cur[0] - px, cur[1] - py) > max_snap_dist:
+                # Local user physically took over and moved the mouse far away during a hold/drag;
+                # release button in-place rather than yanking the user's cursor back.
+                return
+            if self._aborted():
+                return
+            self._emit_abs_move(int(px), int(py), vbounds)
 
         def _current_cursor_start(self, fallback_x: int, fallback_y: int) -> tuple[int, int]:
             os_pos = read_os_cursor_pos()
@@ -466,6 +508,9 @@ def create_playfast_windows_executor(
             if dist < 1.5:
                 if (sx, sy) != (tx, ty):
                     self._emit_abs_move(tx, ty, vbounds)
+                else:
+                    self._last_cursor_xy = (tx, ty)
+                    self._arrived_os_xy = (sx, sy)
                 return
 
             if dist < 10.0:
@@ -500,6 +545,8 @@ def create_playfast_windows_executor(
             last_sent = (sx, sy)
 
             while True:
+                if self._aborted():
+                    return
                 elapsed = time.perf_counter() - t0
                 u = elapsed / dur_s if dur_s > 0.0 else 1.0
                 if u >= 1.0:
@@ -571,11 +618,16 @@ def create_playfast_windows_executor(
                     wp_milestones.append((cum_len[best_i], int(wx), int(wy)))
 
             # Stage 2: Press & stationary grab hold
+            if self._aborted():
+                return
+            self._ensure_exact_cursor(start_x, start_y, vbounds)
+            if self._aborted():
+                return
             self._dispatch_raw([self._mouse_input(down_f)])
             try:
                 _hr_sleep_ms(_jitter_ms(48.0, 5.5, 38.0, 62.0))
                 # Stage 3: Continuous time-paced traversal passing through every waypoint
-                if total_len >= 1.5:
+                if total_len >= 1.5 and not self._aborted():
                     base_ms = 82.0 + 18.5 * math.log2(1.0 + total_len / 20.0)
                     dur_ms = _jitter_ms(base_ms, base_ms * 0.08, 105.0, 320.0)
                     dur_s = dur_ms / 1000.0
@@ -585,6 +637,8 @@ def create_playfast_windows_executor(
                     wp_cursor = 0
 
                     while True:
+                        if self._aborted():
+                            break
                         elapsed = time.perf_counter() - t0
                         u = elapsed / dur_s if dur_s > 0.0 else 1.0
                         if u >= 1.0:
@@ -626,10 +680,19 @@ def create_playfast_windows_executor(
                 _hr_sleep_ms(_jitter_ms(46.0, 5.5, 36.0, 58.0))
             finally:
                 # Stage 5: Guaranteed button release
+                self._ensure_exact_cursor(end_x, end_y, vbounds, max_snap_dist=48.0)
                 self._dispatch_raw([self._mouse_input(up_f)])
             _hr_sleep_ms(_jitter_ms(18.0, 2.5, 14.0, 23.0))
 
         def _exec_win32_sync(self, cmd: Any, frame: Any) -> None:
+            with self._held_lock:
+                self._tls.abort_gen0 = self._abort_gen
+            try:
+                self._exec_win32_sync_impl(cmd, frame)
+            finally:
+                self._tls.abort_gen0 = None
+
+        def _exec_win32_sync_impl(self, cmd: Any, frame: Any) -> None:
             verb = cmd.verb.lower()
             # Keyboard actions use instance-local UIPI guard (no module-global overwrite) + Playfast focus guard.
             if verb in ("type", "press", "hotkey"):
@@ -645,6 +708,8 @@ def create_playfast_windows_executor(
                     text = str(cmd.args.get("text", ""))
                     events = self._unicode_inputs(text)
                     for idx in range(0, len(events), 64):
+                        if self._aborted():
+                            return
                         self._send_inputs(events[idx : idx + 64])
                         if idx + 64 < len(events):
                             time.sleep(0.008)
@@ -658,21 +723,40 @@ def create_playfast_windows_executor(
                     vk = win_exec_mod.resolve_windows_vk(k, in_combo=in_combo)
                     if vk is not None:
                         vks.append(vk)
+                if not vks and len(raw_keys) != 1:
+                    return
+                if self._last_key_up_at > 0.0:
+                    elapsed_key_ms = (time.perf_counter() - self._last_key_up_at) * 1000.0
+                    target_gap_ms = _jitter_ms(52.0, 6.5, 42.0, 68.0)
+                    if elapsed_key_ms < target_gap_ms:
+                        _hr_sleep_ms(target_gap_ms - elapsed_key_ms)
                 if not vks and len(raw_keys) == 1:
                     self._send_inputs(self._unicode_inputs(raw_keys[0]))
+                    self._last_key_up_at = time.perf_counter()
                     return
                 pressed: list[int] = []
                 try:
-                    for vk in vks:
-                        self._send_inputs([self._vk_input(vk, up=False)])
-                        pressed.append(vk)
-                        time.sleep(0.006)
+                    if len(vks) == 1:
+                        self._send_inputs([self._vk_input(vks[0], up=False)])
+                        pressed.append(vks[0])
+                        _hr_sleep_ms(_jitter_ms(38.0, 5.0, 30.0, 50.0))
+                    else:
+                        for idx, vk in enumerate(vks):
+                            if idx > 0:
+                                _hr_sleep_ms(_jitter_ms(14.0, 2.5, 10.0, 20.0))
+                            self._send_inputs([self._vk_input(vk, up=False)])
+                            pressed.append(vk)
+                        _hr_sleep_ms(_jitter_ms(36.0, 4.5, 28.0, 48.0))
                 finally:
-                    for vk in reversed(pressed):
+                    for idx, vk in enumerate(reversed(pressed)):
+                        if idx > 0:
+                            _hr_sleep_ms(_jitter_ms(8.0, 1.5, 5.0, 12.0))
                         try:
                             self._send_inputs([self._vk_input(vk, up=True)])
                         except Exception:
                             pass
+                    if pressed:
+                        self._last_key_up_at = time.perf_counter()
                 return
 
             enable_windows_dpi_awareness()
@@ -729,32 +813,68 @@ def create_playfast_windows_executor(
 
             if verb in ("click", "right_click", "double_click", "long_press"):
                 self.release_all_held_buttons()
+                with self._held_lock:
+                    self._tls.abort_gen0 = self._abort_gen
                 px, py = _pt(cmd.args["x"], cmd.args["y"])
                 _guard_uipi(px, py)
                 self._glide_cursor_to(px, py, vbounds)
+                if self._aborted():
+                    return
                 if self.click_hover_ms > 0:
                     base_hover = float(self.click_hover_ms)
                     _hr_sleep_ms(
                         _jitter_ms(base_hover, max(1.0, base_hover * 0.14), max(1.0, base_hover * 0.72), base_hover * 1.35)
                     )
+                if self._aborted():
+                    return
+                # Keep a 78-122ms rebound interval between consecutive single clicks at the same <=3px spot
+                # so games/UI frameworks do not swallow rapid taps; `double_click` is excluded and uses its 55ms cadence.
+                if (
+                    verb in ("click", "right_click")
+                    and (self.click_hover_ms > 0 or self.click_hold_ms > 0)
+                    and self._last_click_xy is not None
+                    and self._last_click_up_at > 0.0
+                    and math.hypot(px - self._last_click_xy[0], py - self._last_click_xy[1]) <= 3.0
+                ):
+                    elapsed_click_ms = (time.perf_counter() - self._last_click_up_at) * 1000.0
+                    min_rebound_ms = _jitter_ms(96.0, 11.0, 78.0, 122.0)
+                    if elapsed_click_ms < min_rebound_ms:
+                        _hr_sleep_ms(min_rebound_ms - elapsed_click_ms)
+                if self._aborted():
+                    return
                 btn = "right" if verb == "right_click" else _norm_btn(cmd.args.get("button", "left"))
                 down_f, up_f = button_flag_map[btn]
 
                 raw_ms = cmd.args.get("ms")
                 if verb == "long_press" or (raw_ms is not None and float(raw_ms) > 0):
                     hold_ms = max(40.0, min(10000.0, float(raw_ms if raw_ms is not None else 550.0)))
+                    self._ensure_exact_cursor(px, py, vbounds)
+                    if self._aborted():
+                        return
                     self._dispatch_raw([self._mouse_input(down_f)])
                     try:
                         _hr_sleep_ms(hold_ms * random.uniform(0.97, 1.03))
                     finally:
+                        self._ensure_exact_cursor(
+                            px, py, vbounds, max_snap_dist=32.0 if hold_ms >= 250.0 else None
+                        )
                         self._dispatch_raw([self._mouse_input(up_f)])
+                        self._last_click_up_at = time.perf_counter()
+                        self._last_click_xy = (px, py)
                     _hr_sleep_ms(_jitter_ms(16.0, 2.0, 12.0, 22.0))
                     return
 
                 clicks = 2 if verb == "double_click" else max(1, min(10, int(cmd.args.get("count", 1))))
                 for idx in range(clicks):
+                    if self._aborted():
+                        return
                     if idx > 0:
                         _hr_sleep_ms(_jitter_ms(55.0, 6.0, 44.0, 72.0))
+                    if self._aborted():
+                        return
+                    self._ensure_exact_cursor(px, py, vbounds)
+                    if self._aborted():
+                        return
                     self._dispatch_raw([self._mouse_input(down_f)])
                     try:
                         if self.click_hold_ms > 0:
@@ -764,7 +884,10 @@ def create_playfast_windows_executor(
                             )
                             _hr_sleep_ms(hold_slice)
                     finally:
+                        self._ensure_exact_cursor(px, py, vbounds)
                         self._dispatch_raw([self._mouse_input(up_f)])
+                        self._last_click_up_at = time.perf_counter()
+                        self._last_click_xy = (px, py)
                 return
 
             if verb == "mouse_down":
@@ -777,12 +900,23 @@ def create_playfast_windows_executor(
                     px, py = _pt(cmd.args["x"], cmd.args["y"])
                     _guard_uipi(px, py)
                     self._glide_cursor_to(px, py, vbounds)
+                    if self._aborted():
+                        return
                     _hr_sleep_ms(_jitter_ms(24.0, 3.5, 18.0, 32.0))
+                    if self._aborted():
+                        return
+                    self._ensure_exact_cursor(px, py, vbounds)
                 else:
                     cur = read_os_cursor_pos() or self._last_cursor_xy
                     _guard_uipi(cur[0] if cur else None, cur[1] if cur else None)
-                self._dispatch_raw([self._mouse_input(down_f)])
-                self._mark_held(btn)
+                if self._aborted():
+                    return
+                with self._held_lock:
+                    if self._aborted():
+                        return
+                    self._dispatch_raw([self._mouse_input(down_f)])
+                    if btn not in self._held_buttons:
+                        self._held_buttons.append(btn)
                 _hr_sleep_ms(_jitter_ms(22.0, 3.0, 16.0, 30.0))
                 return
 
@@ -805,6 +939,9 @@ def create_playfast_windows_executor(
                         else:
                             if (sx, sy) != (px, py):
                                 self._emit_abs_move(px, py, vbounds)
+                            else:
+                                self._last_cursor_xy = (px, py)
+                                self._arrived_os_xy = (sx, sy)
                             _hr_sleep_ms(_jitter_ms(16.0, 2.5, 12.0, 22.0))
                     except Exception:
                         # Always release held buttons in-place before propagating move/guard errors.
@@ -816,6 +953,7 @@ def create_playfast_windows_executor(
                             except Exception:
                                 pass
                         raise
+                    self._ensure_exact_cursor(px, py, vbounds)
 
                 for b in release_btns:
                     _, up_f = button_flag_map[b]
@@ -826,6 +964,8 @@ def create_playfast_windows_executor(
 
             if verb == "drag":
                 self.release_all_held_buttons()
+                with self._held_lock:
+                    self._tls.abort_gen0 = self._abort_gen
                 btn = _norm_btn(cmd.args.get("button", "left"))
                 down_f, up_f = button_flag_map[btn]
                 raw_points = cmd.args.get("points")
@@ -850,10 +990,23 @@ def create_playfast_windows_executor(
                 _guard_self_point((x1 + x2) // 2, (y1 + y2) // 2)
                 _guard_self_point(x2, y2)
                 self._glide_cursor_to(x1, y1, vbounds)
+                if self._aborted():
+                    return
                 _hr_sleep_ms(_jitter_ms(26.0, 3.8, 20.0, 35.0))
+                if self._aborted():
+                    return
+                self._ensure_exact_cursor(x1, y1, vbounds)
+                if self._aborted():
+                    return
                 self._dispatch_raw([self._mouse_input(down_f)])
                 try:
                     _hr_sleep_ms(_jitter_ms(52.0, 6.0, 42.0, 68.0))
+                    if self._aborted():
+                        return
+                    if self._real_os_cursor:
+                        cur_mid = read_os_cursor_pos()
+                        if cur_mid is not None and math.hypot(cur_mid[0] - x1, cur_mid[1] - y1) > 48.0:
+                            return
                     self._glide_cursor_to(
                         x2,
                         y2,
@@ -863,12 +1016,15 @@ def create_playfast_windows_executor(
                     )
                     _hr_sleep_ms(_jitter_ms(55.0, 6.5, 45.0, 72.0))
                 finally:
+                    self._ensure_exact_cursor(x2, y2, vbounds, max_snap_dist=48.0)
                     self._dispatch_raw([self._mouse_input(up_f)])
                 _hr_sleep_ms(_jitter_ms(19.0, 2.5, 15.0, 25.0))
                 return
 
             if verb in ("stroke", "circle", "ellipse"):
                 self.release_all_held_buttons()
+                with self._held_lock:
+                    self._tls.abort_gen0 = self._abort_gen
                 from skydive_agent.actions.executor import _catmull_rom_smooth
 
                 pts: list[tuple[float, float]] = []
@@ -918,7 +1074,14 @@ def create_playfast_windows_executor(
                 px, py = _pt(cmd.args["x"], cmd.args["y"])
                 _guard_uipi(px, py)
                 self._glide_cursor_to(px, py, vbounds)
+                if self._aborted():
+                    return
                 _hr_sleep_ms(_jitter_ms(19.0, 2.5, 14.0, 25.0))
+                if self._aborted():
+                    return
+                self._ensure_exact_cursor(px, py, vbounds)
+                if self._aborted():
+                    return
                 dx = int(cmd.args.get("dx", 0))
                 dy = int(cmd.args.get("dy", 0))
 

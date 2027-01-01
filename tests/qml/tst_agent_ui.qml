@@ -57,11 +57,20 @@ Item {
             ]
             property string fastProviderId: "ch_default"
             property string fastModel: "qwen-vl-fast"
+            property string fastReasoningEffort: "disabled"
+            property var fastSupportedEfforts: ["disabled", "default", "minimal", "low", "medium", "high", "max"]
+            property string fastMinEnabledEffort: "low"
+            property bool fastSupportsThinking: true
+            property bool fastSupportsDisable: true
             property bool fastIsRealtime: dialect === "openai_realtime" || dialect === "gemini_live"
             property string slowMode: "follow_fast"
             property string slowProviderId: ""
             property string slowModel: ""
             property string slowReasoningEffort: "low"
+            property var slowSupportedEfforts: ["disabled", "default", "minimal", "low", "medium", "high", "max"]
+            property string slowMinEnabledEffort: "low"
+            property bool slowSupportsThinking: true
+            property bool slowSupportsDisable: true
             property var fastModelPool: [
                 { key: "ch_default/gpt-6", providerId: "ch_default", providerName: "默认渠道", dialect: "deepseek", badge: "VLM", model: "gpt-6", label: "默认渠道 / gpt-6", isRealtime: false },
                 { key: "ch_default/qwen-vl-fast", providerId: "ch_default", providerName: "默认渠道", dialect: "deepseek", badge: "VLM", model: "qwen-vl-fast", label: "默认渠道 / qwen-vl-fast", isRealtime: false },
@@ -99,6 +108,7 @@ Item {
             property bool routeRepliesToCaptions: true
             property bool ttsEnabled: false
             property int maxStepsPerTask: 160
+            property int contextMaxTokens: 131072
             property int clickHoverMs: 30
             property int clickHoldMs: 45
             property bool gameClickMode: clickHoldMs >= 20
@@ -113,6 +123,7 @@ Item {
             property int clearInkCount: 0
             property int clearCompletedCount: 0
             property var lastSaved: null
+            property string lastFetchedDialect: ""
 
             signal settingsChanged()
             signal stateChanged()
@@ -150,6 +161,7 @@ Item {
                 goalBarShown = false
             }
             function setMaxStepsPerTask(n) { maxStepsPerTask = n }
+            function setContextMaxTokens(n) { contextMaxTokens = Math.max(16384, Math.min(1048576, n)) }
             function setGameClickMode(g) { clickHoverMs = g ? 30 : 10; clickHoldMs = g ? 45 : 0 }
             function setRemoteEscStop(v) { remoteEscStop = v }
             function rerunTask(title) { sentTexts.push(title) }
@@ -163,20 +175,20 @@ Item {
             function setVirtualCursor(v) { virtualCursor = v }
             function setRouteRepliesToCaptions(v) { routeRepliesToCaptions = v }
             function setTtsEnabled(v) { ttsEnabled = v }
-            function saveProviderChannel(id, name, d, baseUrl, models, key, clearKey, enabled) {
+            function saveProviderChannel(id, name, d, baseUrl, models, key, clearKey, enabled, _deferCommit, tf) {
                 const assigned = (id && String(id).length > 0) ? String(id) : "ch_new"
                 const next = []
                 let found = false
                 for (let i = 0; i < channels.length; ++i) {
                     if (channels[i].id === assigned) {
-                        next.push({ id: assigned, name: name || channels[i].name, dialect: d, baseUrl: baseUrl, enabled: enabled, hasApiKey: clearKey ? false : (Boolean(key) || channels[i].hasApiKey), models: models })
+                        next.push({ id: assigned, name: name || channels[i].name, dialect: d, thinkingFormat: tf || channels[i].thinkingFormat || "auto", baseUrl: baseUrl, enabled: enabled, hasApiKey: clearKey ? false : (Boolean(key) || channels[i].hasApiKey), models: models })
                         found = true
                     } else {
                         next.push(channels[i])
                     }
                 }
                 if (!found) {
-                    next.push({ id: assigned, name: name || assigned, dialect: d, baseUrl: baseUrl, enabled: enabled, hasApiKey: Boolean(key), models: models })
+                    next.push({ id: assigned, name: name || assigned, dialect: d, thinkingFormat: tf || "auto", baseUrl: baseUrl, enabled: enabled, hasApiKey: Boolean(key), models: models })
                 }
                 channels = next
                 if (fastProviderId === assigned) {
@@ -202,6 +214,7 @@ Item {
                     }
                 }
             }
+            function setFastReasoningEffort(eff) { fastReasoningEffort = eff }
             function selectSlowBrain(mode, pid, m, eff) {
                 slowMode = mode
                 slowProviderId = pid
@@ -209,17 +222,43 @@ Item {
                 slowReasoningEffort = eff
             }
             function setSlowReasoningEffort(eff) { slowReasoningEffort = eff }
+            function stageTaskLimits(ctxTokens, steps) {
+                contextMaxTokens = Math.max(16384, Math.min(1048576, ctxTokens))
+                maxStepsPerTask = Math.max(10, Math.min(1000, steps))
+            }
+            function snapEffort(eff, supported, minEff, isSlow) {
+                if (!supported || supported.length === 0) return eff
+                for (let i = 0; i < supported.length; ++i) {
+                    if (supported[i] === eff) return eff
+                }
+                const me = minEff || "low"
+                let cands = ["default"]
+                if (eff === "disabled") cands = [me, "minimal", "low", "default"]
+                else if (eff === "minimal") cands = ["low", "default", "medium"]
+                else if (eff === "low") cands = ["minimal", "default", "medium", "high"]
+                else if (eff === "medium") cands = isSlow ? ["high", "low", "default"] : ["low", "high", "default"]
+                else if (eff === "high") cands = ["medium", "max", "low", "default"]
+                else if (eff === "max") cands = ["high", "medium", "default"]
+                for (let c = 0; c < cands.length; ++c) {
+                    for (let i = 0; i < supported.length; ++i) {
+                        if (supported[i] === cands[c]) return cands[c]
+                    }
+                }
+                return supported[0]
+            }
             function setPlaybookEnabled(v) { playbookEnabled = Boolean(v) }
             function clearPlaybook() { clearPlaybookCalls += 1; playbookCount = 0; playbookToastId = ""; playbookToastRule = "" }
             function undoPlaybookToast() { undoPlaybookCalls += 1; playbookToastId = ""; playbookToastRule = "" }
             function dismissPlaybookToast() { playbookToastId = ""; playbookToastRule = "" }
             function fetchProviderModels(_cid, _url, _k) {
+                lastFetchedDialect = arguments.length >= 5 ? String(arguments[4]) : ""
                 modelsFetchOk = true
                 modelsFetchStatus = "已拉取 2 个模型"
                 fetchedModels = ["deepseek-vl2", "qwen2.5-vl-72b"]
             }
             function saveConfig(d, u, m, k, ck, am, ap, ae, amod, ak, cak, edge, qual, quick) {
-                lastSaved = { dialect: d, url: u, model: m, key: k, quick: quick }
+                lastSaved = { dialect: d, url: u, model: m, key: k, asrMode: am, asrProfile: ap, quick: quick }
+                saveNoticeOk = true
             }
         }
     }
@@ -288,7 +327,7 @@ Item {
             const agent = createTemporaryObject(mockAgentComponent, stage)
             const win = createTemporaryObject(floatingComponent, stage, { agent: agent })
             verify(win !== null)
-            verify((win.flags & Qt.WindowStaysOnTopHint) === 0, "AgentFloatingWindow must not force global topmost")
+            verify((win.flags & Qt.WindowStaysOnTopHint) !== 0, "AgentFloatingWindow must always stay topmost on desktop")
             win.show()
             wait(50)
 
@@ -429,7 +468,7 @@ Item {
             // Overlay renders ink, cursor, ripples cleanly; captions live in dedicated click-through AgentCaptionWindow
             const ov = createTemporaryObject(overlayComponent, stage, { agent: agent })
             verify(ov !== null)
-            verify((ov.flags & Qt.WindowStaysOnTopHint) === 0, "AgentOverlayWindow must not force global topmost")
+            verify((ov.flags & Qt.WindowStaysOnTopHint) !== 0, "AgentOverlayWindow must always stay topmost on desktop")
             verify(ov.hasVisuals)
             ov.show()
             wait(30)
@@ -440,7 +479,7 @@ Item {
                 fallbackScreenRect: Qt.rect(0, 0, 1920, 1080)
             })
             verify(capWin !== null)
-            verify((capWin.flags & Qt.WindowStaysOnTopHint) === 0, "Remote AgentCaptionWindow must not force global topmost")
+            verify((capWin.flags & Qt.WindowStaysOnTopHint) !== 0, "AgentCaptionWindow must always stay topmost on desktop")
             verify((capWin.flags & Qt.WindowTransparentForInput) !== 0, "Caption window must be click-through")
             agent.captionRole = "ai"
             agent.captionText = "正在点击按钮"
@@ -496,6 +535,15 @@ Item {
             compare(agent.slowProviderId, "ch_or")
             compare(agent.slowModel, "claude-sonnet-4")
 
+            // Symmetrical Fast & Slow effort selectors both allow user-chosen thinking levels independently!
+            const fastLowPill = findChild(panel, "fastEffortItem-low")
+            const slowMaxPill = findChild(panel, "slowEffortItem-max")
+            verify(fastLowPill !== null && slowMaxPill !== null)
+            mouseClick(fastLowPill)
+            mouseClick(slowMaxPill)
+            compare(agent.fastReasoningEffort, "low")
+            compare(agent.slowReasoningEffort, "max")
+
             // Switching Fast Brain to Gemini Live channel automatically collapses Slow Brain section!
             const liveFastPill = findChild(panel, "fastPoolItem-ch_live/gemini-2.0-flash-live-001")
             verify(liveFastPill !== null)
@@ -543,6 +591,35 @@ Item {
             verify(agent.lastSaved !== null)
             compare(agent.lastSaved.dialect, "openai_realtime")
             compare(agent.lastSaved.quick, false)
+
+            // Regression 1C: unsaved protocol / thinking-format pill edits must NOT be wiped by background settingsChanged,
+            // reverting thinkingFormat back to "auto" must persist, and forced-thinking models always highlight a valid pill!
+            panel.loadChannelIntoEditor(agent.channels[1])
+            panel.selectDialect("anthropic_messages")
+            compare(panel.channelDraftDirty, true)
+            agent.settingsChanged()
+            compare(panel.editDialect, "anthropic_messages")
+            const fetchBtn = findChild(panel, "agentFetchModelsBtn")
+            verify(fetchBtn !== null && fetchBtn.visible)
+            mouseClick(fetchBtn)
+            compare(agent.lastFetchedDialect, "anthropic_messages")
+
+            panel.selectDialect("deepseek")
+            panel.editThinkingFormat = "deepseek"
+            panel.channelDraftDirty = true
+            panel.submitSave()
+            compare(agent.channels[1].thinkingFormat, "deepseek")
+            panel.editThinkingFormat = "auto"
+            panel.channelDraftDirty = true
+            panel.submitSave()
+            compare(agent.channels[1].thinkingFormat, "auto")
+
+            agent.fastSupportedEfforts = ["default", "low", "high", "max"]
+            agent.fastSupportsDisable = false
+            agent.fastReasoningEffort = "disabled"
+            wait(20)
+            const snappedFastLow = findChild(panel, "fastEffortItem-low")
+            verify(snappedFastLow !== null && snappedFastLow.selectedEff, "Forced-thinking model must highlight snapped 'low' pill")
         }
 
         function test_unifiedLocalAndRemoteTargetSwitch() {
@@ -556,16 +633,26 @@ Item {
             verify(win !== null)
             let lastExcluded = null
             let restoredCount = 0
+            let remoteFocusCount = 0
             win.captureExclusionSyncRequested.connect(function(_w, excluded) { lastExcluded = excluded })
             win.restorePreviousForegroundRequested.connect(function() { restoredCount += 1 })
+            win.restoreRemoteSessionFocusRequested.connect(function() { remoteFocusCount += 1 })
 
             win.show()
             wait(40)
-            verify((win.flags & Qt.WindowStaysOnTopHint) === 0, "Remote mode must not force global topmost")
+            verify((win.flags & Qt.WindowStaysOnTopHint) !== 0, "Remote mode must remain permanently topmost")
+            compare(lastExcluded, true)
             const badge = findChild(win, "agentTargetBadge")
             verify(badge !== null)
             verify(badge.visible, "Remote mode must show target badge")
             verify(badge.children[0].text.indexOf("X86") >= 0)
+
+            const draft = findChild(win, "agentDraftInput")
+            draft.text = "打开远端浏览器"
+            win.submitText()
+            wait(30)
+            compare(remoteFocusCount, 1)
+            compare(restoredCount, 0)
 
             // Switch seamlessly to local desktop mode (hides redundant local badge for minimalist bar)
             win.localDesktopMode = true
@@ -574,7 +661,6 @@ Item {
             verify(!badge.visible, "Local mode must hide redundant target badge")
             compare(lastExcluded, true)
 
-            const draft = findChild(win, "agentDraftInput")
             draft.text = "打开计算器"
             win.submitText()
             wait(30)
@@ -597,19 +683,33 @@ Item {
 
             // Settings panel global bar switch defaults OFF and toggles cleanly
             const theme = createTemporaryObject(mockThemeComponent, stage)
+            const localOnlyAgent = createTemporaryObject(mockAgentComponent, stage)
+            localOnlyAgent.fastModel = "gpt-6"
             const backend = Qt.createQmlObject(
-                'import QtQuick; QtObject { property var agent: null; property bool agentSupported: true; property bool agentBarEnabled: false; property string agentHotkeyLabel: "Ctrl+Alt+Space"; function setAgentBarEnabled(v) { agentBarEnabled = v } }',
+                'import QtQuick; QtObject { property var agent: null; property var localAgent: null; property bool agentSupported: true; property bool agentBarEnabled: false; property bool agentSuppressedByRemoteControl: false; property int openPlaybookCalls: 0; property string agentHotkeyLabel: "Ctrl+Alt+Space"; function setAgentBarEnabled(v) { if (!agentSuppressedByRemoteControl) agentBarEnabled = v } function openLocalPlaybookFile() { openPlaybookCalls += 1; return true } }',
                 stage
             )
             backend.agent = agent
+            backend.localAgent = localOnlyAgent
             const panel = createTemporaryObject(settingsPanelComponent, stage, { theme: theme, backend: backend })
             verify(panel !== null)
             waitForRendering(panel)
+            compare(panel.agent, localOnlyAgent, "AgentSettingsPanel must bind strictly to backend.localAgent when available")
+            const openPbBtn = findChild(panel, "agentPlaybookOpenFileBtn")
+            verify(openPbBtn !== null && openPbBtn.visible)
+            mouseClick(openPbBtn)
+            compare(backend.openPlaybookCalls, 1)
+
             const sw = findChild(panel, "agentBarEnabledSwitch")
             verify(sw !== null)
             compare(sw.checked, false)
             mouseClick(sw)
             compare(backend.agentBarEnabled, true)
+
+            // Being remote-controlled disables the switch and blocks toggling
+            backend.agentSuppressedByRemoteControl = true
+            wait(20)
+            verify(!sw.enabled, "agentBarEnabledSwitch must disable while machine is being remote-controlled")
         }
 
         function test_persistentAnchorAndAutoUpDownLayout() {
@@ -754,6 +854,86 @@ Item {
             compare(panel.editDialect, "gemini_live")
             agent.settingsChanged()
             compare(panel.editDialect, "gemini_live")
+        }
+
+        function test_contextWindowSettingDefaultAndUpdate() {
+            const agent = createTemporaryObject(mockAgentComponent, stage)
+            const theme = createTemporaryObject(mockThemeComponent, stage)
+            const backend = Qt.createQmlObject('import QtQuick; QtObject { property var agent: null }', stage)
+            backend.agent = agent
+
+            const panel = createTemporaryObject(settingsPanelComponent, stage, { theme: theme, backend: backend })
+            verify(panel !== null)
+            waitForRendering(panel)
+
+            const ctxInput = findChild(panel, "agentContextWindowKInput")
+            verify(ctxInput !== null, "agentContextWindowKInput must exist")
+            compare(ctxInput.text, "128")
+            compare(agent.contextMaxTokens, 131072)
+
+            ctxInput.text = "200"
+            ctxInput.editingFinished()
+            wait(20)
+            compare(agent.contextMaxTokens, 204800)
+            compare(ctxInput.text, "200")
+
+            // Typing "0" must surface validation notice rather than silently rewriting 200K in QSettings
+            ctxInput.text = "0"
+            ctxInput.editingFinished()
+            wait(20)
+            compare(agent.contextMaxTokens, 204800)
+            const rangeNotice = findChild(panel, "agentSaveNoticeLabel")
+            verify(rangeNotice !== null && rangeNotice.text.indexOf("16–1024K") >= 0,
+                   "Out-of-range editingFinished must report 16–1024K range")
+
+            // Clicking Save directly while ctxInput still has focus commits the new value & preserves dirty ASR draft
+            agent.lastSaved = null
+            panel.editAsrMode = "http"
+            panel.asrDraftDirty = true
+            ctxInput.forceActiveFocus()
+            ctxInput.text = "256"
+            panel.submitSave()
+            wait(20)
+            compare(agent.contextMaxTokens, 262144)
+            compare(ctxInput.text, "256")
+            verify(agent.lastSaved !== null, "submitSave must invoke saveConfig when context window is valid")
+            compare(agent.lastSaved.asrMode, "http")
+
+            // Out-of-range value while focused blocks save and surfaces validation notice
+            agent.lastSaved = null
+            ctxInput.forceActiveFocus()
+            ctxInput.text = "8"
+            panel.submitSave()
+            wait(20)
+            verify(agent.lastSaved === null, "submitSave must block save for out-of-range context window")
+            compare(agent.contextMaxTokens, 262144)
+            const noticeLbl = findChild(panel, "agentSaveNoticeLabel")
+            verify(noticeLbl !== null && noticeLbl.text.indexOf("16–1024K") >= 0,
+                   "Validation notice must report 16–1024K range")
+
+            // Focused invalid "9999" followed by clicking [64K] preset commits ONLY 65536 (never 1048576 first)
+            const ctxWrites = []
+            agent.contextMaxTokensChanged.connect(function() { ctxWrites.push(agent.contextMaxTokens) })
+            ctxInput.forceActiveFocus()
+            ctxInput.text = "9999"
+            const allLabels = []
+            function collectPreset64(item) {
+                if (!item) return null
+                if (item.labelText === "64K") return item
+                const ch = item.children || []
+                for (let i = 0; i < ch.length; ++i) {
+                    const hit = collectPreset64(ch[i])
+                    if (hit) return hit
+                }
+                return null
+            }
+            const btn64 = collectPreset64(panel)
+            verify(btn64 !== null, "64K preset button must exist")
+            btn64.triggered()
+            wait(20)
+            compare(agent.contextMaxTokens, 65536)
+            compare(ctxWrites.length, 1)
+            compare(ctxWrites[0], 65536)
         }
     }
 }

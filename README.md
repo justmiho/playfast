@@ -14,9 +14,10 @@
   - **音频与桌面体验**：WASAPI Loopback + Opus 低延迟立体声系统音频（10 ms 帧 + 单包冗余捎带）、彩色硬件光标分离同步、FPS/3D 相对鼠标模式、双向文本剪贴板、多显示器热切换及被控端本地物理键鼠防争抢。
 - **单可执行文件多角色隔离**：面向用户仅一个 `playfast` 程序，按运行角色动态加载模块；被控端与系统服务零 Qt/SDL 依赖，控制会话零 Qt 依赖。
 - **Windows SYSTEM 服务支持**：Session 0 守护服务联动当前交互会话 SYSTEM Worker，支持跟随 Winlogon 锁屏与 UAC 安全桌面，并与桌面主界面通过本地 Named Pipe 无缝协同。
-- **自建单端口信令 + 4 字节裸 UDP 中继（`playfast-server`）**：
-  - 单个 UDP 端口（默认 `36881`）同时承载防扫描黑洞鉴权信令（`server.key`）、NAT 穿透打洞与 4 字节头裸 UDP 中继。
-  - Linux 采用 `SO_REUSEPORT` + `CBPF` + `epoll` + `recvmmsg/sendmmsg`，Windows 采用原生 `Winsock RIO` 零拷贝缓冲池；支持中继起播后后台不断流热升级至 P2P 直连。
+- **自建账号门户 + 单端口信令与 4 字节裸 UDP 中继（`playfast-server`）**：
+  - **干净反向代理网关**：Web 用户/管理二合一门户与 `/api/v1/*` 默认监听本地 `127.0.0.1:36882`，由 Caddy / Nginx 统一签发 HTTPS 证书反代；客户端仅需输入域名（如 `pf.example.com`）即可登录邮箱账号、自动发现名下设备免配对直控，无需手工拷贝指纹或服务器密钥。
+  - **邮箱注册与邀请码管控**：默认开启**邀请码注册**（初始零预置邀请码，由管理员按需签发），支持可选配置 Google 邮箱（Gmail SMTP 16 位应用专用密码）开启 6 位注册邮箱验证码，支持普通用户自助注销账号与管理员后台用户/设备/限速管控。
+  - **单 UDP 端口高速数据面**：单个 UDP 端口（默认 `36881`）同时承载防扫描静默黑洞信令（`pfc_...` 会话凭据）、NAT 穿透打洞与 4 字节头裸 UDP 中继；Linux 采用 `SO_REUSEPORT` + `CBPF` + `epoll` + `recvmmsg/sendmmsg`，Windows 采用原生 `Winsock RIO` 零拷贝缓冲池，支持中继起播后后台不断流热升级至 P2P 直连。
 
 ## 目录与模块结构
 
@@ -69,8 +70,7 @@ ctest --preset release
 | `PLAYFAST_BUILD_AGENT` | `ON` | 编译 MiniSkydive 加密隧道与控制端同源 UI（上游 `third_party/miniskydive` 保持原样） |
 | `PLAYFAST_BUILD_MICROPHONE` | `ON` | 编译控制端 24 kHz 实时语音麦克风上行支持 |
 | `PF_DEFAULT_SERVER_PORT` | `36881` | 默认单端口信令与中继 UDP 端口 |
-| `PF_DEFAULT_SERVER_ADDRESS` | `""` | 可选：编译期内置默认服务器地址（留空则不内置，请勿将私有地址提交至版本库） |
-| `PF_DEFAULT_SERVER_KEY` | `""` | 可选：编译期内置默认服务器 `pfk_...` 密钥（请勿将密钥提交至版本库） |
+| `PF_DEFAULT_SERVER_ADDRESS` | `""` | 可选：编译期内置默认服务器网关域名（留空则不内置，请勿将私有地址提交至版本库） |
 
 ### 仅构建独立服务端（Linux VPS 推荐）
 

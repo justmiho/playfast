@@ -19,20 +19,20 @@ Item {
         const tip = ToolTip.toolTip
         if (!tip)
             return
-        const fill = styler.darkMode ? "#232329" : "#f4f5f7"
-        const border = styler.darkMode ? "#35353f" : "#d5dae3"
-        const ink = styler.darkMode ? "#f2f3f6" : "#20252d"
+        const fill = styler.darkMode ? "#EB0E1016" : "#F01E222C"
+        const border = styler.darkMode ? "#24FFFFFF" : "#24FFFFFF"
+        const ink = "#EEF2FA"
         tip.popupType = styler.useWindowPopup ? Popup.Window : Popup.Item
         tip.margins = 6
         tip.leftPadding = 10
         tip.rightPadding = 10
-        tip.topPadding = 6
-        tip.bottomPadding = 6
+        tip.topPadding = 7
+        tip.bottomPadding = 7
         tip.font.pixelSize = 12
         tip.palette.toolTipBase = fill
         tip.palette.toolTipText = ink
         if (tip.background) {
-            tip.background.radius = 8
+            tip.background.radius = 10
             tip.background.color = fill
             if (tip.background.border) {
                 tip.background.border.width = 1

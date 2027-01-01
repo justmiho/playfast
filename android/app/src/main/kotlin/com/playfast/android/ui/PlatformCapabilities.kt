@@ -10,6 +10,8 @@ data class PlatformCapabilities(
     val supportsLocalAiPackages: Boolean,
     val supportsWindowsService: Boolean,
     val supportsSystemKeyGrab: Boolean,
+    val supportsLocalPlaybookFile: Boolean,
+    val supportsDesktopFileDrop: Boolean,
 ) {
     companion object {
         val AndroidController = PlatformCapabilities(
@@ -18,6 +20,8 @@ data class PlatformCapabilities(
             supportsLocalAiPackages = false,
             supportsWindowsService = false,
             supportsSystemKeyGrab = false,
+            supportsLocalPlaybookFile = false,
+            supportsDesktopFileDrop = false,
         )
     }
 }

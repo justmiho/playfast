@@ -904,7 +904,9 @@ void MiniSkydiveHostProcess::record_held_input_locked(const HostInputBatch &batc
             if ((kflags & KEYEVENTF_UNICODE) == 0) {
                 const uint32_t vk = static_cast<uint32_t>(item.a & 0xFFFF);
                 if (vk > 0 && vk < held_vks_.size()) {
-                    held_vks_[vk] = ((kflags & KEYEVENTF_KEYUP) == 0);
+                    held_vks_[vk] = ((kflags & KEYEVENTF_KEYUP) == 0)
+                        ? static_cast<uint8_t>(0x01u | ((kflags & KEYEVENTF_EXTENDEDKEY) ? 0x02u : 0x00u))
+                        : 0;
                 }
             }
         }
@@ -914,13 +916,13 @@ void MiniSkydiveHostProcess::record_held_input_locked(const HostInputBatch &batc
 void MiniSkydiveHostProcess::release_all_held_inputs()
 {
     uint32_t mouse_mask = 0;
-    std::array<bool, 256> vks{};
+    std::array<uint8_t, 256> vks{};
     {
         std::lock_guard<std::mutex> hlock(held_input_mutex_);
         mouse_mask = held_mouse_mask_;
         vks = held_vks_;
         held_mouse_mask_ = 0;
-        held_vks_.fill(false);
+        held_vks_.fill(0);
     }
 
     std::vector<INPUT> releases;
@@ -962,13 +964,13 @@ void MiniSkydiveHostProcess::release_all_held_inputs()
         releases.push_back(in);
     }
     for (size_t vk = 1; vk < vks.size(); ++vk) {
-        if (!vks[vk]) {
+        if ((vks[vk] & 0x01u) == 0) {
             continue;
         }
         INPUT in{};
         in.type = INPUT_KEYBOARD;
         in.ki.wVk = static_cast<WORD>(vk);
-        in.ki.dwFlags = KEYEVENTF_KEYUP;
+        in.ki.dwFlags = KEYEVENTF_KEYUP | ((vks[vk] & 0x02u) ? KEYEVENTF_EXTENDEDKEY : 0);
         in.ki.dwExtraInfo = kPlayfastInjectedInputTag;
         releases.push_back(in);
     }

@@ -18,23 +18,39 @@ from os_backend import HostOSBackend, get_host_os_backend
 from . import BridgePlugin, PluginManager
 
 _ROI_BOUNDS_TO_MONITOR: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {}
-_CMD_ACTION_FRAMES: dict[int, Any] = {}
+_ROI_DISPLAY_BOUNDS_TO_MONITOR: dict[tuple[str, tuple[int, int, int, int]], tuple[int, int, int, int]] = {}
+_CMD_ACTION_FRAMES: dict[int, tuple[Any, Any]] = {}
 
 
 def register_roi_bounds(
     roi_bounds: tuple[int, int, int, int],
     monitor_bounds: tuple[int, int, int, int],
+    *,
+    display_id: str = "",
 ) -> None:
     if roi_bounds == monitor_bounds:
         return
     if len(_ROI_BOUNDS_TO_MONITOR) >= 128 and roi_bounds not in _ROI_BOUNDS_TO_MONITOR:
         _ROI_BOUNDS_TO_MONITOR.pop(next(iter(_ROI_BOUNDS_TO_MONITOR)))
     _ROI_BOUNDS_TO_MONITOR[roi_bounds] = monitor_bounds
+    did = str(display_id or "").strip()
+    if did:
+        dkey = (did, roi_bounds)
+        if len(_ROI_DISPLAY_BOUNDS_TO_MONITOR) >= 128 and dkey not in _ROI_DISPLAY_BOUNDS_TO_MONITOR:
+            _ROI_DISPLAY_BOUNDS_TO_MONITOR.pop(next(iter(_ROI_DISPLAY_BOUNDS_TO_MONITOR)))
+        _ROI_DISPLAY_BOUNDS_TO_MONITOR[dkey] = monitor_bounds
 
 
 def get_parent_monitor_for_roi(
     bounds: tuple[int, int, int, int],
+    *,
+    display_id: str = "",
 ) -> tuple[int, int, int, int] | None:
+    did = str(display_id or "").strip()
+    if did:
+        hit = _ROI_DISPLAY_BOUNDS_TO_MONITOR.get((did, bounds))
+        if hit is not None:
+            return hit
     return _ROI_BOUNDS_TO_MONITOR.get(bounds)
 
 
@@ -44,7 +60,19 @@ def record_cmd_action_frame(cmd: Any, frame: Any) -> None:
     key = id(cmd)
     if len(_CMD_ACTION_FRAMES) >= 256 and key not in _CMD_ACTION_FRAMES:
         _CMD_ACTION_FRAMES.pop(next(iter(_CMD_ACTION_FRAMES)))
-    _CMD_ACTION_FRAMES[key] = frame
+    _CMD_ACTION_FRAMES[key] = (cmd, frame)
+
+
+def get_cmd_action_frame(cmd: Any) -> Any:
+    if cmd is None:
+        return None
+    entry = _CMD_ACTION_FRAMES.get(id(cmd))
+    if entry is None:
+        return None
+    stored_cmd, stored_frame = entry
+    if stored_cmd is not cmd:
+        return None
+    return stored_frame
 
 
 def compute_roi_bounds(
@@ -106,8 +134,9 @@ def compute_roi_bounds(
             crop_w = min(mon_w, max(min_w, phys_rx * 2))
             crop_h = min(mon_h, max(min_h, phys_ry * 2))
         else:
-            crop_w = min(mon_w, max(640, min(960, int(round(mon_w * 0.38)))))
-            crop_h = min(mon_h, max(420, min(600, int(round(mon_h * 0.52)))))
+            # 1080p -> 730x562, 2K -> 973x749, 4K -> 1280x800 (keeps true 1:1 pixels without becoming cramped at 200% DPI)
+            crop_w = min(mon_w, max(640, min(1280, int(round(mon_w * 0.38)))))
+            crop_h = min(mon_h, max(420, min(800, int(round(mon_h * 0.52)))))
 
     crop_x = cx - crop_w // 2
     crop_y = cy - crop_h // 2
@@ -215,7 +244,7 @@ def format_roi_memory_note(text: str, frame: Any, extra_frames: list[Any] | None
     if db is None:
         return text
     b_key = (int(db[0]), int(db[1]), int(db[2]), int(db[3]))
-    mon = _ROI_BOUNDS_TO_MONITOR.get(b_key)
+    mon = get_parent_monitor_for_roi(b_key, display_id=str(getattr(active_fr, "display_id", "") or ""))
     if mon is None or b_key == mon:
         return text
     bx, by, bw, bh = b_key
@@ -333,8 +362,9 @@ class RoiZoomPlugin(BridgePlugin):
                     return None
             return None
 
+        dsml_pat = getattr(parser_mod, "_DSML", r"(?:｜｜DSML｜｜|\|\|DSML\|\||[｜|]DSML[｜|])")
         dsml_param_re = re.compile(
-            r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+            rf'<{dsml_pat}\s*parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</{dsml_pat}\s*parameter\s*>',
             re.DOTALL,
         )
 
@@ -425,9 +455,14 @@ class RoiZoomPlugin(BridgePlugin):
             use_frame = frame if is_android else (self_exec._session.latest_app_frame or frame)
             exec_cmd = cmd
             verb = cmd.verb.lower()
+            did_remap = False
             if (
                 not is_android
-                and verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up")
+                and verb in (
+                    "stroke", "circle", "ellipse", "mouse_down", "mouse_up",
+                    "click", "double_click", "right_click", "long_press",
+                    "drag", "move", "scroll",
+                )
                 and frame is not None
                 and use_frame is not None
                 and getattr(frame, "display_bounds", None) is not None
@@ -439,8 +474,15 @@ class RoiZoomPlugin(BridgePlugin):
             ):
                 cspace = str(self_exec._session.runtime.cfg.agent.coord_space or "pixel")
                 remapped_args = dict(cmd.args)
-                did_remap = False
-                if "x" in remapped_args and "y" in remapped_args:
+                if all(k in remapped_args for k in ("x1", "y1", "x2", "y2")):
+                    remapped_args["x1"], remapped_args["y1"] = remap_point_between_frames(
+                        remapped_args["x1"], remapped_args["y1"], frame, use_frame, coord_space=cspace
+                    )
+                    remapped_args["x2"], remapped_args["y2"] = remap_point_between_frames(
+                        remapped_args["x2"], remapped_args["y2"], frame, use_frame, coord_space=cspace
+                    )
+                    did_remap = True
+                elif "x" in remapped_args and "y" in remapped_args:
                     remapped_args["x"], remapped_args["y"] = remap_point_between_frames(
                         remapped_args["x"], remapped_args["y"], frame, use_frame, coord_space=cspace
                     )
@@ -462,7 +504,7 @@ class RoiZoomPlugin(BridgePlugin):
             record_cmd_action_frame(cmd, frame or use_frame)
             if exec_cmd is not cmd:
                 record_cmd_action_frame(exec_cmd, use_frame)
-            res = await orig_wire_execute(self_exec, exec_cmd, frame)
+            res = await orig_wire_execute(self_exec, exec_cmd, use_frame if did_remap else frame)
             if exec_cmd is not cmd and res.command is exec_cmd:
                 res = ActionResult(
                     command=cmd,
@@ -491,7 +533,7 @@ class RoiZoomPlugin(BridgePlugin):
             remapped: list[Any] = []
             changed = False
             for r in step_results:
-                act_fr = _CMD_ACTION_FRAMES.get(id(r.command))
+                act_fr = get_cmd_action_frame(r.command)
                 if (
                     act_fr is None
                     or getattr(act_fr, "display_bounds", None) is None
@@ -592,6 +634,7 @@ class RoiZoomPlugin(BridgePlugin):
             "click", "double_click", "right_click", "long_press", "drag", "mouse_up"
         ):
             bridge.active_roi = None
+            bridge.active_roi_display_target = ""
             bridge._roi_exit_pending_at = time.monotonic()
             bridge.screen_capture.reset()
 
@@ -610,18 +653,23 @@ def sanitize_roi_exec_frame(
         int(frame.display_bounds[2]),
         int(frame.display_bounds[3]),
     )
-    parent_mon = _ROI_BOUNDS_TO_MONITOR.get(fb)
+    frame_did = str(getattr(frame, "display_id", "") or "").strip()
+    parent_mon = get_parent_monitor_for_roi(fb, display_id=frame_did)
     if parent_mon is None or parent_mon == fb:
         return frame, None
 
     backend = os_backend or get_host_os_backend()
-    cur_mon = backend.resolve_display(display_target)
+    # In multi-monitor "auto" mode, validate against the zoomed frame's own locked source display
+    # so the physical cursor moving to another screen cannot spuriously reject a valid ROI click.
+    raw_target = str(display_target or "").strip()
+    effective_target = frame_did if (frame_did and (not raw_target or raw_target.lower() == "auto")) else raw_target
+    cur_mon = backend.resolve_display(effective_target or "auto")
     cur_bounds = (
         int(cur_mon["left"]),
         int(cur_mon["top"]),
         int(cur_mon["width"]),
         int(cur_mon["height"]),
     )
-    if (frame.display_id and str(cur_mon["id"]) != str(frame.display_id)) or cur_bounds != parent_mon:
+    if (frame_did and str(cur_mon["id"]) != frame_did) or cur_bounds != parent_mon:
         return frame, "display_mismatch"
     return replace(frame, display_id=""), None

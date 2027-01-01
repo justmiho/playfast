@@ -567,6 +567,62 @@ bool ipc_disconnect_client(const std::wstring &pipe_name, uint32_t timeout_ms, s
     return false;
 }
 
+bool ipc_prepare_enrollment(const std::wstring &pipe_name, std::string_view username, uint64_t timestamp_ms,
+                            ServiceEnrollmentPrep &out, uint32_t timeout_ms, std::string &error)
+{
+    out = {};
+    const std::string req =
+        "PREPARE_ENROLL username=" + escape_ipc_value(username) + " ts_ms=" + std::to_string(timestamp_ms);
+    std::string resp;
+    if (!send_pipe_request(pipe_name, req, resp, timeout_ms, error)) {
+        return false;
+    }
+    if (resp.rfind("ERR", 0) == 0) {
+        const size_t rpos = resp.find("reason=");
+        error = (rpos != std::string::npos) ? unescape_ipc_value(std::string_view(resp).substr(rpos + 7)) : resp;
+        return false;
+    }
+    if (resp.rfind("OK ", 0) != 0) {
+        error = "malformed PREPARE_ENROLL response";
+        return false;
+    }
+    size_t pos = 3;
+    while (pos < resp.size()) {
+        while (pos < resp.size() && resp[pos] == ' ') {
+            ++pos;
+        }
+        size_t end = resp.find(' ', pos);
+        if (end == std::string::npos) {
+            end = resp.size();
+        }
+        const std::string_view tok(resp.data() + pos, end - pos);
+        pos = end;
+        const size_t eq = tok.find('=');
+        if (eq == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view k = tok.substr(0, eq);
+        const std::string v = unescape_ipc_value(tok.substr(eq + 1));
+        if (k == "device_id") {
+            out.device_id = v;
+        } else if (k == "cert_fp") {
+            out.cert_fingerprint = v;
+        } else if (k == "owner_secret") {
+            out.owner_secret = v;
+        } else if (k == "pubkey_hex") {
+            out.pubkey_p256_hex = v;
+        } else if (k == "sig_hex") {
+            out.enrollment_sig_hex = v;
+        }
+    }
+    if (out.device_id.empty() || out.cert_fingerprint.empty() || out.owner_secret.empty()
+        || out.pubkey_p256_hex.empty() || out.enrollment_sig_hex.empty()) {
+        error = "incomplete PREPARE_ENROLL fields";
+        return false;
+    }
+    return true;
+}
+
 ServicePipeServer::~ServicePipeServer()
 {
     stop();

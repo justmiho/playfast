@@ -29,6 +29,12 @@ static_assert(pf::client::kSessionErrInvalidArgument == PF_ERR_INVALID_ARGUMENT
                   && pf::client::kSessionErrAuth == PF_ERR_AUTH
                   && pf::client::kSessionErrBusy == PF_ERR_BUSY,
               "client_common session error codes must match playfast/core.h");
+static_assert(pf::client::kInputBlockNone == PF_INPUT_BLOCK_NONE
+                  && pf::client::kInputBlockLocalUser == PF_INPUT_BLOCK_LOCAL_USER
+                  && pf::client::kInputBlockViewOnly == PF_INPUT_BLOCK_VIEW_ONLY
+                  && pf::client::kInputBlockElevated == PF_INPUT_BLOCK_ELEVATED
+                  && pf::client::kInputBlockDesktopInaccessible == PF_INPUT_BLOCK_DESKTOP_INACCESSIBLE,
+              "client_common input block reason codes must match playfast/core.h");
 
 #if defined(PF_HAS_WIN_SERVICE)
 #  include "service_ipc.h"
@@ -43,6 +49,7 @@ static_assert(pf::client::kSessionErrInvalidArgument == PF_ERR_INVALID_ARGUMENT
 #include <QDesktopServices>
 #include <QDir>
 #include <QEvent>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHash>
@@ -53,6 +60,8 @@ static_assert(pf::client::kSessionErrInvalidArgument == PF_ERR_INVALID_ARGUMENT
 #include <QMetaObject>
 #include <QPlatformSurfaceEvent>
 #include <QPointer>
+#include <QSet>
+#include <QTimeZone>
 #include <QProcess>
 #include <QRandomGenerator>
 #include <QRegularExpression>
@@ -370,21 +379,29 @@ public:
 
     void setExcluded(bool excluded)
     {
+        const HWND cur = currentHwnd();
+        if (m_applied && m_excluded == excluded && cur != nullptr && m_appliedHwnd == cur) {
+            enforceTopmostIfRequested(cur);
+            return;
+        }
         m_excluded = excluded;
         apply();
     }
 
-    void apply() const
+    void apply()
     {
-        if (!m_window) {
+        const HWND hwnd = currentHwnd();
+        if (hwnd == nullptr) {
             return;
         }
-        const auto wid = m_window->winId();
-        if (wid == 0) {
-            return;
+        if (!m_applied || m_excluded != m_appliedExcluded || hwnd != m_appliedHwnd) {
+            if (SetWindowDisplayAffinity(hwnd, m_excluded ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE) != FALSE) {
+                m_applied = true;
+                m_appliedExcluded = m_excluded;
+                m_appliedHwnd = hwnd;
+            }
         }
-        SetWindowDisplayAffinity(reinterpret_cast<HWND>(wid),
-                                 m_excluded ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+        enforceTopmostIfRequested(hwnd);
     }
 
 protected:
@@ -404,9 +421,89 @@ protected:
     }
 
 private:
+    HWND currentHwnd() const
+    {
+        if (!m_window) {
+            return nullptr;
+        }
+        const auto wid = m_window->winId();
+        return wid != 0 ? reinterpret_cast<HWND>(wid) : nullptr;
+    }
+
+    void enforceTopmostIfRequested(HWND hwnd) const
+    {
+        if (hwnd != nullptr && m_window && m_window->isVisible()
+            && (m_window->flags() & Qt::WindowStaysOnTopHint)) {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+
     QPointer<QWindow> m_window;
     bool m_excluded = false;
+    bool m_applied = false;
+    bool m_appliedExcluded = false;
+    HWND m_appliedHwnd = nullptr;
 };
+
+bool isAgentCompanionQWindow(const QWindow *w)
+{
+    for (const QWindow *cur = w; cur != nullptr; cur = cur->transientParent()) {
+        const QString name = cur->objectName();
+        if (name == QStringLiteral("agentFloatingWindow")
+            || name == QStringLiteral("agentCaptionWindow")
+            || name == QStringLiteral("agentOverlayWindow")
+            || name == QStringLiteral("agentHistoryWindow")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isQWindowOwnedByMain(const QWindow *w, const QWindow *mainWin)
+{
+    if (w == nullptr || mainWin == nullptr) {
+        return false;
+    }
+    for (const QWindow *cur = w; cur != nullptr; cur = cur->transientParent()) {
+        if (cur == mainWin) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isDesktopShellHwnd(HWND hwnd)
+{
+    if (hwnd == nullptr) {
+        return true;
+    }
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) <= 0) {
+        return false;
+    }
+    return std::wcscmp(cls, L"Shell_TrayWnd") == 0
+        || std::wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0
+        || std::wcscmp(cls, L"Progman") == 0
+        || std::wcscmp(cls, L"WorkerW") == 0;
+}
+
+QByteArray percentEncodePathToken(const QByteArray &utf8)
+{
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    QByteArray out;
+    out.reserve(utf8.size() + 16);
+    for (unsigned char c : utf8) {
+        if (c > 0x20u && c < 0x7Fu && c != '%') {
+            out.append(static_cast<char>(c));
+        } else {
+            out.append('%');
+            out.append(kHex[c >> 4]);
+            out.append(kHex[c & 0x0Fu]);
+        }
+    }
+    return out;
+}
 
 bool isWin32HwndOwnedByPlayfast(HWND hwnd)
 {
@@ -489,12 +586,27 @@ SessionLauncher::SessionLauncher(QObject *parent)
         emit localAgentOverlayRectChanged();
     });
     connect(m_localAgent, &AgentController::settingsChanged, this, &SessionLauncher::localAgentOverlayRectChanged);
+    connect(m_agent, &AgentController::stateChanged, this, [this]() {
+        emit activeAgentChanged();
+    });
     connect(this, &SessionLauncher::hostStatusChanged, this, [this]() {
         const bool inboundConnected = (m_hostState == QStringLiteral("connected"));
         if (inboundConnected != m_lastHostInboundConnected) {
             syncUnifiedAgentState();
         }
     });
+    m_remoteTransferToastTimer = new QTimer(this);
+    m_remoteTransferToastTimer->setSingleShot(true);
+    m_remoteTransferToastTimer->setInterval(4000);
+    connect(m_remoteTransferToastTimer, &QTimer::timeout, this, [this]() {
+        if (!m_remoteTransferActive && !m_remoteTransferStatusText.isEmpty()) {
+            m_remoteTransferStatusText.clear();
+            emit remoteTransferChanged();
+        }
+    });
+    m_foregroundPollTimer = new QTimer(this);
+    m_foregroundPollTimer->setInterval(100);
+    connect(m_foregroundPollTimer, &QTimer::timeout, this, &SessionLauncher::pollDesktopFocusAndTopmost);
     m_remoteUnlockTimeoutTimer = new QTimer(this);
     m_remoteUnlockTimeoutTimer->setSingleShot(true);
     m_remoteUnlockTimeoutTimer->setInterval(12000);
@@ -511,9 +623,9 @@ SessionLauncher::SessionLauncher(QObject *parent)
     {
         QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
         m_history.load(settings);
-        if (!ServerSettings::load(settings, m_serverAddress, m_serverKey)) {
+        if (!ServerSettings::loadAccount(settings, m_account)) {
             QTimer::singleShot(0, this, [this] {
-                emit identityError(tr("中转服务配置无效或密钥无法解密，请重新设置"));
+                emit identityError(tr("服务器登录会话已损坏或无法解密，请重新登录服务器账号"));
             });
         }
         m_themeMode = normalizeThemeMode(settings.value(QStringLiteral("ui/themeMode")).toString());
@@ -562,6 +674,78 @@ SessionLauncher::SessionLauncher(QObject *parent)
     reloadIdentity();
     refreshLocalAddresses();
 
+    m_relayTimeoutTimer = new QTimer(this);
+    m_relayTimeoutTimer->setSingleShot(true);
+    m_relayTimeoutTimer->setInterval(pf::client::kRelayUnavailableTimeoutMs);
+    connect(m_relayTimeoutTimer, &QTimer::timeout, this, [this] {
+        if (!m_relayTimedOut && hasServerConfig() && !m_signalingOnline) {
+            m_relayTimedOut = true;
+            emit relayStatusChanged();
+        }
+    });
+    m_remoteSessionNoticeTimer = new QTimer(this);
+    m_remoteSessionNoticeTimer->setSingleShot(true);
+    connect(m_remoteSessionNoticeTimer, &QTimer::timeout, this, &SessionLauncher::clearRemoteSessionNotice);
+    m_remoteNetworkNoticeTimer = new QTimer(this);
+    m_remoteNetworkNoticeTimer->setSingleShot(true);
+    connect(m_remoteNetworkNoticeTimer, &QTimer::timeout, this, [this] {
+        if (!m_remoteNetworkNotice.isEmpty()) {
+            m_remoteNetworkNotice.clear();
+            emit remoteNetworkNoticeChanged();
+        }
+    });
+    connect(this, &SessionLauncher::recentDevicesChanged, this, &SessionLauncher::filteredDevicesChanged);
+    connect(this, &SessionLauncher::deviceSearchQueryChanged, this, &SessionLauncher::filteredDevicesChanged);
+    connect(this, &SessionLauncher::hostStatusChanged, this, &SessionLauncher::syncRelayTimeoutWatchdog);
+    connect(this, &SessionLauncher::serverConfigChanged, this, [this] {
+        if (m_relayTimedOut) {
+            m_relayTimedOut = false;
+        }
+        syncRelayTimeoutWatchdog();
+    });
+    syncRelayTimeoutWatchdog();
+
+#if defined(_WIN32)
+    struct IpNotifyContext {
+        SessionLauncher *self = nullptr;
+        std::shared_ptr<std::atomic<bool>> alive;
+        std::shared_ptr<std::mutex> postMutex;
+    };
+    auto *ipCtx = new IpNotifyContext{this, m_alive, m_postMutex};
+    HANDLE notifyHandle = nullptr;
+    const auto ipCallback = [](PVOID callerContext, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) {
+        auto *ctx = static_cast<IpNotifyContext *>(callerContext);
+        if (!ctx || !ctx->postMutex || !ctx->alive) {
+            return;
+        }
+        const std::lock_guard<std::mutex> lock(*ctx->postMutex);
+        if (!ctx->alive->load(std::memory_order_acquire) || ctx->self == nullptr) {
+            return;
+        }
+        SessionLauncher *self = ctx->self;
+        QMetaObject::invokeMethod(
+            self,
+            [self] {
+                const qint64 now = QDateTime::currentMSecsSinceEpoch();
+                if (now - self->m_lastIpChangeNotifyMs < 1500) {
+                    return;
+                }
+                self->m_lastIpChangeNotifyMs = now;
+                self->refreshLocalAddresses();
+                if (self->m_hasActiveSession && self->m_remoteSessionConnected) {
+                    self->showRemoteNetworkNotice(tr("网络已切换，正在保持加密会话…"), 3500);
+                }
+            },
+            Qt::QueuedConnection);
+    };
+    if (NotifyIpInterfaceChange(AF_UNSPEC, ipCallback, ipCtx, FALSE, &notifyHandle) == NO_ERROR) {
+        m_ipChangeHandle = notifyHandle;
+        connect(this, &QObject::destroyed, this, [ipCtx] { delete ipCtx; });
+    } else {
+        delete ipCtx;
+    }
+#endif
+
     // 等 QML 引擎完成属性绑定后再初始化被控端（若 SYSTEM 服务在线则直接对接，否则启动用户态 host）。
     QTimer::singleShot(0, this, [this] {
 #if defined(PF_HAS_WIN_SERVICE)
@@ -597,20 +781,6 @@ SessionLauncher::SessionLauncher(QObject *parent)
             m_hostPort = snap.port != 0 ? snap.port : PF_DEFAULT_PORT;
             m_hostDesktopName = QString::fromUtf8(snap.desktop_name.c_str());
             m_signalingOnline = snap.signaling_online;
-            if (!m_serverAddress.isEmpty() && !snap.signaling_online) {
-                // 同步本地保存的中转服务器配置到 SYSTEM 服务（若服务尚未配置或不一致）
-                pf::svc::ServiceStatusSnapshot updated{};
-                std::string sync_err;
-                const QByteArray addrUtf8 = m_serverAddress.toUtf8();
-                const QByteArray keyUtf8 = m_serverKey.toUtf8();
-                if (pf::svc::ipc_set_server(pf::svc::kServicePipeNameW,
-                                            std::string_view(addrUtf8.constData(), static_cast<size_t>(addrUtf8.size())),
-                                            std::string_view(keyUtf8.constData(), static_cast<size_t>(keyUtf8.size())),
-                                            updated, 2000, sync_err)) {
-                    snap = updated;
-                    m_signalingOnline = snap.signaling_online;
-                }
-            }
             if (!snap.device_id.empty()) {
                 m_localDeviceId = QString::fromUtf8(snap.device_id.c_str());
                 m_localAccessCode = QString::fromUtf8(snap.access_code.c_str());
@@ -661,11 +831,21 @@ SessionLauncher::SessionLauncher(QObject *parent)
             m_localAgentBridge->setPreferServicePipe(m_serviceManaged);
         }
         syncUnifiedAgentState();
+        if (m_account.isLoggedIn()) {
+            startAccountWatchLoop(true);
+        }
     });
 }
 
 SessionLauncher::~SessionLauncher()
 {
+    stopAccountWatchLoop();
+#if defined(_WIN32)
+    if (m_ipChangeHandle != nullptr) {
+        CancelMibChangeNotify2(static_cast<HANDLE>(m_ipChangeHandle));
+        m_ipChangeHandle = nullptr;
+    }
+#endif
     if (m_localAgentBridge != nullptr) {
         m_localAgentBridge->stop();
     }
@@ -754,7 +934,14 @@ void SessionLauncher::setRemoteViewportVisible(bool visible)
         return;
     }
     m_remoteViewportVisible = visible;
+    if (!visible) {
+        m_remoteContextFocused = false;
+    } else {
+        m_remoteContextFocused = (m_hostWindow == nullptr || m_hostWindow->isActive());
+        pollDesktopFocusAndTopmost();
+    }
     syncEmbeddedVisibility();
+    syncUnifiedAgentState();
     emit remoteSessionChanged();
 }
 
@@ -995,6 +1182,14 @@ QString SessionLauncher::remoteUnlockKind() const
 bool SessionLauncher::saveDeviceUnlockCredential(const QString &deviceId, const QString &plainSecret,
                                                  const QString &unlockKind, bool autoUnlock)
 {
+    for (const auto &ad : m_accountDevices) {
+        if (QString::fromStdString(ad.device_id) == deviceId) {
+            m_history.ensureAccountDeviceShell(deviceId, QString::fromStdString(ad.host_name),
+                                               QString::fromStdString(ad.os_platform),
+                                               QString::fromStdString(ad.cert_fp_hex));
+            break;
+        }
+    }
     if (!m_history.setUnlockCredential(deviceId, plainSecret, unlockKind, autoUnlock)) {
         return false;
     }
@@ -1180,6 +1375,54 @@ void SessionLauncher::toggleRemoteSystemKeysGrab()
     setRemoteSystemKeysGrabbed(!m_remoteSystemKeysGrabbed);
 }
 
+void SessionLauncher::setRemotePrivacyScreen(bool enabled)
+{
+    if (!m_hasActiveSession || !m_remotePrivacySupported) {
+        return;
+    }
+    if (m_remotePrivacyEnabled != enabled) {
+        m_remotePrivacyEnabled = enabled;
+        emit remoteSessionChanged();
+    }
+    sendEmbeddedCommand(enabled ? QByteArrayLiteral("SET_PRIVACY 1\n") : QByteArrayLiteral("SET_PRIVACY 0\n"));
+}
+
+void SessionLauncher::toggleRemotePrivacyScreen()
+{
+    setRemotePrivacyScreen(!m_remotePrivacyEnabled);
+}
+
+void SessionLauncher::sendRemoteDroppedUrls(const QList<QUrl> &urls)
+{
+    if (!m_hasActiveSession || urls.isEmpty()) {
+        return;
+    }
+#if defined(_WIN32)
+    QByteArray cmd("DROP_FILES");
+    int count = 0;
+    for (const QUrl &u : urls) {
+        if (!u.isLocalFile()) {
+            continue;
+        }
+        const QString localPath = QDir::toNativeSeparators(u.toLocalFile());
+        if (localPath.isEmpty()) {
+            continue;
+        }
+        cmd.append(' ');
+        cmd.append(percentEncodePathToken(localPath.toUtf8()));
+        if (++count >= 512) {
+            break;
+        }
+    }
+    if (count > 0) {
+        cmd.append('\n');
+        sendEmbeddedCommand(cmd);
+    }
+#else
+    Q_UNUSED(urls);
+#endif
+}
+
 void SessionLauncher::toggleRemoteRelativeMouse()
 {
     if (!m_hasActiveSession) {
@@ -1190,7 +1433,327 @@ void SessionLauncher::toggleRemoteRelativeMouse()
 
 bool SessionLauncher::hasServerConfig() const
 {
-    return !m_serverAddress.isEmpty() || ServerSettings::hasBuiltin();
+    return m_account.isLoggedIn();
+}
+
+QString SessionLauncher::serverAddress() const
+{
+    if (!m_account.httpsAddress.isEmpty()) {
+        return m_account.httpsAddress;
+    }
+    return ServerSettings::builtinAddress();
+}
+
+int SessionLauncher::accountOnlineDeviceCount() const
+{
+    int n = 0;
+    const std::string selfId = m_localDeviceId.toStdString();
+    for (const auto &d : m_accountDevices) {
+        if (d.device_id != selfId && d.online) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+int SessionLauncher::accountTotalDeviceCount() const
+{
+    int n = 0;
+    const std::string selfId = m_localDeviceId.toStdString();
+    for (const auto &d : m_accountDevices) {
+        if (d.device_id != selfId) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+QVariantList SessionLauncher::recentDevices() const
+{
+    QVariantList merged;
+    QSet<QString> seenAccountIds;
+    const std::string selfId = m_localDeviceId.toStdString();
+
+    for (const auto &ad : m_accountDevices) {
+        if (ad.device_id == selfId) {
+            continue;
+        }
+        const QString devId = QString::fromStdString(ad.device_id);
+        seenAccountIds.insert(devId);
+
+        QVariantMap item;
+        item.insert(QStringLiteral("deviceId"), devId);
+        item.insert(QStringLiteral("hostName"),
+                    ad.host_name.empty() ? tr("远程设备") : QString::fromStdString(ad.host_name));
+        item.insert(QStringLiteral("platform"),
+                    DeviceHistory::normalizePlatform(QString::fromStdString(ad.os_platform)));
+        item.insert(QStringLiteral("lastConnected"),
+                    ad.last_seen_epoch_sec > 0
+                        ? QDateTime::fromSecsSinceEpoch(static_cast<qint64>(ad.last_seen_epoch_sec), QTimeZone::UTC)
+                              .toLocalTime()
+                        : QDateTime::currentDateTime());
+        item.insert(QStringLiteral("sameAccount"), true);
+        item.insert(QStringLiteral("online"), ad.online);
+        item.insert(QStringLiteral("busy"), ad.busy);
+        item.insert(QStringLiteral("oneClickReady"), !ad.unsealed_owner_secret.empty());
+
+        if (const auto *hist = m_history.find(devId); hist != nullptr) {
+            item.insert(QStringLiteral("hasUnlockSecret"), hist->hasUnlockSecret());
+            item.insert(QStringLiteral("unlockKind"), hist->unlockKind);
+            item.insert(QStringLiteral("autoUnlock"), hist->autoUnlock);
+        } else {
+            item.insert(QStringLiteral("hasUnlockSecret"), false);
+            item.insert(QStringLiteral("unlockKind"), QStringLiteral("password"));
+            item.insert(QStringLiteral("autoUnlock"), true);
+        }
+        merged.push_back(item);
+    }
+
+    const QVariantList histList = m_history.model();
+    for (const QVariant &v : histList) {
+        QVariantMap m = v.toMap();
+        const QString devId = m.value(QStringLiteral("deviceId")).toString();
+        if (seenAccountIds.contains(devId)) {
+            continue;
+        }
+        // 过滤仅用于暂存同账号解锁配置的空历史壳（未保存过 8 位配对码也无直连 IP）
+        if (const auto *hd = m_history.find(devId);
+            hd != nullptr && hd->pairingCode().isEmpty() && hd->lastDirectAddress.isEmpty()) {
+            continue;
+        }
+        m.insert(QStringLiteral("sameAccount"), false);
+        m.insert(QStringLiteral("online"), false);
+        m.insert(QStringLiteral("busy"), false);
+        merged.push_back(m);
+    }
+    return merged;
+}
+
+QString SessionLauncher::connectionStage() const
+{
+    return QString::fromStdString(
+        pf::client::compute_connection_stage(m_hasActiveSession, m_remoteSessionConnected, m_remoteFrameReady));
+}
+
+QString SessionLauncher::relayStatus() const
+{
+    return QString::fromStdString(
+        pf::client::compute_relay_status(hasServerConfig(), m_signalingOnline, m_relayTimedOut));
+}
+
+bool SessionLauncher::relayUnavailable() const
+{
+    return relayStatus() == QStringLiteral("unavailable");
+}
+
+void SessionLauncher::syncRelayTimeoutWatchdog()
+{
+    const bool configured = hasServerConfig();
+    const bool hostActive = (m_hostState == QStringLiteral("starting") || m_hostState == QStringLiteral("ready")
+                             || m_hostState == QStringLiteral("connected"));
+    if (!configured || m_signalingOnline || !hostActive) {
+        if (m_relayTimeoutTimer != nullptr) {
+            m_relayTimeoutTimer->stop();
+        }
+        m_relayTimedOut = false;
+    } else if (!m_relayTimedOut && m_relayTimeoutTimer != nullptr && !m_relayTimeoutTimer->isActive()) {
+        m_relayTimeoutTimer->start();
+    }
+    emit relayStatusChanged();
+}
+
+void SessionLauncher::setDeviceSearchQuery(const QString &query)
+{
+    if (m_deviceSearchQuery == query) {
+        return;
+    }
+    m_deviceSearchQuery = query;
+    emit deviceSearchQueryChanged();
+}
+
+bool SessionLauncher::deviceMatchesQuery(const QString &deviceId, const QString &hostName, const QString &query) const
+{
+    return pf::client::device_matches_query(deviceId.toStdString(), hostName.toStdString(), query.toStdString());
+}
+
+QVariantList SessionLauncher::filteredAccountDevices() const
+{
+    QVariantList out;
+    const QVariantList all = recentDevices();
+    for (const QVariant &v : all) {
+        const QVariantMap m = v.toMap();
+        if (!m.value(QStringLiteral("sameAccount")).toBool()) {
+            continue;
+        }
+        if (deviceMatchesQuery(m.value(QStringLiteral("deviceId")).toString(),
+                               m.value(QStringLiteral("hostName")).toString(), m_deviceSearchQuery)) {
+            out.push_back(m);
+        }
+    }
+    return out;
+}
+
+QVariantList SessionLauncher::filteredRecentDevices() const
+{
+    QVariantList out;
+    const QVariantList all = recentDevices();
+    for (const QVariant &v : all) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("sameAccount")).toBool()) {
+            continue;
+        }
+        if (deviceMatchesQuery(m.value(QStringLiteral("deviceId")).toString(),
+                               m.value(QStringLiteral("hostName")).toString(), m_deviceSearchQuery)) {
+            out.push_back(m);
+        }
+    }
+    return out;
+}
+
+void SessionLauncher::clearLastSessionError()
+{
+    if (m_lastSessionErrorDeviceId.isEmpty() && m_lastSessionErrorCategory.isEmpty()
+        && m_lastSessionErrorMessage.isEmpty()) {
+        return;
+    }
+    m_lastSessionErrorDeviceId.clear();
+    m_lastSessionErrorCategory.clear();
+    m_lastSessionErrorMessage.clear();
+    emit lastSessionErrorChanged();
+}
+
+void SessionLauncher::setLastSessionError(const QString &deviceId, const QString &category, const QString &message)
+{
+    m_lastSessionErrorDeviceId = deviceId;
+    m_lastSessionErrorCategory = category;
+    m_lastSessionErrorMessage = message;
+    emit lastSessionErrorChanged();
+}
+
+void SessionLauncher::dismissPairExpired()
+{
+    if (m_pairExpiredDeviceId.isEmpty()) {
+        return;
+    }
+    m_pairExpiredDeviceId.clear();
+    emit pairExpiredChanged();
+}
+
+void SessionLauncher::setPairExpiredDevice(const QString &deviceId)
+{
+    if (m_pairExpiredDeviceId == deviceId) {
+        return;
+    }
+    m_pairExpiredDeviceId = deviceId;
+    emit pairExpiredChanged();
+}
+
+void SessionLauncher::updateDevicePairingCodeAndReconnect(const QString &deviceId, const QString &newCode)
+{
+    const QString trimmedId = deviceId.trimmed();
+    const QString trimmedCode = newCode.trimmed().toUpper();
+    if (!DeviceHistory::validId(trimmedId) || !DeviceHistory::validCode(trimmedCode)) {
+        const QString msg = tr("请输入有效的八位配对码");
+        setLastSessionError(trimmedId, QStringLiteral("invalid_argument"), msg);
+        emit sessionError(trimmedId, msg);
+        return;
+    }
+    dismissPairExpired();
+    const auto *device = m_history.find(trimmedId);
+    const QString fp = device ? device->fingerprint : QString();
+    const auto route = m_history.resolveReconnectRoute(trimmedId, hasServerConfig());
+    if (route.kind == pf::client::ReconnectRouteKind::DirectIp) {
+        startSession(QString::fromStdString(route.target), trimmedCode, QString::fromStdString(route.cert_fingerprint));
+        return;
+    }
+    startSession(trimmedId, trimmedCode, fp);
+}
+
+void SessionLauncher::clearLastDisconnect()
+{
+    if (m_lastDisconnectDeviceId.isEmpty() && m_lastDisconnectReason.isEmpty()) {
+        return;
+    }
+    m_lastDisconnectDeviceId.clear();
+    m_lastDisconnectReason.clear();
+    emit lastDisconnectChanged();
+}
+
+void SessionLauncher::setLastDisconnect(const QString &deviceId, const QString &reason)
+{
+    m_lastDisconnectDeviceId = deviceId;
+    m_lastDisconnectReason = reason;
+    emit lastDisconnectChanged();
+}
+
+void SessionLauncher::clearRemoteSessionNotice()
+{
+    if (m_remoteSessionNoticeTimer != nullptr) {
+        m_remoteSessionNoticeTimer->stop();
+    }
+    if (!m_remoteSessionNotice.isEmpty()) {
+        m_remoteSessionNotice.clear();
+        emit remoteSessionNoticeChanged();
+    }
+}
+
+void SessionLauncher::showRemoteSessionNotice(const QString &text, int ttlMs)
+{
+    m_remoteSessionNotice = text;
+    emit remoteSessionNoticeChanged();
+    if (m_remoteSessionNoticeTimer != nullptr) {
+        if (ttlMs > 0 && !text.isEmpty()) {
+            m_remoteSessionNoticeTimer->start(ttlMs);
+        } else {
+            m_remoteSessionNoticeTimer->stop();
+        }
+    }
+}
+
+void SessionLauncher::showRemoteNetworkNotice(const QString &text, int ttlMs)
+{
+    m_remoteNetworkNotice = text;
+    emit remoteNetworkNoticeChanged();
+    if (m_remoteNetworkNoticeTimer != nullptr) {
+        if (ttlMs > 0 && !text.isEmpty()) {
+            m_remoteNetworkNoticeTimer->start(ttlMs);
+        } else {
+            m_remoteNetworkNoticeTimer->stop();
+        }
+    }
+}
+
+void SessionLauncher::parseRemoteInputBlockedLine(const QByteArray &payload)
+{
+    bool blocked = false;
+    uint32_t reason = 0;
+    uint32_t remainingMs = 0;
+    const QList<QByteArray> parts = payload.trimmed().split(' ');
+    for (const QByteArray &token : parts) {
+        const qsizetype eq = token.indexOf('=');
+        if (eq <= 0) {
+            continue;
+        }
+        const QByteArray k = token.left(eq);
+        const QByteArray v = token.mid(eq + 1);
+        if (k == "blocked") {
+            blocked = (v.toInt() != 0);
+        } else if (k == "reason") {
+            reason = static_cast<uint32_t>(std::max(0, v.toInt()));
+        } else if (k == "remaining_ms") {
+            remainingMs = static_cast<uint32_t>(std::max(0, v.toInt()));
+        }
+    }
+    const QString text = QString::fromStdString(pf::client::format_input_block_message(blocked, reason, remainingMs));
+    if (m_remoteInputBlocked == blocked && m_remoteInputBlockReason == static_cast<int>(reason)
+        && m_remoteInputBlockRemainingMs == static_cast<int>(remainingMs) && m_remoteInputBlockText == text) {
+        return;
+    }
+    m_remoteInputBlocked = blocked;
+    m_remoteInputBlockReason = static_cast<int>(reason);
+    m_remoteInputBlockRemainingMs = static_cast<int>(remainingMs);
+    m_remoteInputBlockText = text;
+    emit remoteInputBlockChanged();
 }
 
 bool SessionLauncher::remoteCanForceRelay() const
@@ -1780,8 +2343,61 @@ void SessionLauncher::parseRemoteToolbarLine(const QByteArray &payload)
             sessionControlsChanged = true;
         }
     }
+    if (kv.contains(QStringLiteral("priv_sup"))) {
+        const bool privSup = kv.value(QStringLiteral("priv_sup")) == QStringLiteral("1");
+        if (privSup != m_remotePrivacySupported) {
+            m_remotePrivacySupported = privSup;
+            sessionControlsChanged = true;
+        }
+    }
+    if (kv.contains(QStringLiteral("priv_on"))) {
+        const bool privOn = m_remotePrivacySupported && (kv.value(QStringLiteral("priv_on")) == QStringLiteral("1"));
+        if (privOn != m_remotePrivacyEnabled) {
+            m_remotePrivacyEnabled = privOn;
+            sessionControlsChanged = true;
+        }
+    }
     if (sessionControlsChanged) {
         emit remoteSessionChanged();
+    }
+
+    if (kv.contains(QStringLiteral("xfer_act"))) {
+        const bool xferAct = kv.value(QStringLiteral("xfer_act")) == QStringLiteral("1");
+        const int xferPct = std::clamp(kv.value(QStringLiteral("xfer_pct")).toInt(), 0, 1000);
+        const int xferDone = std::max(0, kv.value(QStringLiteral("xfer_done")).toInt());
+        const int xferTot = std::max(0, kv.value(QStringLiteral("xfer_tot")).toInt());
+        const uint xferSeq = kv.value(QStringLiteral("xfer_seq")).toUInt();
+        bool transferChanged = false;
+        if (xferAct != m_remoteTransferActive || xferPct != m_remoteTransferProgressPermille
+            || xferDone != m_remoteTransferFilesDone || xferTot != m_remoteTransferFilesTotal) {
+            m_remoteTransferActive = xferAct;
+            m_remoteTransferProgressPermille = xferPct;
+            m_remoteTransferFilesDone = xferDone;
+            m_remoteTransferFilesTotal = xferTot;
+            transferChanged = true;
+        }
+        if (xferAct) {
+            if (m_remoteTransferToastTimer != nullptr) {
+                m_remoteTransferToastTimer->stop();
+            }
+            const QString nextText = xferTot > 1
+                ? tr("正在传文件 %1/%2 (%3%)").arg(xferDone).arg(xferTot).arg(xferPct / 10)
+                : tr("正在传文件 %1%").arg(xferPct / 10);
+            if (nextText != m_remoteTransferStatusText) {
+                m_remoteTransferStatusText = nextText;
+                transferChanged = true;
+            }
+        } else if (xferSeq != 0 && xferSeq != m_lastRemoteTransferSeq) {
+            m_lastRemoteTransferSeq = xferSeq;
+            m_remoteTransferStatusText = tr("已传至远端 Downloads\\Playfast（可 Ctrl+V）");
+            transferChanged = true;
+            if (m_remoteTransferToastTimer != nullptr) {
+                m_remoteTransferToastTimer->start();
+            }
+        }
+        if (transferChanged) {
+            emit remoteTransferChanged();
+        }
     }
 }
 
@@ -1828,9 +2444,26 @@ QObject *SessionLauncher::agent() const
     return agentInRemoteMode() ? static_cast<QObject *>(m_agent) : static_cast<QObject *>(m_localAgent);
 }
 
+bool SessionLauncher::agentSuppressedByRemoteControl() const
+{
+    return m_hostState == QStringLiteral("connected");
+}
+
+bool SessionLauncher::agentBarShouldShow() const
+{
+    if (!agentSupported() || !m_agentBarEnabled || agentSuppressedByRemoteControl()) {
+        return false;
+    }
+    if (agentInRemoteMode()) {
+        return m_agent != nullptr && m_agent->hostAvailable();
+    }
+    return true;
+}
+
 bool SessionLauncher::agentInRemoteMode() const
 {
-    return m_hasActiveSession && !m_windowHiddenInTray && !m_windowMinimized;
+    return m_hasActiveSession && m_remoteViewportVisible && !m_windowHiddenInTray && !m_windowMinimized
+        && m_remoteContextFocused;
 }
 
 QString SessionLauncher::activeAgentTargetLabel() const
@@ -1879,6 +2512,10 @@ QRect SessionLauncher::localAgentOverlayRect() const
 
 void SessionLauncher::setAgentBarEnabled(bool enabled)
 {
+    if (enabled && agentSuppressedByRemoteControl()) {
+        emit activeAgentChanged();
+        return;
+    }
     if (m_agentBarEnabled == enabled) {
         return;
     }
@@ -1895,7 +2532,7 @@ void SessionLauncher::setAgentBarEnabled(bool enabled)
 
 void SessionLauncher::toggleAgentBar()
 {
-    if (!agentSupported()) {
+    if (!agentSupported() || agentSuppressedByRemoteControl()) {
         return;
     }
     setAgentBarEnabled(!m_agentBarEnabled);
@@ -1907,6 +2544,9 @@ void SessionLauncher::setWindowMinimized(bool minimized)
         return;
     }
     m_windowMinimized = minimized;
+    if (minimized) {
+        m_remoteContextFocused = false;
+    }
     syncUnifiedAgentState();
 }
 
@@ -1934,8 +2574,12 @@ void SessionLauncher::rememberPreviousForegroundWindow()
 {
 #if defined(_WIN32)
     HWND fg = GetForegroundWindow();
-    if (fg != nullptr && !isWin32HwndOwnedByPlayfast(fg)) {
-        m_prevExternalForegroundHwnd = reinterpret_cast<quintptr>(fg);
+    HWND root = (fg != nullptr) ? GetAncestor(fg, GA_ROOT) : nullptr;
+    if (root == nullptr) {
+        root = fg;
+    }
+    if (root != nullptr && !isWin32HwndOwnedByPlayfast(root) && !isDesktopShellHwnd(root)) {
+        m_prevExternalForegroundHwnd = reinterpret_cast<quintptr>(root);
     }
 #endif
 }
@@ -2024,6 +2668,114 @@ QPoint SessionLauncher::clampAgentBarPosition(int pillX, int pillY, int barWidth
     return QPoint(std::clamp(pillX, minX, maxX), std::clamp(pillY, minY, maxY));
 }
 
+QString SessionLauncher::localPlaybookFilePath() const
+{
+    QString base = qEnvironmentVariable("LOCALAPPDATA").trimmed();
+    if (base.isEmpty()) {
+        base = QDir::homePath() + QStringLiteral("/AppData/Local");
+    }
+    return QDir::toNativeSeparators(QDir(base).filePath(QStringLiteral("Playfast/agent_playbook.json")));
+}
+
+bool SessionLauncher::openLocalPlaybookFile() const
+{
+    const QString filePath = localPlaybookFilePath();
+    const QFileInfo fi(filePath);
+    QDir dir(fi.absolutePath());
+    if (!dir.exists() && !dir.mkpath(QStringLiteral("."))) {
+        return false;
+    }
+    if (!fi.exists()) {
+        QFile f(filePath);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write("{\n  \"schema\": 1,\n  \"updated_at\": 0,\n  \"entries\": []\n}\n");
+            f.close();
+        }
+    }
+#if defined(_WIN32)
+    const std::wstring wpath = filePath.toStdWString();
+    const HINSTANCE res = ShellExecuteW(nullptr, L"open", wpath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(res) > 32) {
+        return true;
+    }
+    const std::wstring quotedArg = L"\"" + wpath + L"\"";
+    const HINSTANCE fb = ShellExecuteW(nullptr, L"open", L"notepad.exe", quotedArg.c_str(), nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(fb) > 32;
+#else
+    return QDesktopServices::openUrl(QUrl::fromLocalFile(filePath));
+#endif
+}
+
+void SessionLauncher::pollDesktopFocusAndTopmost()
+{
+#if defined(_WIN32)
+    if (!agentSupported()) {
+        return;
+    }
+    HWND fg = GetForegroundWindow();
+    const bool fgChanged = (fg != reinterpret_cast<HWND>(m_lastPolledForegroundHwnd));
+    m_lastPolledForegroundHwnd = reinterpret_cast<quintptr>(fg);
+    HWND rootFg = (fg != nullptr) ? GetAncestor(fg, GA_ROOT) : nullptr;
+    if (rootFg == nullptr) {
+        rootFg = fg;
+    }
+
+    const QWindowList topWindows = QGuiApplication::topLevelWindows();
+    bool fgIsAgentCompanion = false;
+    bool fgIsPlayfastMainOrOwned = false;
+    const HWND mainHwnd = (m_hostWindow != nullptr && m_hostWindow->winId() != 0)
+        ? reinterpret_cast<HWND>(m_hostWindow->winId())
+        : nullptr;
+    if (rootFg != nullptr && rootFg == mainHwnd) {
+        fgIsPlayfastMainOrOwned = true;
+    }
+
+    for (QWindow *w : topWindows) {
+        if (w == nullptr) {
+            continue;
+        }
+        const HWND wh = (w->winId() != 0) ? reinterpret_cast<HWND>(w->winId()) : nullptr;
+        if (isAgentCompanionQWindow(w)) {
+            if (wh != nullptr && (wh == rootFg || wh == fg)) {
+                fgIsAgentCompanion = true;
+            }
+            if (wh != nullptr && w->isVisible() && (w->flags() & Qt::WindowStaysOnTopHint)) {
+                const LONG_PTR exStyle = GetWindowLongPtrW(wh, GWL_EXSTYLE);
+                if (fgChanged || (exStyle & WS_EX_TOPMOST) == 0) {
+                    SetWindowPos(wh, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                }
+            }
+        } else if (wh != nullptr && wh == rootFg && isQWindowOwnedByMain(w, m_hostWindow)) {
+            fgIsPlayfastMainOrOwned = true;
+        }
+    }
+
+    if (rootFg != nullptr && !fgIsAgentCompanion && !fgIsPlayfastMainOrOwned && !isWin32HwndOwnedByPlayfast(rootFg)) {
+        if (IsWindowVisible(rootFg) && !IsIconic(rootFg) && !isDesktopShellHwnd(rootFg)) {
+            m_prevExternalForegroundHwnd = reinterpret_cast<quintptr>(rootFg);
+        }
+    }
+
+    bool nextRemoteFocused = m_remoteContextFocused;
+    if (!m_hasActiveSession || !m_remoteViewportVisible || m_windowHiddenInTray || m_windowMinimized) {
+        nextRemoteFocused = false;
+    } else if (fgIsAgentCompanion) {
+        // 点击悬浮条或历史窗输入指令时，锁定进入前的本机/远端目标上下文不跳变。
+        nextRemoteFocused = m_remoteContextFocused;
+    } else if (fgIsPlayfastMainOrOwned) {
+        nextRemoteFocused = true;
+    } else if (rootFg != nullptr) {
+        nextRemoteFocused = false;
+    }
+
+    if (nextRemoteFocused != m_remoteContextFocused) {
+        m_remoteContextFocused = nextRemoteFocused;
+        syncUnifiedAgentState();
+    }
+#endif
+}
+
 void SessionLauncher::syncMainWindowCaptureExclusion()
 {
 #if defined(_WIN32)
@@ -2057,6 +2809,15 @@ void SessionLauncher::syncUnifiedAgentState()
     m_lastAgentInRemoteMode = nextRemote;
     m_lastHostInboundConnected = inboundHostConnected;
 
+    if (m_foregroundPollTimer != nullptr) {
+        const bool needPoll = !inboundHostConnected && (m_agentBarEnabled || m_hasActiveSession);
+        if (needPoll && !m_foregroundPollTimer->isActive()) {
+            m_foregroundPollTimer->start();
+        } else if (!needPoll && m_foregroundPollTimer->isActive()) {
+            m_foregroundPollTimer->stop();
+        }
+    }
+
     auto stopLocalAgentAndBridge = [this]() {
         if (m_localAgent != nullptr) {
             if (m_localAgent->liveOn()) {
@@ -2068,6 +2829,7 @@ void SessionLauncher::syncUnifiedAgentState()
                 m_localAgent->onRemoteDisconnected();
                 m_localAgentConnected = false;
             }
+            m_localAgent->refreshLocalPlaybookCountFromDisk();
         }
         if (m_localAgentBridge != nullptr) {
             m_localAgentBridge->stop();
@@ -2096,13 +2858,18 @@ void SessionLauncher::syncUnifiedAgentState()
         }
     }
 
-    if (nextRemote) {
-        if (inboundHostConnected) {
-            // 环回自控或同时作为被控端时，释放本机 Python 桥接与麦克风，避免双实例并存。
-            stopLocalAgentAndBridge();
-        }
+    if (inboundHostConnected) {
+        // Tier 1 最高优先级：本机正在被远程控制时，强制隐藏悬浮条并停止本机/远控悬浮条交互与麦克风。
+        stopLocalAgentAndBridge();
         if (m_agent != nullptr) {
-            m_agent->setBarVisible(m_agentBarEnabled);
+            if (m_agent->liveOn()) {
+                m_agent->setLive(false);
+            }
+            m_agent->setBarVisible(false);
+        }
+    } else if (nextRemote) {
+        if (m_agent != nullptr) {
+            m_agent->setBarVisible(m_agentBarEnabled && m_agent->hostAvailable());
         }
     } else {
         // 本机正被远控端接管时，自动隐藏本机 AI 悬浮条并释放本机 Python 桥接与麦克风：
@@ -2172,6 +2939,32 @@ void SessionLauncher::clearActiveSessionState(bool emitClosed)
     m_remoteAudioActive = true;
     m_remoteAudioMuted = false;
     m_remoteSystemKeysGrabbed = m_grabSystemKeysByDefault;
+    m_remotePrivacySupported = false;
+    m_remotePrivacyEnabled = false;
+    const bool hadTransfer = (m_remoteTransferActive || m_remoteTransferProgressPermille != 0
+                              || !m_remoteTransferStatusText.isEmpty());
+    const bool hadInputBlock = (m_remoteInputBlocked || m_remoteInputBlockReason != 0
+                                || m_remoteInputBlockRemainingMs != 0 || !m_remoteInputBlockText.isEmpty());
+    m_remoteInputBlocked = false;
+    m_remoteInputBlockReason = 0;
+    m_remoteInputBlockRemainingMs = 0;
+    m_remoteInputBlockText.clear();
+    clearRemoteSessionNotice();
+    if (m_remoteNetworkNoticeTimer != nullptr) {
+        m_remoteNetworkNoticeTimer->stop();
+    }
+    const bool hadNetNotice = !m_remoteNetworkNotice.isEmpty();
+    m_remoteNetworkNotice.clear();
+    m_remoteTransferActive = false;
+    m_remoteTransferProgressPermille = 0;
+    m_remoteTransferFilesDone = 0;
+    m_remoteTransferFilesTotal = 0;
+    m_lastRemoteTransferSeq = 0;
+    m_remoteTransferStatusText.clear();
+    if (m_remoteTransferToastTimer != nullptr) {
+        m_remoteTransferToastTimer->stop();
+    }
+    m_remoteContextFocused = false;
     m_remoteSessionTarget.clear();
     m_remoteSessionDeviceId.clear();
     m_remoteSessionDirectIp = false;
@@ -2230,6 +3023,15 @@ void SessionLauncher::clearActiveSessionState(bool emitClosed)
     }
     if (connectionChanged) {
         emit remoteConnectionChanged();
+    }
+    if (hadTransfer) {
+        emit remoteTransferChanged();
+    }
+    if (hadInputBlock) {
+        emit remoteInputBlockChanged();
+    }
+    if (hadNetNotice) {
+        emit remoteNetworkNoticeChanged();
     }
     if (changed) {
         emit remoteSessionChanged();
@@ -2722,43 +3524,808 @@ void SessionLauncher::setThemeMode(const QString &mode)
 
 QString SessionLauncher::saveServerConfig(const QString &address, const QString &key)
 {
-    QString trimmedAddr = address;
-    QString trimmedKey = key;
-    if (!ServerSettings::normalize(trimmedAddr, trimmedKey)) {
-        return tr("请检查服务器地址和密钥格式，pfk_ 后应为 32 位字母或数字");
+    Q_UNUSED(key);
+    const QString trimmed = address.trimmed();
+    if (trimmed.isEmpty()) {
+        ++m_serverProbeSeq;
+        m_serverProbeBusy = false;
+        m_serverProbeError.clear();
+        m_probedServerAddress.clear();
+        m_probedServerRegMode.clear();
+        m_probedEmailVerify = false;
+        if (m_account.isLoggedIn()) {
+            logoutServerAccount();
+        }
+        m_account.httpsAddress.clear();
+        QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        ServerSettings::clearAccount(settings);
+        settings.remove(QStringLiteral("wan/serverAddress"));
+        settings.sync();
+        emit serverConfigChanged();
+        emit serverProbeChanged();
+        return {};
     }
-    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
-    if (!ServerSettings::save(settings, trimmedAddr, trimmedKey)) {
-        return tr("无法加密或保存服务器密钥，请检查当前用户的配置权限");
+
+    const auto parsed = pf::client::parse_server_bundle_input(trimmed.toStdString());
+    if (!parsed.ok) {
+        m_serverProbeBusy = false;
+        m_serverProbeError = QString::fromStdString(parsed.error_message);
+        emit serverProbeChanged();
+        return m_serverProbeError;
     }
-    m_serverAddress = trimmedAddr;
-    m_serverKey = trimmedKey;
-    m_signalingOnline = false;
+
+    const uint64_t seq = ++m_serverProbeSeq;
+    m_serverProbeBusy = true;
+    m_serverProbeError.clear();
+    emit serverProbeChanged();
+
+    const auto alive = m_alive;
+    const auto postMutex = m_postMutex;
+    const std::string srvStd = trimmed.toStdString();
+
+    std::thread([this, alive, postMutex, seq, srvStd]() {
+        auto info = pf::net::server_account_probe_public_info(srvStd);
+        const std::lock_guard<std::mutex> postLock(*postMutex);
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, seq, info = std::move(info)]() {
+                if (seq != m_serverProbeSeq) {
+                    return;
+                }
+                m_serverProbeBusy = false;
+                if (info.ok) {
+                    const QString newAddr = QString::fromStdString(info.https_address);
+                    m_probedServerAddress = newAddr;
+                    m_probedServerRegMode = QString::fromStdString(info.registration_mode);
+                    m_probedEmailVerify = info.email_verification_enabled;
+                    m_serverProbeError.clear();
+
+                    if (m_account.isLoggedIn() && m_account.httpsAddress != newAddr) {
+                        logoutServerAccount();
+                    }
+                    m_account.httpsAddress = newAddr;
+                    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+                    if (m_account.isLoggedIn()) {
+                        ServerSettings::saveAccount(settings, m_account);
+                    } else {
+                        settings.setValue(QStringLiteral("wan/serverAddress"), newAddr);
+                        settings.sync();
+                    }
+                    emit serverConfigChanged();
+                } else {
+                    m_serverProbeError = !info.error_message.empty()
+                        ? QString::fromStdString(info.error_message)
+                        : tr("无法连接该中转服务器，请检查地址与网络");
+                }
+                emit serverProbeChanged();
+            },
+            Qt::QueuedConnection);
+    }).detach();
+    return {};
+}
+
+QVariantMap SessionLauncher::parseServerBundle(const QString &rawInput) const
+{
+    const auto b = pf::client::parse_server_bundle_input(rawInput.toStdString());
+    return {
+        {QStringLiteral("ok"), b.ok},
+        {QStringLiteral("useTls"), b.use_tls},
+        {QStringLiteral("host"), QString::fromStdString(b.host)},
+        {QStringLiteral("port"), static_cast<int>(b.port)},
+        {QStringLiteral("normalizedAddress"), QString::fromStdString(b.normalized_address)},
+        {QStringLiteral("inviteCode"), QString::fromStdString(b.invite_code)},
+        {QStringLiteral("errorMessage"), QString::fromStdString(b.error_message)},
+    };
+}
+
+void SessionLauncher::loginServerAccount(const QString &serverInput, const QString &username, const QString &password)
+{
+    authenticateServerAsync(serverInput, username, password, QString(), QString(), false);
+}
+
+void SessionLauncher::clearServerAuthError()
+{
+    if (!m_serverAuthError.isEmpty()) {
+        m_serverAuthError.clear();
+        emit serverConfigChanged();
+    }
+    if (!m_serverProbeError.isEmpty()) {
+        m_serverProbeError.clear();
+        emit serverProbeChanged();
+    }
+    if (!m_emailCodeNotice.isEmpty()) {
+        m_emailCodeNotice.clear();
+        emit emailCodeStateChanged();
+    }
+}
+
+QString SessionLauncher::serverWebPortalUrl(const QString &serverInput) const
+{
+    const QString effective = serverInput.trimmed().isEmpty() ? serverAddress().trimmed() : serverInput.trimmed();
+    if (effective.isEmpty()) {
+        return QString();
+    }
+    return QString::fromStdString(pf::client::build_server_web_portal_url(effective.toStdString()));
+}
+
+void SessionLauncher::openServerWebPortal(const QString &serverInput) const
+{
+    const QString url = serverWebPortalUrl(serverInput);
+    if (!url.isEmpty()) {
+        openExternalUrl(url);
+    }
+}
+
+void SessionLauncher::probeServerPublicInfo(const QString &serverInput)
+{
+    const QString trimmed = serverInput.trimmed();
+    const auto parsed = pf::client::parse_server_bundle_input(trimmed.toStdString());
+    if (!parsed.ok) {
+        m_serverProbeBusy = false;
+        m_probedServerRegMode.clear();
+        m_probedServerAddress.clear();
+        m_probedEmailVerify = false;
+        m_serverProbeError = QString::fromStdString(parsed.error_message);
+        emit serverProbeChanged();
+        return;
+    }
+    const uint64_t seq = ++m_serverProbeSeq;
+    m_serverProbeBusy = true;
+    m_serverProbeError.clear();
+    emit serverProbeChanged();
+
+    const auto alive = m_alive;
+    const auto postMutex = m_postMutex;
+    const std::string srvStd = trimmed.toStdString();
+
+    std::thread([this, alive, postMutex, seq, srvStd]() {
+        auto info = pf::net::server_account_probe_public_info(srvStd);
+        const std::lock_guard<std::mutex> postLock(*postMutex);
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, seq, info = std::move(info)]() {
+                if (seq != m_serverProbeSeq) {
+                    return;
+                }
+                m_serverProbeBusy = false;
+                if (info.ok) {
+                    m_probedServerAddress = QString::fromStdString(info.https_address);
+                    m_probedServerRegMode = QString::fromStdString(info.registration_mode);
+                    m_probedEmailVerify = info.email_verification_enabled;
+                    m_serverProbeError.clear();
+                } else {
+                    m_probedServerAddress.clear();
+                    m_probedServerRegMode.clear();
+                    m_probedEmailVerify = false;
+                    m_serverProbeError = QString::fromStdString(info.error_message);
+                }
+                emit serverProbeChanged();
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+void SessionLauncher::sendServerEmailCode(const QString &serverInput, const QString &email, const QString &inviteCode)
+{
+    if (m_emailCodeSending || m_emailCodeCooldown > 0) {
+        return;
+    }
+    const QString trimmedSrv = serverInput.trimmed();
+    const auto parsed = pf::client::parse_server_bundle_input(trimmedSrv.toStdString());
+    if (!parsed.ok) {
+        m_serverAuthError = QString::fromStdString(parsed.error_message);
+        emit serverConfigChanged();
+        return;
+    }
+    std::string canonEmail;
+    if (!pf::client::is_valid_account_email_input(email.toStdString(), canonEmail)) {
+        m_serverAuthError = tr("请输入有效的邮箱地址");
+        emit serverConfigChanged();
+        return;
+    }
+
+    m_emailCodeSending = true;
+    m_emailCodeNotice.clear();
+    m_serverAuthError.clear();
+    emit emailCodeStateChanged();
     emit serverConfigChanged();
-    emit hostStatusChanged();
+
+    const auto alive = m_alive;
+    const auto postMutex = m_postMutex;
+    const std::string srvStd = trimmedSrv.toStdString();
+    const std::string invStd = inviteCode.trimmed().toStdString();
+
+    std::thread([this, alive, postMutex, srvStd, canonEmail, invStd]() {
+        auto res = pf::net::server_account_send_email_code(srvStd, canonEmail, invStd);
+        const std::lock_guard<std::mutex> postLock(*postMutex);
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, res = std::move(res)]() {
+                m_emailCodeSending = false;
+                auto startCooldown = [this](int sec) {
+                    m_emailCodeCooldown = std::max(1, sec);
+                    if (m_emailCodeCooldownTimer == nullptr) {
+                        m_emailCodeCooldownTimer = new QTimer(this);
+                        m_emailCodeCooldownTimer->setInterval(1000);
+                        connect(m_emailCodeCooldownTimer, &QTimer::timeout, this, [this]() {
+                            if (m_emailCodeCooldown > 0) {
+                                --m_emailCodeCooldown;
+                                if (m_emailCodeCooldown <= 0) {
+                                    m_emailCodeCooldownTimer->stop();
+                                }
+                                emit emailCodeStateChanged();
+                            }
+                        });
+                    }
+                    m_emailCodeCooldownTimer->start();
+                };
+
+                if (res.ok) {
+                    m_emailCodeNotice = tr("验证码已发送至邮箱，5 分钟内有效");
+                    startCooldown(static_cast<int>(res.cooldown_sec > 0 ? res.cooldown_sec : 60u));
+                } else {
+                    m_serverAuthError = QString::fromStdString(res.error_message);
+                    if (res.error_code == "rate_limited" && res.cooldown_sec > 0) {
+                        startCooldown(static_cast<int>(res.cooldown_sec));
+                    }
+                    emit serverConfigChanged();
+                }
+                emit emailCodeStateChanged();
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+void SessionLauncher::registerServerAccount(const QString &serverInput, const QString &username,
+                                            const QString &password, const QString &inviteCode,
+                                            const QString &emailCode)
+{
+    authenticateServerAsync(serverInput, username, password, inviteCode, emailCode, true);
+}
+
+void SessionLauncher::authenticateServerAsync(const QString &serverInput, const QString &username,
+                                              const QString &password, const QString &inviteCode,
+                                              const QString &emailCode, bool isRegister)
+{
+    if (m_serverAuthBusy) {
+        return;
+    }
+    const QString trimmedSrv = serverInput.trimmed();
+    const auto parsed = pf::client::parse_server_bundle_input(trimmedSrv.toStdString());
+    if (!parsed.ok) {
+        m_serverAuthError = QString::fromStdString(parsed.error_message);
+        emit serverConfigChanged();
+        return;
+    }
+    std::string canonUser;
+    if (isRegister) {
+        if (!pf::client::is_valid_account_email_input(username.toStdString(), canonUser)) {
+            m_serverAuthError = tr("请输入有效的邮箱地址");
+            emit serverConfigChanged();
+            return;
+        }
+    } else if (!pf::client::is_valid_account_username_input(username.toStdString(), canonUser)) {
+        m_serverAuthError = tr("请输入有效的邮箱或账号");
+        emit serverConfigChanged();
+        return;
+    }
+    if (!pf::client::is_valid_account_password_input(password.toUtf8().toStdString())) {
+        m_serverAuthError = tr("密码长度需为 8~128 位字符");
+        emit serverConfigChanged();
+        return;
+    }
+
+    m_serverAuthBusy = true;
+    m_serverAuthError.clear();
+    emit serverConfigChanged();
+
+    const auto alive = m_alive;
+    const auto postMutex = m_postMutex;
+    const std::string srvStd = trimmedSrv.toStdString();
+    const std::string userStd = username.trimmed().toStdString();
+    std::string passStd = password.toUtf8().toStdString();
+    const std::string invStd = inviteCode.trimmed().toStdString();
+    const std::string codeStd = emailCode.trimmed().toStdString();
+
+    std::thread([this, alive, postMutex, srvStd, isRegister, userStd, passStd = std::move(passStd), invStd,
+                 codeStd]() mutable {
+        auto res = pf::net::server_account_authenticate(srvStd, isRegister, userStd, passStd, invStd, codeStd);
+        pf::client::secure_wipe(passStd);
+
+        const std::lock_guard<std::mutex> postLock(*postMutex);
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, res = std::move(res)]() mutable {
+                m_serverAuthBusy = false;
+                if (!res.ok) {
+                    if (!res.https_address.empty()) {
+                        const QString normAddr = QString::fromStdString(res.https_address);
+                        if (res.error_code == "email_code_required" || res.error_code == "invalid_email_code") {
+                            m_probedServerAddress = normAddr;
+                            m_probedEmailVerify = true;
+                            emit serverProbeChanged();
+                        } else if (res.error_code == "invite_required" || res.error_code == "invalid_invite_code") {
+                            m_probedServerAddress = normAddr;
+                            m_probedServerRegMode = QStringLiteral("invite_only");
+                            emit serverProbeChanged();
+                        } else if (res.error_code == "registration_closed") {
+                            m_probedServerAddress = normAddr;
+                            m_probedServerRegMode = QStringLiteral("closed");
+                            emit serverProbeChanged();
+                        }
+                    }
+                    m_serverAuthError = QString::fromStdString(res.error_message);
+                    emit serverConfigChanged();
+                    return;
+                }
+
+                stopAccountWatchLoop();
+                m_account = {};
+                m_account.serverHost = QString::fromStdString(res.server_host);
+                m_account.httpsPort = res.https_port;
+                m_account.udpPort = res.udp_port;
+                m_account.httpsAddress = QString::fromStdString(res.https_address);
+                m_account.udpServerAddress = QString::fromStdString(res.udp_server_address);
+                m_account.username = QString::fromStdString(res.username);
+                m_account.role = QString::fromStdString(res.role);
+                m_account.sessionToken = QString::fromStdString(res.session_token);
+                m_account.controllerSignalToken = QString::fromStdString(res.signal_token);
+                m_account.accountE2eeKeyHex = QString::fromStdString(res.account_e2ee_key_hex);
+
+                QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+                ServerSettings::saveAccount(settings, m_account);
+
+                m_serverAuthError.clear();
+                m_emailCodeNotice.clear();
+                m_accountDevices.clear();
+                emit serverConfigChanged();
+                emit emailCodeStateChanged();
+                emit recentDevicesChanged();
+
+                startAccountWatchLoop(false);
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+void SessionLauncher::logoutServerAccount()
+{
+    stopAccountWatchLoop();
+    const std::string addrStd = m_account.httpsAddress.toStdString();
+    const std::string sessStd = m_account.sessionToken.toStdString();
+    const std::string unbindIdStd = m_localDeviceId.toStdString();
+    const QString keepAddr = m_account.httpsAddress;
+
+    if (!addrStd.empty() && !sessStd.empty()) {
+        std::thread([addrStd, sessStd, unbindIdStd]() {
+            pf::net::server_account_logout(addrStd, sessStd, unbindIdStd);
+        }).detach();
+    }
+
+    m_account = {};
+    m_account.httpsAddress = keepAddr;
+    m_accountDevices.clear();
+    m_serverAuthBusy = false;
+    m_serverAuthError.clear();
+    m_signalingOnline = false;
+
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    ServerSettings::clearAccount(settings);
+    if (!keepAddr.isEmpty()) {
+        settings.setValue(QStringLiteral("wan/serverAddress"), keepAddr);
+        settings.sync();
+    }
+
 #if defined(PF_HAS_WIN_SERVICE)
     if (m_serviceManaged) {
         pf::svc::ServiceStatusSnapshot snap{};
         std::string err;
-        const QByteArray addrUtf8 = m_serverAddress.toUtf8();
-        const QByteArray keyUtf8 = m_serverKey.toUtf8();
-        if (pf::svc::ipc_set_server(pf::svc::kServicePipeNameW,
-                                    std::string_view(addrUtf8.constData(), static_cast<size_t>(addrUtf8.size())),
-                                    std::string_view(keyUtf8.constData(), static_cast<size_t>(keyUtf8.size())),
-                                    snap, 3000, err)) {
-            if (m_signalingOnline != snap.signaling_online) {
-                m_signalingOnline = snap.signaling_online;
-                emit hostStatusChanged();
-            }
-        }
+        pf::svc::ipc_set_server(pf::svc::kServicePipeNameW, "", "", snap, 2000, err);
         pollSystemServiceAsync();
-        return err.empty() ? QString() : tr("无法同步中转服务配置：%1").arg(QString::fromUtf8(err.c_str()));
     }
 #endif
     if (m_hostEnabled && !m_serviceManaged) {
         restartLocalHost();
     }
-    return {};
+    emit serverConfigChanged();
+    emit recentDevicesChanged();
+    emit hostStatusChanged();
+}
+
+void SessionLauncher::deleteServerAccount(const QString &currentPassword)
+{
+    if (!m_account.isLoggedIn() || m_serverAuthBusy) {
+        return;
+    }
+    if (m_account.role == QStringLiteral("admin") || m_account.username == QStringLiteral("admin")) {
+        m_serverAuthError = tr("管理员账号不可自助注销");
+        emit serverConfigChanged();
+        return;
+    }
+    if (currentPassword.isEmpty()) {
+        m_serverAuthError = tr("请输入当前密码");
+        emit serverConfigChanged();
+        return;
+    }
+
+    m_serverAuthBusy = true;
+    m_serverAuthError.clear();
+    emit serverConfigChanged();
+
+    const auto alive = m_alive;
+    const auto postMutex = m_postMutex;
+    const std::string addrStd = m_account.httpsAddress.toStdString();
+    const std::string sessStd = m_account.sessionToken.toStdString();
+    const std::string userStd = m_account.username.toStdString();
+    std::string pwStd = currentPassword.toStdString();
+    const QString keepAddr = m_account.httpsAddress;
+
+    std::thread([this, alive, postMutex, addrStd, sessStd, userStd, pwStd = std::move(pwStd), keepAddr]() mutable {
+        const pf::net::ServerBasicActionResult res =
+            pf::net::server_account_delete_self(addrStd, sessStd, userStd, pwStd);
+        std::fill(pwStd.begin(), pwStd.end(), '\0');
+
+        std::lock_guard<std::mutex> guard(*postMutex);
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, res, keepAddr]() {
+                if (!res.ok) {
+                    m_serverAuthBusy = false;
+                    m_serverAuthError = !res.error_message.empty()
+                        ? QString::fromStdString(res.error_message)
+                        : tr("注销账号失败，请检查当前密码");
+                    emit serverConfigChanged();
+                    return;
+                }
+
+                stopAccountWatchLoop();
+                m_account = {};
+                m_account.httpsAddress = keepAddr;
+                m_accountDevices.clear();
+                m_serverAuthBusy = false;
+                m_serverAuthError.clear();
+                m_signalingOnline = false;
+
+                QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+                ServerSettings::clearAccount(settings);
+                if (!keepAddr.isEmpty()) {
+                    settings.setValue(QStringLiteral("wan/serverAddress"), keepAddr);
+                    settings.sync();
+                }
+
+#if defined(PF_HAS_WIN_SERVICE)
+                if (m_serviceManaged) {
+                    pf::svc::ServiceStatusSnapshot snap{};
+                    std::string err;
+                    pf::svc::ipc_set_server(pf::svc::kServicePipeNameW, "", "", snap, 2000, err);
+                    pollSystemServiceAsync();
+                }
+#endif
+                if (m_hostEnabled && !m_serviceManaged) {
+                    restartLocalHost();
+                }
+                emit serverConfigChanged();
+                emit recentDevicesChanged();
+                emit hostStatusChanged();
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+void SessionLauncher::refreshAccountDevices()
+{
+    if (!m_account.isLoggedIn()) {
+        return;
+    }
+    startAccountWatchLoop(false);
+}
+
+void SessionLauncher::stopAccountWatchLoop()
+{
+    if (m_accountWatchToken) {
+        m_accountWatchToken->stop.store(true, std::memory_order_release);
+        m_accountWatchToken.reset();
+    }
+}
+
+void SessionLauncher::triggerHostAccountEnrollmentAsync()
+{
+    if (!m_account.isLoggedIn()) {
+        return;
+    }
+    const auto alive = m_alive;
+    const auto postMutex = m_postMutex;
+    const std::string serverAddr = m_account.httpsAddress.toStdString();
+    const std::string sessionTok = m_account.sessionToken.toStdString();
+    const std::string username = m_account.username.toStdString();
+    const std::string e2eeHex = m_account.accountE2eeKeyHex.toStdString();
+    const std::string hostName = localDeviceName().toStdString();
+    const bool useService = m_serviceManaged;
+
+    std::thread([this, alive, postMutex, serverAddr, sessionTok, username, e2eeHex, hostName, useService]() {
+        if (e2eeHex.empty()) {
+            return;
+        }
+        const auto nowEpochMs = []() -> uint64_t {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+        };
+
+        auto doSingleEnroll = [&](pf::net::ServerAccountEnrollOutput &outRes, std::string &localDevIdOut) -> bool {
+            pf::net::ServerAccountEnrollInput in{};
+            in.server_address = serverAddr;
+            in.session_token = sessionTok;
+            in.account_e2ee_key_hex = e2eeHex;
+            in.host_name = hostName;
+            in.timestamp_ms = nowEpochMs();
+
+#if defined(PF_HAS_WIN_SERVICE)
+            if (useService) {
+                pf::svc::ServiceEnrollmentPrep prep{};
+                std::string ipcErr;
+                if (!pf::svc::ipc_prepare_enrollment(pf::svc::kServicePipeNameW, username, in.timestamp_ms, prep, 3000,
+                                                     ipcErr)) {
+                    return false;
+                }
+                in.device_id = prep.device_id;
+                in.os_platform = "windows";
+                in.cert_fp_hex = prep.cert_fingerprint;
+                in.owner_secret = prep.owner_secret;
+                in.pubkey_p256_hex = prep.pubkey_p256_hex;
+                in.enrollment_sig_hex = prep.enrollment_sig_hex;
+                localDevIdOut = prep.device_id;
+                outRes = pf::net::server_account_enroll_host(in);
+                pf::client::secure_wipe(in.owner_secret);
+                return outRes.ok;
+            }
+#endif
+            pf_host_identity hid{};
+            char ownerSec[64]{};
+            char pubHex[160]{};
+            char sigHex[256]{};
+            if (pf_get_host_identity(nullptr, &hid) != PF_OK
+                || pf_get_host_owner_secret(nullptr, ownerSec, sizeof(ownerSec)) != PF_OK
+                || pf_build_host_enrollment_proof(nullptr, username.c_str(), in.timestamp_ms, pubHex, sizeof(pubHex),
+                                                  sigHex, sizeof(sigHex))
+                    != PF_OK) {
+                return false;
+            }
+            in.device_id = hid.device_id;
+            in.os_platform = "windows";
+            in.cert_fp_hex = hid.cert_fingerprint;
+            in.owner_secret = ownerSec;
+            std::memset(ownerSec, 0, sizeof(ownerSec));
+            in.pubkey_p256_hex = pubHex;
+            in.enrollment_sig_hex = sigHex;
+            localDevIdOut = hid.device_id;
+            outRes = pf::net::server_account_enroll_host(in);
+            pf::client::secure_wipe(in.owner_secret);
+            return outRes.ok;
+        };
+
+        pf::net::ServerAccountEnrollOutput eres{};
+        std::string curId;
+        if (!doSingleEnroll(eres, curId)) {
+            return;
+        }
+        if (eres.id_reassigned && !eres.assigned_device_id.empty()) {
+#if defined(PF_HAS_WIN_SERVICE)
+            if (useService) {
+                pf::svc::ServiceStatusSnapshot snap{};
+                std::string ipcErr;
+                pf::svc::ipc_set_identity(pf::svc::kServicePipeNameW, eres.assigned_device_id, "", snap, 3000, ipcErr);
+            } else
+#endif
+            {
+                pf_set_host_identity(nullptr, eres.assigned_device_id.c_str(), nullptr);
+            }
+            doSingleEnroll(eres, curId);
+        }
+        if (!eres.ok) {
+            return;
+        }
+
+#if defined(PF_HAS_WIN_SERVICE)
+        if (useService) {
+            pf::svc::ServiceStatusSnapshot snap{};
+            std::string ipcErr;
+            pf::svc::ipc_set_server(pf::svc::kServicePipeNameW, eres.udp_server_address, eres.device_signal_token, snap,
+                                    3000, ipcErr);
+        }
+#endif
+
+        const std::lock_guard<std::mutex> postLock(*postMutex);
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, eres = std::move(eres), useService]() {
+                if (!m_account.isLoggedIn()) {
+                    return;
+                }
+                const bool tokenChanged =
+                    (m_account.hostDeviceSignalToken != QString::fromStdString(eres.device_signal_token))
+                    || (m_account.udpServerAddress != QString::fromStdString(eres.udp_server_address));
+                m_account.hostDeviceSignalToken = QString::fromStdString(eres.device_signal_token);
+                m_account.udpServerAddress = QString::fromStdString(eres.udp_server_address);
+                m_account.udpPort = eres.udp_port;
+                QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+                ServerSettings::saveAccount(settings, m_account);
+
+                if (eres.id_reassigned) {
+                    reloadIdentity();
+                }
+#if defined(PF_HAS_WIN_SERVICE)
+                if (useService) {
+                    pollSystemServiceAsync();
+                    return;
+                }
+#endif
+                if (!m_serviceManaged && m_hostEnabled && (tokenChanged || !m_signalingOnline)) {
+                    restartLocalHost();
+                }
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+void SessionLauncher::startAccountWatchLoop(bool verifyExistingSession)
+{
+    stopAccountWatchLoop();
+    if (!m_account.isLoggedIn()) {
+        return;
+    }
+
+    auto watchTok = std::make_shared<AccountWatchToken>();
+    m_accountWatchToken = watchTok;
+
+    // 并行触发本机被控端身份托管绑定（PlayfastService 或用户态 host）
+    triggerHostAccountEnrollmentAsync();
+
+    const auto alive = m_alive;
+    const auto postMutex = m_postMutex;
+    const std::string serverAddr = m_account.httpsAddress.toStdString();
+    const std::string sessionTok = m_account.sessionToken.toStdString();
+    const std::string e2eeHex = m_account.accountE2eeKeyHex.toStdString();
+
+    std::thread([this, alive, postMutex, watchTok, verifyExistingSession, serverAddr, sessionTok, e2eeHex]() {
+        if (verifyExistingSession) {
+            const auto ver = pf::net::server_account_verify_session(serverAddr, sessionTok, e2eeHex);
+            if (watchTok->stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (!ver.ok) {
+                const std::lock_guard<std::mutex> postLock(*postMutex);
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, watchTok, ver]() {
+                        if (m_accountWatchToken != watchTok) {
+                            return;
+                        }
+                        if (ver.error_code == "unauthorized" || ver.error_code == "account_disabled") {
+                            const QString keepAddr = m_account.httpsAddress;
+                            m_account = {};
+                            m_account.httpsAddress = keepAddr;
+                            m_accountDevices.clear();
+                            m_serverAuthError = tr("登录已过期，请重新登录");
+                            QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+                            ServerSettings::clearAccount(settings);
+                            if (!keepAddr.isEmpty()) {
+                                settings.setValue(QStringLiteral("wan/serverAddress"), keepAddr);
+                                settings.sync();
+                            }
+                            emit serverConfigChanged();
+                            emit recentDevicesChanged();
+                        }
+                    },
+                    Qt::QueuedConnection);
+                if (ver.error_code == "unauthorized" || ver.error_code == "account_disabled") {
+                    return;
+                }
+            } else {
+                const std::lock_guard<std::mutex> postLock(*postMutex);
+                if (alive->load(std::memory_order_acquire)) {
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, watchTok, ver]() {
+                            if (m_accountWatchToken != watchTok || !m_account.isLoggedIn()) {
+                                return;
+                            }
+                            m_account.controllerSignalToken = QString::fromStdString(ver.signal_token);
+                            m_account.udpPort = ver.udp_port;
+                            m_account.udpServerAddress = QString::fromStdString(ver.udp_server_address);
+                            m_account.role = QString::fromStdString(ver.role);
+                            QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+                            ServerSettings::saveAccount(settings, m_account);
+                            emit serverConfigChanged();
+                        },
+                        Qt::QueuedConnection);
+                }
+            }
+        }
+
+        uint64_t rev = 0;
+        while (!watchTok->stop.load(std::memory_order_acquire) && alive->load(std::memory_order_acquire)) {
+            auto poll =
+                pf::net::server_account_poll_devices(serverAddr, sessionTok, e2eeHex, rev, rev == 0 ? 0u : 4000u);
+            if (watchTok->stop.load(std::memory_order_acquire) || !alive->load(std::memory_order_acquire)) {
+                break;
+            }
+            if (poll.ok) {
+                if (rev == 0 || poll.revision != rev) {
+                    rev = poll.revision;
+                    const std::lock_guard<std::mutex> postLock(*postMutex);
+                    if (!alive->load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, watchTok, devs = std::move(poll.devices)]() mutable {
+                            if (m_accountWatchToken != watchTok) {
+                                return;
+                            }
+                            m_accountDevices = std::move(devs);
+                            emit recentDevicesChanged();
+                        },
+                        Qt::QueuedConnection);
+                }
+                continue;
+            }
+
+            if (poll.unauthorized) {
+                const std::lock_guard<std::mutex> postLock(*postMutex);
+                if (alive->load(std::memory_order_acquire)) {
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, watchTok]() {
+                            if (m_accountWatchToken != watchTok) {
+                                return;
+                            }
+                            const QString keepAddr = m_account.httpsAddress;
+                            m_account = {};
+                            m_account.httpsAddress = keepAddr;
+                            m_accountDevices.clear();
+                            m_serverAuthError = tr("登录已过期，请重新登录");
+                            QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+                            ServerSettings::clearAccount(settings);
+                            if (!keepAddr.isEmpty()) {
+                                settings.setValue(QStringLiteral("wan/serverAddress"), keepAddr);
+                                settings.sync();
+                            }
+                            emit recentDevicesChanged();
+                            emit serverConfigChanged();
+                        },
+                        Qt::QueuedConnection);
+                }
+                break;
+            }
+
+            for (int s = 0; s < 20 && !watchTok->stop.load(std::memory_order_acquire); ++s) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    }).detach();
 }
 
 void SessionLauncher::restartLocalHost()
@@ -2922,14 +4489,14 @@ void SessionLauncher::startLocalHost()
     }
     args.push_back(QStringLiteral("--local-hold"));
     args.push_back(m_localInputPreempt ? QStringLiteral("5000") : QStringLiteral("0"));
-    const bool useCustomServer = !m_serverAddress.isEmpty();
-    const bool useBuiltinServer = !useCustomServer && ServerSettings::hasBuiltin();
-    if (useCustomServer) {
+    const QString hostSignalKey = !m_account.hostDeviceSignalToken.isEmpty() ? m_account.hostDeviceSignalToken
+                                                                             : m_account.controllerSignalToken;
+    const bool useAccountServer = m_account.isLoggedIn() && !m_account.udpServerAddress.isEmpty()
+        && !hostSignalKey.isEmpty();
+    if (useAccountServer) {
         args.push_back(QStringLiteral("--server"));
-        args.push_back(m_serverAddress);
+        args.push_back(m_account.udpServerAddress);
         args.push_back(QStringLiteral("--server-key-stdin"));
-    } else if (useBuiltinServer) {
-        args.push_back(QStringLiteral("--builtin-server"));
     }
 
     m_hostStdoutBuffer.clear();
@@ -2941,8 +4508,8 @@ void SessionLauncher::startLocalHost()
     process->setProgram(program);
     process->setArguments(args);
     process->setProcessChannelMode(QProcess::SeparateChannels);
-    if (useCustomServer) {
-        connect(process, &QProcess::started, this, [process, key = m_serverKey] {
+    if (useAccountServer) {
+        connect(process, &QProcess::started, this, [process, key = hostSignalKey] {
             process->write(key.toUtf8() + '\n');
         }, Qt::SingleShotConnection);
     }
@@ -3154,18 +4721,60 @@ void SessionLauncher::parseHostIpcLine(const QString &line)
 
 void SessionLauncher::connectTo(const QString &host, const QString &accessCode)
 {
-    startSession(host.trimmed(), accessCode.trimmed().toUpper(), {});
+    const QString trimmedHost = host.trimmed();
+    const QString trimmedCode = accessCode.trimmed().toUpper();
+    if (trimmedCode.isEmpty() && DeviceHistory::validId(trimmedHost)) {
+        const std::string targetStd = trimmedHost.toStdString();
+        for (const auto &ad : m_accountDevices) {
+            if (ad.device_id == targetStd && !ad.unsealed_owner_secret.empty()) {
+                if (!ad.online) {
+                    const QString msg = tr("该同账号设备当前离线，开机或启动系统服务后将自动上线");
+                    setLastSessionError(trimmedHost, QStringLiteral("offline"), msg);
+                    emit sessionError(trimmedHost, msg);
+                    return;
+                }
+                m_history.ensureAccountDeviceShell(trimmedHost, QString::fromStdString(ad.host_name),
+                                                   QString::fromStdString(ad.os_platform),
+                                                   QString::fromStdString(ad.cert_fp_hex));
+                startSession(trimmedHost, QString::fromStdString(ad.unsealed_owner_secret),
+                             QString::fromStdString(ad.cert_fp_hex));
+                return;
+            }
+        }
+    }
+    startSession(trimmedHost, trimmedCode, {});
 }
 
 void SessionLauncher::reconnectDevice(const QString &deviceId)
 {
+    const std::string targetStd = deviceId.trimmed().toStdString();
+    for (const auto &ad : m_accountDevices) {
+        if (ad.device_id == targetStd && !ad.unsealed_owner_secret.empty()) {
+            if (!ad.online) {
+                const QString msg = tr("该同账号设备当前离线，开机或启动系统服务后将自动上线");
+                setLastSessionError(deviceId, QStringLiteral("offline"), msg);
+                emit sessionError(deviceId, msg);
+                return;
+            }
+            m_history.ensureAccountDeviceShell(deviceId, QString::fromStdString(ad.host_name),
+                                               QString::fromStdString(ad.os_platform),
+                                               QString::fromStdString(ad.cert_fp_hex));
+            startSession(deviceId, QString::fromStdString(ad.unsealed_owner_secret),
+                         QString::fromStdString(ad.cert_fp_hex));
+            return;
+        }
+    }
+
     const auto *device = m_history.find(deviceId);
     const QString code = device ? device->pairingCode() : QString();
     if (code.isEmpty()) {
-        emit sessionError(deviceId, tr("请重新输入伙伴的配对码"));
+        const QString msg = tr("请重新输入伙伴的配对码");
+        setPairExpiredDevice(deviceId);
+        setLastSessionError(deviceId, QStringLiteral("auth_failed"), msg);
+        emit sessionError(deviceId, msg);
         return;
     }
-    const bool hasServer = !m_serverAddress.isEmpty() || ServerSettings::hasBuiltin();
+    const bool hasServer = hasServerConfig();
     const auto route = m_history.resolveReconnectRoute(deviceId, hasServer);
     if (route.kind == pf::client::ReconnectRouteKind::DirectIp) {
         startSession(QString::fromStdString(route.target), code, QString::fromStdString(route.cert_fingerprint));
@@ -3176,8 +4785,28 @@ void SessionLauncher::reconnectDevice(const QString &deviceId)
 
 bool SessionLauncher::removeDevice(const QString &deviceId)
 {
-    if (!m_history.remove(deviceId))
+    bool removedAny = false;
+    const std::string devStd = deviceId.toStdString();
+    for (auto it = m_accountDevices.begin(); it != m_accountDevices.end(); ++it) {
+        if (it->device_id == devStd) {
+            m_accountDevices.erase(it);
+            removedAny = true;
+            if (m_account.isLoggedIn()) {
+                const std::string addrStd = m_account.httpsAddress.toStdString();
+                const std::string sessStd = m_account.sessionToken.toStdString();
+                std::thread([addrStd, sessStd, devStd]() {
+                    pf::net::server_account_unbind_device(addrStd, sessStd, devStd);
+                }).detach();
+            }
+            break;
+        }
+    }
+    if (m_history.remove(deviceId)) {
+        removedAny = true;
+    }
+    if (!removedAny) {
         return false;
+    }
     if (m_remoteSessionDeviceId == deviceId) {
         m_remoteSessionDeviceId.clear();
     }
@@ -3193,16 +4822,20 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
 {
     const bool directIp = isValidDirectIpTarget(target);
     const bool validId = DeviceHistory::validId(target);
-    if ((!directIp && !validId) || !DeviceHistory::validCode(code)) {
-        emit sessionError(target,
-                          directIp ? tr("请输入有效的 IP 地址和八位配对码")
-                                   : tr("请输入有效的控制码和八位配对码"));
+    const bool validOwnerSecret = DeviceHistory::validOwnerSecret(code);
+    if ((!directIp && !validId) || (!DeviceHistory::validCode(code) && !validOwnerSecret)) {
+        const QString msg = directIp ? tr("请输入有效的 IP 地址和八位配对码")
+                                     : tr("请输入有效的控制码和八位配对码");
+        setLastSessionError(target, QStringLiteral("invalid_argument"), msg);
+        emit sessionError(target, msg);
         return;
     }
-    const bool useCustomServer = !m_serverAddress.isEmpty();
-    const bool useBuiltinServer = !useCustomServer && ServerSettings::hasBuiltin();
-    if (!directIp && !useCustomServer && !useBuiltinServer) {
-        emit sessionError(target, tr("未配置信令服务器，无法通过控制码查找设备"));
+    const bool useAccountServer = m_account.isLoggedIn() && !m_account.udpServerAddress.isEmpty()
+        && !m_account.controllerSignalToken.isEmpty();
+    if (!directIp && !useAccountServer) {
+        const QString msg = tr("尚未登录服务器，请点击右上角「登录」连接服务器后再使用控制码");
+        setLastSessionError(target, QStringLiteral("not_logged_in"), msg);
+        emit sessionError(target, msg);
         return;
     }
 
@@ -3269,13 +4902,8 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
             || (pathOverride == PathOverride::Default && m_forceRelay));
     if (!directIp) {
         sessionArgs << QStringLiteral("--id") << target;
-        if (useCustomServer) {
-            sessionArgs << QStringLiteral("--server") << m_serverAddress;
-        } else {
-            sessionArgs << QStringLiteral("--builtin-server");
-        }
-        if (useCustomServer)
-            sessionArgs << QStringLiteral("--server-key-stdin");
+        sessionArgs << QStringLiteral("--server") << m_account.udpServerAddress;
+        sessionArgs << QStringLiteral("--server-key-stdin");
         if (useForceRelay)
             sessionArgs << QStringLiteral("--force-relay");
     }
@@ -3336,6 +4964,9 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
         ? PF_CONN_NONE
         : (pathOverride == PathOverride::ForceRelay ? PF_CONN_RELAY : PF_CONN_DIRECT);
     if (!seamlessRestart) {
+        clearLastSessionError();
+        dismissPairExpired();
+        clearLastDisconnect();
         m_remoteSessionLabel = formatTargetDisplay(target, m_history);
         if (const auto *saved = m_history.find(target); saved != nullptr) {
             m_remoteSessionPlatform = saved->platform;
@@ -3455,9 +5086,12 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
 #endif
             if (trimmed == "PF_FRAME_READY") {
                 if (m_remoteConnectionSwitching) {
+                    const bool switchedToRelay = (m_remoteConnectionSwitchTarget == PF_CONN_RELAY);
                     m_remoteConnectionSwitching = false;
                     m_remoteConnectionSwitchTarget = PF_CONN_NONE;
                     emit remoteConnectionChanged();
+                    showRemoteSessionNotice(
+                        switchedToRelay ? tr("已切换至 UDP Relay 中继") : tr("已切回 P2P 直连"), 2500);
                 }
                 if (!m_remoteFrameReady) {
                     m_remoteFrameReady = true;
@@ -3498,6 +5132,8 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                     m_remoteSessionStatus = nextStatus;
                     emit remoteSessionChanged();
                 }
+            } else if (trimmed.startsWith("PF_INPUT_BLOCKED ")) {
+                parseRemoteInputBlockedLine(trimmed.mid(17));
             } else if (trimmed.startsWith("PF_AI_MSG ")) {
                 const QByteArray body = trimmed.mid(10);
                 const qsizetype sp = body.indexOf(' ');
@@ -3509,9 +5145,13 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                     }
                 }
             } else if (trimmed == "PF_AI_OPEN") {
-                emit openAgentRequested();
+                if (!agentSuppressedByRemoteControl()) {
+                    emit openAgentRequested();
+                }
             } else if (trimmed == "PF_AI_TOGGLE_MIC") {
-                if (m_agent) m_agent->toggleLive();
+                if (!agentSuppressedByRemoteControl() && m_agent) {
+                    m_agent->toggleLive();
+                }
             } else if (trimmed == "PF_AI_MIC_ERROR") {
                 if (m_agent) m_agent->onMicError();
             }
@@ -3520,8 +5160,8 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
     connect(process, &QProcess::readyReadStandardOutput, this, readEvents);
 
     QByteArray credentials = code.toLatin1() + '\n';
-    if (!directIp && useCustomServer)
-        credentials += m_serverKey.toUtf8() + '\n';
+    if (!directIp && useAccountServer)
+        credentials += m_account.controllerSignalToken.toUtf8() + '\n';
     connect(process, &QProcess::started, this, [this, process, credentials, embedded, userClosed] {
         process->write(credentials);
         if (!embedded) {
@@ -3605,9 +5245,17 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                 }
                 if (!*userClosed) {
                     if (status == QProcess::CrashExit) {
-                        emit sessionError(target, tr("会话进程异常退出"));
+                        const QString msg = tr("会话进程异常退出");
+                        if (*authenticated) {
+                            setLastDisconnect(target, msg);
+                        } else {
+                            setLastSessionError(target, QStringLiteral("crash"), msg);
+                        }
+                        emit sessionError(target, msg);
                     } else if (exitCode == 0 && *lastErrorCode == 0 && !*authenticated) {
-                        emit sessionError(target, tr("连接已取消"));
+                        const QString msg = tr("连接已取消");
+                        setLastSessionError(target, QStringLiteral("cancelled"), msg);
+                        emit sessionError(target, msg);
                     } else if (exitCode != 0 || *lastErrorCode < 0) {
                         pf::client::SessionFailureContext ctx{};
                         ctx.error_code = *lastErrorCode;
@@ -3628,13 +5276,23 @@ void SessionLauncher::startSession(const QString &target, const QString &code, c
                         ctx.path_switching = (pathOverride != PathOverride::Default);
                         ctx.switching_to_relay = (pathOverride == PathOverride::ForceRelay);
                         const pf::client::SessionFailureInfo info = pf::client::classify_session_failure(ctx);
+                        const QString msg = QString::fromUtf8(info.user_message.data(),
+                                                              static_cast<qsizetype>(info.user_message.size()));
+                        const QString category = QString::fromUtf8(info.category.data(),
+                                                                   static_cast<qsizetype>(info.category.size()));
                         if (info.should_invalidate_saved_code && !fingerprint.isEmpty()
                             && m_history.invalidateCode(target, fingerprint, code)) {
                             QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
                             m_history.save(settings);
+                            emit recentDevicesChanged();
+                            setPairExpiredDevice(target);
                         }
-                        emit sessionError(target, QString::fromUtf8(info.user_message.data(),
-                                                                    static_cast<qsizetype>(info.user_message.size())));
+                        if (*authenticated) {
+                            setLastDisconnect(target, msg);
+                        } else {
+                            setLastSessionError(target, category, msg);
+                        }
+                        emit sessionError(target, msg);
                     }
                 }
                 process->deleteLater();
@@ -3715,16 +5373,9 @@ void SessionLauncher::startServicePollWorker()
                             if (m_localAgentBridge != nullptr) {
                                 m_localAgentBridge->setPreferServicePipe(true);
                             }
-                            // 首次切换至 SYSTEM 服务托管时，在后台轮询线程同步本机自定义中转服务器配置（不阻塞 UI 线程）。
-                            if (!m_serverAddress.isEmpty() && !snap.signaling_online) {
-                                {
-                                    const std::lock_guard<std::mutex> lock(m_servicePollMutex);
-                                    m_serviceSyncAddress = m_serverAddress.toUtf8();
-                                    m_serviceSyncKey = m_serverKey.toUtf8();
-                                    m_serviceServerSyncPending = true;
-                                    m_servicePollRequested = true;
-                                }
-                                m_servicePollCv.notify_one();
+                            // 首次切换至 SYSTEM 服务托管时，自动为系统服务身份签发并同步无人值守上线凭据。
+                            if (m_account.isLoggedIn()) {
+                                triggerHostAccountEnrollmentAsync();
                             }
                         }
 
@@ -4077,6 +5728,9 @@ void SessionLauncher::setWindowHiddenInTray(bool hidden)
         return;
     }
     m_windowHiddenInTray = hidden;
+    if (hidden) {
+        m_remoteContextFocused = false;
+    }
     updateServicePollInterval();
     if (!hidden) {
         pollSystemServiceAsync();
@@ -4101,6 +5755,9 @@ void SessionLauncher::setWindowHiddenInTray(bool hidden)
         return;
     }
     m_windowHiddenInTray = hidden;
+    if (hidden) {
+        m_remoteContextFocused = false;
+    }
     syncUnifiedAgentState();
 }
 

@@ -470,6 +470,13 @@ typedef struct pf_session_stats {
     uint32_t remote_can_unlock;               /* 非 0：被控端具备 SYSTEM 服务锁屏解锁能力 */
     uint32_t unlock_result_serial;            /* 最近一次远程解锁结果递增序号 */
     uint32_t unlock_result_status;            /* pf_unlock_status */
+    uint32_t privacy_screen_supported;        /* 非 0：被控端支持零采集污染的纯黑物理隐私屏（Win10 2004+） */
+    uint32_t privacy_screen_enabled;          /* 非 0：被控端物理显示器当前处于 100% 纯黑隐私屏开启状态 */
+    uint32_t transfer_active;                 /* 非 0：当前正在经 QUIC 独立单向流向远端传输拖拽文件 */
+    uint32_t transfer_progress_permille;      /* 当前批次拖拽文件发送进度（0..1000） */
+    uint32_t transfer_files_done;             /* 当前批次已完成发送的文件/目录条目数 */
+    uint32_t transfer_files_total;            /* 当前批次总文件/目录条目数 */
+    uint32_t transfer_completed_serial;       /* 最近一次拖拽文件批次全部传输完成的递增序号 */
 } pf_session_stats;
 
 /* 被控端：采集这台机器的一块屏幕，编码后发给连上来的控制端。不透明类型。 */
@@ -594,6 +601,8 @@ typedef struct pf_host_status {
     uint32_t capture_height;           /* 当前被采集显示器的物理分辨率高（像素） */
     uint32_t encode_width;             /* 当前实际生效的硬件编码分辨率宽（像素，最大不超过 capture_width） */
     uint32_t encode_height;            /* 当前实际生效的硬件编码分辨率高（像素，最大不超过 capture_height） */
+    uint32_t privacy_screen_supported; /* 非 0：本机系统支持 WDA_EXCLUDEFROMCAPTURE 纯黑物理隐私屏 */
+    uint32_t privacy_screen_enabled;   /* 非 0：当前物理隐私屏已开启 */
 } pf_host_status;
 
 /* 进程级。callback 传 NULL 表示恢复默认（写到 stderr）。 */
@@ -604,6 +613,19 @@ PF_API void pf_set_log_callback(pf_log_callback callback, void *user);
  * data_dir 为 NULL 时使用本机默认目录（Windows: %LOCALAPPDATA%\playfast）。
  */
 PF_API pf_result pf_get_host_identity(const char *data_dir, pf_host_identity *out_identity);
+
+/*
+ * 读取本机被控端的持久同账号免配对密钥（owner_secret，格式 "pfo_" + 28 位 Base62，共 32 字符，capacity 至少 33）。
+ * 该密钥不会随 8 位访客配对码刷新而失效，仅在客户端本地使用同账号零知识派生密钥（AES-256-GCM）加密封装，绝不明文上云。
+ */
+PF_API pf_result pf_get_host_owner_secret(const char *data_dir, char *out_secret, size_t capacity);
+
+/*
+ * 使用本机持久 ECDSA P-256 私钥（host_key.pem）为同账号设备托管绑定生成持有证明签名与未压缩公钥十六进制（130 字符 + '\0'）。
+ */
+PF_API pf_result pf_build_host_enrollment_proof(const char *data_dir, const char *username, uint64_t timestamp_ms,
+                                                char *out_pubkey_hex, size_t pubkey_cap,
+                                                char *out_sig_hex, size_t sig_cap);
 
 /*
  * 手动修改并持久化保存本机设备 ID 和/或校验码。
@@ -753,6 +775,19 @@ PF_API pf_result pf_session_set_native_window(pf_session *session, void *native_
  * 若 out_utf8 == NULL 或 capacity <= byte_len（需含结尾 '\0'），返回 PF_ERR_OUT_OF_MEMORY；否则拷贝并以 '\0' 结尾返回 PF_OK。 */
 PF_API pf_result pf_session_poll_clipboard_text(pf_session *session, uint64_t last_serial, uint64_t *out_serial,
                                                 char *out_utf8, size_t capacity, size_t *out_byte_len);
+
+/*
+ * 请求开启或关闭被控端 100% 纯黑物理隐私屏（Windows 10 2004+ 基于 WDA_EXCLUDEFROMCAPTURE，不影响远控采集画面；
+ * 会话断连、心跳超时或被控端按下物理 Ctrl+Alt+P 时自动立即解除）。
+ */
+PF_API pf_result pf_session_set_privacy_screen(pf_session *session, uint32_t enabled);
+
+/*
+ * 将一组本地文件或文件夹路径（UTF-8）经 QUIC 独立单向数据流异步流式传输至被控端 Downloads\Playfast 目录，
+ * 并在落盘完成后自动挂载到被控端系统文件剪贴板（不阻塞 Stream 0 控制流与 60fps 音视频）。
+ */
+PF_API pf_result pf_session_send_dropped_paths(pf_session *session, const char *const *utf8_paths,
+                                               uint32_t path_count);
 
 /*
  * 起一个被控端。成功返回时已经在听端口，采集和编码器也已经建好（建不起来会在这里失败）；

@@ -67,6 +67,7 @@ data class AgentUiState(
     val captionExpiryMs: Long = 0L,
     val goalText: String = "",
     val goalState: String = "", // "" | "running" | "paused" | "done"
+    val goalRound: Int = 0,
     val cursorVisible: Boolean = false,
     val cursorNx: Float = 0.5f,
     val cursorNy: Float = 0.5f,
@@ -346,6 +347,7 @@ class AgentProtocolReducer(
             captionExpiryMs = o.optLong("captionExpiryMs", 0L),
             goalText = o.optString("goalText"),
             goalState = o.optString("goalState"),
+            goalRound = o.optInt("goalRound", 0),
             cursorVisible = o.optBoolean("cursorVisible", false),
             cursorNx = o.optDouble("cursorNx", 0.5).toFloat(),
             cursorNy = o.optDouble("cursorNy", 0.5).toFloat(),

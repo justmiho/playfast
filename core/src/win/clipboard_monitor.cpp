@@ -4,6 +4,8 @@
 #include "../session.h"
 #include "desktop_util.h"
 
+#include <ole2.h>
+
 #include <chrono>
 #include <cstring>
 #include <cwchar>
@@ -139,18 +141,33 @@ ClipboardMonitor::~ClipboardMonitor()
 
 bool ClipboardMonitor::start(ChangeCallback on_local_change, bool follow_input_desktop, std::string &error)
 {
+    return start_extended(std::move(on_local_change), {}, {}, follow_input_desktop, error);
+}
+
+bool ClipboardMonitor::start_extended(ChangeCallback on_local_text, ImageChangeCallback on_local_png,
+                                      FilesChangeCallback on_local_files, bool follow_input_desktop,
+                                      std::string &error)
+{
     stop();
-    callback_ = std::move(on_local_change);
+    callback_ = std::move(on_local_text);
+    image_callback_ = std::move(on_local_png);
+    files_callback_ = std::move(on_local_files);
     follow_input_desktop_ = follow_input_desktop;
     stop_requested_.store(false, std::memory_order_release);
     echo_filter_.reset();
+    image_echo_filter_.reset();
+    last_hdrop_seq_ = 0;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
         hwnd_ = nullptr;
         thread_id_ = 0;
-        has_pending_write_ = false;
+        pending_kind_ = PendingKind::none;
         std::string().swap(pending_write_text_);
+        std::vector<uint8_t>().swap(pending_write_png_);
+        pending_manifest_ = {};
+        pending_pull_coord_.reset();
+        pending_dropped_paths_.clear();
     }
 
     try {
@@ -197,8 +214,12 @@ void ClipboardMonitor::stop()
         std::lock_guard<std::mutex> lock(mutex_);
         hwnd_ = nullptr;
         thread_id_ = 0;
-        has_pending_write_ = false;
+        pending_kind_ = PendingKind::none;
         std::string().swap(pending_write_text_);
+        std::vector<uint8_t>().swap(pending_write_png_);
+        pending_manifest_ = {};
+        pending_pull_coord_.reset();
+        pending_dropped_paths_.clear();
     }
 }
 
@@ -211,7 +232,60 @@ void ClipboardMonitor::set_remote_text(std::string utf8_text)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pending_write_text_ = std::move(utf8_text);
-        has_pending_write_ = true;
+        pending_kind_ = PendingKind::text;
+        hwnd = hwnd_;
+    }
+    if (hwnd != nullptr) {
+        PostMessageW(hwnd, kMsgRemoteWrite, 0, 0);
+    }
+}
+
+void ClipboardMonitor::set_remote_png(std::vector<uint8_t> png_bytes)
+{
+    if (png_bytes.empty() || png_bytes.size() > pf::net::kMaxClipboardPngBytes) {
+        return;
+    }
+    HWND hwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending_write_png_ = std::move(png_bytes);
+        pending_kind_ = PendingKind::png;
+        hwnd = hwnd_;
+    }
+    if (hwnd != nullptr) {
+        PostMessageW(hwnd, kMsgRemoteWrite, 0, 0);
+    }
+}
+
+void ClipboardMonitor::set_remote_file_manifest(pf::net::FileClipboardManifestMsg manifest,
+                                                std::shared_ptr<RemotePullCoordinator> coordinator)
+{
+    if (manifest.manifest_id == 0 || manifest.entries.empty() || !coordinator) {
+        return;
+    }
+    HWND hwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending_manifest_ = std::move(manifest);
+        pending_pull_coord_ = std::move(coordinator);
+        pending_kind_ = PendingKind::remote_files;
+        hwnd = hwnd_;
+    }
+    if (hwnd != nullptr) {
+        PostMessageW(hwnd, kMsgRemoteWrite, 0, 0);
+    }
+}
+
+void ClipboardMonitor::set_local_dropped_files(std::vector<std::wstring> local_paths)
+{
+    if (local_paths.empty()) {
+        return;
+    }
+    HWND hwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending_dropped_paths_ = std::move(local_paths);
+        pending_kind_ = PendingKind::dropped_hdrop;
         hwnd = hwnd_;
     }
     if (hwnd != nullptr) {
@@ -264,7 +338,35 @@ LRESULT CALLBACK ClipboardMonitor::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPAR
 
 void ClipboardMonitor::handle_clipboard_update(HWND hwnd)
 {
-    if (stop_requested_.load(std::memory_order_acquire) || !callback_) {
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    // 1. 优先识别本机资源管理器 Ctrl+C 文件列表（CF_HDROP，自动跳过内部虚拟文件与拖拽落盘标记）。
+    if (files_callback_ && IsClipboardFormatAvailable(CF_HDROP)) {
+        std::vector<std::wstring> paths;
+        uint32_t fseq = 0;
+        if (read_clipboard_hdrop_paths(hwnd, paths, fseq)) {
+            if (fseq == 0 || fseq != last_hdrop_seq_) {
+                last_hdrop_seq_ = fseq;
+                files_callback_(paths);
+            }
+        }
+        return;
+    }
+    // 2. 纯图像剪贴板（截图 / 浏览器复制图片等，不含文本以免劫持富文本编辑器/表格文字复制）。
+    if (image_callback_ && has_clipboard_image_without_text()) {
+        std::vector<uint8_t> png;
+        uint32_t iseq = 0;
+        if (read_clipboard_image_as_png(hwnd, png, iseq)) {
+            const std::string_view view(reinterpret_cast<const char *>(png.data()), png.size());
+            if (image_echo_filter_.should_emit_local_change(view, iseq, clock_now_us())) {
+                image_callback_(std::move(png));
+            }
+        }
+        return;
+    }
+    // 3. UTF-8 文本剪贴板。
+    if (!callback_) {
         return;
     }
     std::string text;
@@ -280,27 +382,84 @@ void ClipboardMonitor::handle_clipboard_update(HWND hwnd)
 
 void ClipboardMonitor::handle_pending_remote_write(HWND hwnd)
 {
+    PendingKind kind = PendingKind::none;
     std::string text;
+    std::vector<uint8_t> png;
+    pf::net::FileClipboardManifestMsg manifest;
+    std::shared_ptr<RemotePullCoordinator> coord;
+    std::vector<std::wstring> dropped_paths;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!has_pending_write_) {
+        if (pending_kind_ == PendingKind::none) {
             return;
         }
-        text = std::move(pending_write_text_);
-        pending_write_text_.clear();
-        has_pending_write_ = false;
+        kind = pending_kind_;
+        pending_kind_ = PendingKind::none;
+        if (kind == PendingKind::text) {
+            text = std::move(pending_write_text_);
+        } else if (kind == PendingKind::png) {
+            png = std::move(pending_write_png_);
+        } else if (kind == PendingKind::remote_files) {
+            manifest = std::move(pending_manifest_);
+            coord = std::move(pending_pull_coord_);
+        } else if (kind == PendingKind::dropped_hdrop) {
+            dropped_paths = std::move(pending_dropped_paths_);
+        }
+        std::string().swap(pending_write_text_);
+        std::vector<uint8_t>().swap(pending_write_png_);
+        pending_manifest_ = {};
+        pending_pull_coord_.reset();
+        pending_dropped_paths_.clear();
     }
 
-    uint32_t new_seq = 0;
-    if (write_clipboard_utf8(hwnd, text, new_seq)) {
-        echo_filter_.note_remote_write(text, new_seq, clock_now_us());
-    } else {
-        pf::log(PF_LOG_WARNING, "clipboard: failed to write remote text (%zu bytes)", text.size());
+    auto clear_prev_virtual_obj = [this]() {
+        if (active_virtual_obj_ != nullptr) {
+            active_virtual_obj_->Release();
+            active_virtual_obj_ = nullptr;
+        }
+    };
+
+    if (kind == PendingKind::text) {
+        clear_prev_virtual_obj();
+        uint32_t new_seq = 0;
+        if (write_clipboard_utf8(hwnd, text, new_seq)) {
+            echo_filter_.note_remote_write(text, new_seq, clock_now_us());
+        } else {
+            pf::log(PF_LOG_WARNING, "clipboard: failed to write remote text (%zu bytes)", text.size());
+        }
+    } else if (kind == PendingKind::png) {
+        clear_prev_virtual_obj();
+        uint32_t new_seq = 0;
+        if (write_clipboard_png(hwnd, png, new_seq)) {
+            const std::string_view view(reinterpret_cast<const char *>(png.data()), png.size());
+            image_echo_filter_.note_remote_write(view, new_seq, clock_now_us());
+        } else {
+            pf::log(PF_LOG_WARNING, "clipboard: failed to write remote PNG (%zu bytes)", png.size());
+        }
+    } else if (kind == PendingKind::remote_files) {
+        IDataObject *obj = create_virtual_file_data_object(manifest, std::move(coord));
+        if (obj != nullptr) {
+            if (SUCCEEDED(OleSetClipboard(obj))) {
+                clear_prev_virtual_obj();
+                active_virtual_obj_ = obj;
+                last_hdrop_seq_ = GetClipboardSequenceNumber();
+            } else {
+                obj->Release();
+                pf::log(PF_LOG_WARNING, "clipboard: OleSetClipboard failed for remote file manifest");
+            }
+        }
+    } else if (kind == PendingKind::dropped_hdrop) {
+        clear_prev_virtual_obj();
+        uint32_t new_seq = 0;
+        if (write_clipboard_hdrop_paths(hwnd, dropped_paths, true, new_seq)) {
+            last_hdrop_seq_ = new_seq;
+        }
     }
 }
 
 void ClipboardMonitor::thread_main()
 {
+    const HRESULT ole_hr = OleInitialize(nullptr);
     const HINSTANCE hinst = GetModuleHandleW(nullptr);
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -348,7 +507,7 @@ void ClipboardMonitor::thread_main()
         {
             std::lock_guard<std::mutex> lock(mutex_);
             hwnd_ = hwnd;
-            has_pending = has_pending_write_;
+            has_pending = (pending_kind_ != PendingKind::none);
         }
         running_.store(true, std::memory_order_release);
 
@@ -374,6 +533,16 @@ void ClipboardMonitor::thread_main()
         }
     }
 
+    if (active_virtual_obj_ != nullptr) {
+        if (OleIsCurrentClipboard(active_virtual_obj_) == S_OK) {
+            OleSetClipboard(nullptr);
+        }
+        active_virtual_obj_->Release();
+        active_virtual_obj_ = nullptr;
+    }
+    if (SUCCEEDED(ole_hr)) {
+        OleUninitialize();
+    }
     running_.store(false, std::memory_order_release);
 }
 

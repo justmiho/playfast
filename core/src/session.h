@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace pf {
 
@@ -47,6 +48,16 @@ public:
         out_serial = 0;
         out_byte_len = 0;
         return PF_NO_FRAME;
+    }
+    virtual pf_result set_privacy_screen(bool enabled)
+    {
+        (void)enabled;
+        return PF_ERR_UNSUPPORTED;
+    }
+    virtual pf_result send_dropped_paths(const std::vector<std::string> &utf8_paths)
+    {
+        (void)utf8_paths;
+        return PF_ERR_UNSUPPORTED;
     }
     virtual void stats(pf_session_stats &out) const = 0;
     virtual const std::string &last_error() const = 0;

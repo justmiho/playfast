@@ -1,9 +1,9 @@
 # playfast 代码审核与功能测试报告（2026-12-25）
 
 - 审核范围：当前工作区源码，重点覆盖 2026-12-25 上午新改动（视口自适应编码分辨率、FPS/3D 相对鼠标、UIPI/管理员窗口检测、托盘图标、UI 单实例）以及 2026-12-22 桌面首页、12-23 STUN、12-24 内存优化等近期改动。
-- 测试环境：Windows 11 Pro 10.0.26300，i7-13620H（6 核 12 线程），Intel UHD Graphics（本机仅核显，无 NVIDIA/AMD 独显），MSVC 2022 Build Tools 14.44，CMake 3.30 + Ninja，Qt 6.12.1，vcpkg manifest（`C:\lzy\vcpkg`）。测试期间后台运行 hyperConnect、rustdesk、WXWork、codex 等进程，CPU 采样 2.8%–10%，性能基准结果受环境影响。
+- 测试环境：Windows 11 Pro 10.0.26300，i7-13620H（6 核 12 线程），Intel UHD Graphics（本机仅核显，无 NVIDIA/AMD 独显），MSVC 2022 Build Tools 14.44，CMake 3.30 + Ninja，Qt 6.12.1，vcpkg manifest（`C:\vcpkg`）。测试期间后台运行常见开发与桌面进程，CPU 采样 2.8%–10%，性能基准结果受环境影响。
 - 构建目录：`build/dev`（Debug）与 `build/dev-release`（RelWithDebInfo）。
-- 本次未修改任何产品源码；未终止用户正在运行的 `playfast.exe`；未改动 `C:\lzy\vcpkg`。
+- 本次未修改任何产品源码；未终止用户正在运行的 `playfast.exe`；未改动 `C:\vcpkg`。
 
 ## 1. 结论摘要
 
@@ -161,7 +161,7 @@
 - 文档：新增本报告 `docs/audit-report-2026-12-25.md`；更新 `docs/roadmap.md` 的最后更新日期、第 7 行引用与更新记录。
 - 构建目录：`build/dev` 删除并重建了 `CMakeFiles`、`CMakeCache.txt`、`.ninja_deps`、`.ninja_log`（保留 `vcpkg_installed`），用于修复 936 代码页导致的 stale object；`build/dev-release` 未重新 configure。
 - 临时日志：`build/audit-*`、`build/qml-result.txt`。
-- 未终止用户正在运行的 `playfast.exe`；未改动 `C:\lzy\vcpkg`。
+- 未终止用户正在运行的 `playfast.exe`；未改动 `C:\vcpkg`。
 
 ## 6. 建议的修复优先级
 

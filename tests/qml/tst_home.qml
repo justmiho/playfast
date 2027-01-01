@@ -11,6 +11,7 @@ Item {
     TextEdit { id: pasteSource; visible: false }
     Component { id: backendComponent; HomeBackend {} }
     Component { id: homeComponent; Client.HomePage { anchors.fill: parent; darkMode: true; accent: systemColors.accent } }
+    Component { id: authDialogComponent; Client.ServerAuthDialog { darkMode: true; accent: "#0A84FF" } }
     TestCase {
         name: "HomePage"
         when: windowShown
@@ -732,6 +733,105 @@ Item {
             keyClick(Qt.Key_Escape)
             tryVerify(() => !editorMenu.visible)
             verify(home.editingPairing)
+        }
+
+        function test_homeAccountPromptAndServerAuthModal() {
+            backend.serverLoggedIn = false
+            // 底部宣传大横幅已移除，改由控制码标题旁轻量提示触发登录
+            verify(findChild(home, "homeServerAccountCard") === null)
+            const hintBtn = control("remoteCardLoginHintButton")
+            verify(hintBtn.visible)
+
+            let requestedMode = ""
+            let networkSettingsRequested = 0
+            home.requestServerAuth.connect(function(m) { requestedMode = m })
+            home.requestNetworkSettings.connect(function() { networkSettingsRequested += 1 })
+
+            // 未填写中转服务器时，提示“未填中转服 · 去设置”并触发跳转设置页信号
+            backend.serverAddress = ""
+            waitForRendering(hintBtn)
+            mouseClick(hintBtn)
+            compare(networkSettingsRequested, 1)
+
+            // 填写中转服务器后，变为“未登录 · 点击登录”并触发纯登录弹窗信号
+            backend.saveServerConfig("pf.example.com", "")
+            waitForRendering(hintBtn)
+            mouseClick(hintBtn)
+            compare(requestedMode, "login")
+
+            // 验证纯净单步式 ServerAuthDialog：服务器地址已由设置页托管（只读显示当前域名，无服务器输入框与切换按钮），每次打开或切注册均实时刷新验证码策略
+            backend.probedServerRegMode = "open"
+            backend.probedEmailVerify = false
+            const dlg = createTemporaryObject(authDialogComponent, home, { backend: backend })
+            verify(dlg !== null)
+            dlg.openWithMode("login")
+            tryVerify(() => dlg.visible)
+            waitForRendering(dlg.contentItem)
+
+            verify(findChild(dlg.contentItem, "authDialogServerInput") === null)
+            verify(findChild(dlg.contentItem, "authDialogContinueButton") === null)
+            verify(findChild(dlg.contentItem, "authDialogSwitchServerButton") === null)
+            verify(findChild(dlg.contentItem, "authDialogPasswordConfirmInput") === null)
+
+            const lockedLabel = findChild(dlg.contentItem, "authDialogLockedServerLabel")
+            const userField = findChild(dlg.contentItem, "authDialogUsernameInput")
+            const codeField = findChild(dlg.contentItem, "authDialogEmailCodeInput")
+            const sendCodeBtn = findChild(dlg.contentItem, "authDialogSendCodeButton")
+            const passField = findChild(dlg.contentItem, "authDialogPasswordInput")
+            const invField = findChild(dlg.contentItem, "authDialogInviteInput")
+            const switchModeBtn = findChild(dlg.contentItem, "authDialogSwitchModeButton")
+            const openWebBtn = findChild(dlg.contentItem, "authDialogOpenWebButton")
+            const submitBtn = findChild(dlg.contentItem, "authDialogSubmitButton")
+
+            compare(lockedLabel.text, "pf.example.com")
+
+            mouseClick(openWebBtn)
+            compare(backend.openedUrl, "https://pf.example.com/")
+
+            // 模拟管理员刚刚在网页后台开启了邮箱验证码：点击“去注册”会立即刷新策略并展示 6 位邮箱验证码输入框
+            backend.probedEmailVerify = true
+            mouseClick(switchModeBtn)
+            compare(dlg.authMode, "register")
+            waitForRendering(dlg.contentItem)
+            verify(!invField.parent.visible)
+            verify(codeField.parent.parent.visible)
+
+            userField.text = "alice@example.com"
+            mouseClick(sendCodeBtn)
+            compare(backend.sendEmailCodeCalls, 1)
+            compare(backend.lastEmailCodeTarget, "alice@example.com")
+            compare(backend.emailCodeCooldown, 60)
+
+            // 切换服务端策略为 invite_only 时邀请码框显示
+            backend.probedServerRegMode = "invite_only"
+            waitForRendering(dlg.contentItem)
+            verify(invField.parent.visible)
+
+            codeField.text = "654321"
+            passField.text = "StrongPass123"
+            invField.text = "PFI-1111-2222"
+            waitForRendering(dlg.contentItem)
+            mouseClick(submitBtn)
+            compare(backend.registerCalls, 1)
+            compare(backend.lastInvitedCode, "PFI-1111-2222")
+            compare(backend.lastSubmittedEmailCode, "654321")
+            verify(backend.serverLoggedIn)
+            tryVerify(() => !dlg.visible)
+            verify(!hintBtn.visible)
+
+            // 复刻真实 C++ SessionLauncher::authenticateServerAsync 异步完成重算时序：
+            // 当 serverAuthBusy 为 true 时先将 serverLoggedIn 置为 true、随后再将 serverAuthBusy 置为 false，弹窗必须立即自动关闭
+            backend.logoutServerAccount()
+            verify(!backend.serverLoggedIn)
+            dlg.openWithMode("login")
+            tryVerify(() => dlg.visible)
+            waitForRendering(dlg.contentItem)
+            backend.serverAuthBusy = true
+            verify(dlg.visible)
+            backend.serverUsername = "alice@example.com"
+            backend.serverLoggedIn = true
+            backend.serverAuthBusy = false
+            tryVerify(() => !dlg.visible)
         }
     }
 }

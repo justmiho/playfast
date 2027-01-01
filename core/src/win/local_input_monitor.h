@@ -30,12 +30,15 @@ enum class LocalInputKind : uint8_t {
     discrete = 1,     // 物理键盘按键、物理鼠标按键或滚轮
     mouse_motion = 2, // 物理鼠标移动增量 (dx, dy)
     local_pause = 3,  // 物理 Pause 按下；仍按普通离散输入处理抢占
+    privacy_escape = 4, // 物理 Ctrl+Alt+P 按下：紧急解除被控端隐私黑屏
 };
 
 struct RawMouseBaseline {
     bool has_abs = false;
     LONG last_abs_x = 0;
     LONG last_abs_y = 0;
+    bool phys_ctrl_down = false;
+    bool phys_alt_down = false;
 };
 
 // 纯分类逻辑（便于离线单元测试）：从 RAWINPUT 过滤掉所有软件注入与无效事件，

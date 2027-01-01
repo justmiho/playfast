@@ -30,6 +30,8 @@
 
 #include "d3d11_renderer.h"
 #include <commctrl.h>
+#include <ole2.h>
+#include <shellapi.h>
 #include "playfast/agent.h"
 #include "playfast/builtin_server.h"
 #include "playfast/client_common.h"
@@ -193,6 +195,186 @@ std::string percent_encode_token(const char *raw)
     return out;
 }
 
+std::string percent_decode_token(std::string_view encoded)
+{
+    auto hex_nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(encoded.size());
+    for (size_t i = 0; i < encoded.size(); ++i) {
+        if (encoded[i] == '%' && i + 2 < encoded.size()) {
+            const int hi = hex_nibble(encoded[i + 1]);
+            const int lo = hex_nibble(encoded[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(encoded[i]);
+    }
+    return out;
+}
+
+// 原生 OLE IDropTarget：让嵌入式 WS_CHILD 视口（哪怕父窗口是 Qt QQuickWindow 已注册 OLE 拖拽目标）
+// 以及独立会话窗口都能直接响应资源管理器文件拖拽、显示“+ 复制”光标并提取完整 UTF-8 路径。
+class SessionOleDropTarget final : public IDropTarget {
+public:
+    using DropCallback = std::function<void(std::vector<std::string> &&paths)>;
+
+    explicit SessionOleDropTarget(DropCallback on_drop) : on_drop_(std::move(on_drop)) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override
+    {
+        if (ppv == nullptr) {
+            return E_POINTER;
+        }
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
+
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG n = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (n == 0) {
+            delete this;
+        }
+        return n;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject *data_obj, DWORD, POINTL, DWORD *effect) override
+    {
+        can_accept_ = has_hdrop(data_obj);
+        if (effect != nullptr) {
+            *effect = can_accept_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD *effect) override
+    {
+        if (effect != nullptr) {
+            *effect = can_accept_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override
+    {
+        can_accept_ = false;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject *data_obj, DWORD, POINTL, DWORD *effect) override
+    {
+        std::vector<std::string> paths;
+        if (data_obj != nullptr) {
+            FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            STGMEDIUM med{};
+            if (SUCCEEDED(data_obj->GetData(&fmt, &med))) {
+                auto hdrop = static_cast<HDROP>(med.hGlobal);
+                if (hdrop != nullptr) {
+                    const UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, nullptr, 0);
+                    for (UINT i = 0; i < count && paths.size() < 512; ++i) {
+                        const UINT wlen = DragQueryFileW(hdrop, i, nullptr, 0);
+                        if (wlen == 0 || wlen > 4096) {
+                            continue;
+                        }
+                        std::wstring wpath(static_cast<size_t>(wlen) + 1, L'\0');
+                        const UINT got = DragQueryFileW(hdrop, i, wpath.data(), wlen + 1);
+                        if (got > 0) {
+                            const int ulen = WideCharToMultiByte(CP_UTF8, 0, wpath.data(), static_cast<int>(got),
+                                                                 nullptr, 0, nullptr, nullptr);
+                            if (ulen > 0) {
+                                std::string u8(static_cast<size_t>(ulen), '\0');
+                                WideCharToMultiByte(CP_UTF8, 0, wpath.data(), static_cast<int>(got), u8.data(), ulen,
+                                                    nullptr, nullptr);
+                                paths.push_back(std::move(u8));
+                            }
+                        }
+                    }
+                }
+                ReleaseStgMedium(&med);
+            }
+        }
+        can_accept_ = false;
+        const bool accepted = !paths.empty();
+        if (effect != nullptr) {
+            *effect = accepted ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        }
+        if (accepted && on_drop_) {
+            on_drop_(std::move(paths));
+        }
+        return S_OK;
+    }
+
+private:
+    static bool has_hdrop(IDataObject *data_obj)
+    {
+        if (data_obj == nullptr) {
+            return false;
+        }
+        FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        return data_obj->QueryGetData(&fmt) == S_OK;
+    }
+
+    std::atomic<ULONG> ref_{1};
+    bool can_accept_ = false;
+    DropCallback on_drop_;
+};
+
+struct ScopedWindowDropTarget {
+    HWND hwnd = nullptr;
+    bool ole_inited = false;
+    bool registered = false;
+
+    void install(HWND target_hwnd, SessionOleDropTarget::DropCallback on_drop)
+    {
+        hwnd = target_hwnd;
+        if (hwnd == nullptr) {
+            return;
+        }
+        const HRESULT hr = OleInitialize(nullptr);
+        if (SUCCEEDED(hr)) {
+            ole_inited = true;
+            auto *dt = new SessionOleDropTarget(std::move(on_drop));
+            if (SUCCEEDED(RegisterDragDrop(hwnd, dt))) {
+                registered = true;
+            }
+            dt->Release();
+        }
+        if (!registered) {
+            DragAcceptFiles(hwnd, TRUE);
+        }
+    }
+
+    void uninstall()
+    {
+        if (registered && hwnd != nullptr && IsWindow(hwnd)) {
+            RevokeDragDrop(hwnd);
+        }
+        registered = false;
+        if (ole_inited) {
+            OleUninitialize();
+            ole_inited = false;
+        }
+        hwnd = nullptr;
+    }
+
+    ~ScopedWindowDropTarget() { uninstall(); }
+};
+
 void print_usage()
 {
     std::fprintf(stderr,
@@ -335,9 +517,8 @@ bool parse_args(int argc, char *argv[], Options &options)
         }
     }
     if (options.use_builtin_server) {
-        if (options.loopback || !options.server_address.empty() || !options.server_key.empty()
-            || options.server_key_stdin) {
-            SDL_Log("--builtin-server cannot be combined with --loopback, --server, or --server-key");
+        if (options.loopback || !options.server_address.empty()) {
+            SDL_Log("--builtin-server cannot be combined with --loopback or --server");
             return false;
         }
         if (!pf::has_builtin_server()) {
@@ -345,12 +526,9 @@ bool parse_args(int argc, char *argv[], Options &options)
             return false;
         }
         options.server_address.assign(pf::builtin_server_address());
-        options.server_key.assign(pf::builtin_server_key());
     } else if (!options.loopback && options.host.empty() && options.server_address.empty()
-               && options.server_key.empty() && !options.server_key_stdin && !options.device_id.empty()
-               && pf::has_builtin_server()) {
+               && !options.device_id.empty() && pf::has_builtin_server()) {
         options.server_address.assign(pf::builtin_server_address());
-        options.server_key.assign(pf::builtin_server_key());
     }
     if (!options.loopback && options.host.empty() && !options.server_address.empty() && !options.device_id.empty()) {
         options.host = options.device_id;
@@ -360,11 +538,14 @@ bool parse_args(int argc, char *argv[], Options &options)
         return false;
     }
     if (options.ui_session) {
-        char line[16]{};
+        char line[64]{};
         if (options.loopback || !options.access_code.empty() || !std::fgets(line, sizeof(line), stdin))
             return false;
         options.access_code = std::string_view(line).substr(0, std::string_view(line).find_first_of("\r\n"));
-        if (options.access_code.size() != 8)
+        const bool valid_guest_code = (options.access_code.size() == 8);
+        const bool valid_owner_secret =
+            (options.access_code.size() == 32 && options.access_code.rfind("pfo_", 0) == 0);
+        if (!valid_guest_code && !valid_owner_secret)
             return false;
     }
     if (options.server_key_stdin && (options.server_address.empty()
@@ -444,6 +625,9 @@ struct EmbedControlState {
     bool mute_on = false;
     bool has_set_key_grab = false;
     bool key_grab_on = true;
+    bool has_set_privacy = false;
+    bool privacy_on = false;
+    std::vector<std::string> pending_dropped_paths;
     bool toggle_rel_mouse = false;
     bool has_ai_mic = false;
     bool ai_mic_on = false;
@@ -658,6 +842,29 @@ void start_embed_stdin_reader(const std::shared_ptr<EmbedControlState> &state)
                 } else if (line == "SET_KEY_GRAB 1" || line == "SET_KEY_GRAB 0") {
                     state->key_grab_on = (line.back() == '1');
                     state->has_set_key_grab = true;
+                } else if (line == "SET_PRIVACY 1" || line == "SET_PRIVACY 0") {
+                    state->privacy_on = (line.back() == '1');
+                    state->has_set_privacy = true;
+                } else if (line.rfind("DROP_FILES ", 0) == 0) {
+                    std::string_view rest = line.substr(11);
+                    size_t pos = 0;
+                    while (pos < rest.size() && state->pending_dropped_paths.size() < 512) {
+                        while (pos < rest.size() && rest[pos] == ' ') {
+                            ++pos;
+                        }
+                        if (pos >= rest.size()) {
+                            break;
+                        }
+                        size_t next_sp = rest.find(' ', pos);
+                        if (next_sp == std::string_view::npos) {
+                            next_sp = rest.size();
+                        }
+                        std::string decoded = percent_decode_token(rest.substr(pos, next_sp - pos));
+                        if (!decoded.empty()) {
+                            state->pending_dropped_paths.push_back(std::move(decoded));
+                        }
+                        pos = next_sp + 1;
+                    }
                 } else if (line == "TOGGLE_REL_MOUSE") {
                     state->toggle_rel_mouse = true;
                 } else if (line == "QUIT") {
@@ -1947,6 +2154,20 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         SDL_Log("could not get the HWND of the session window");
         return 1;
     }
+    SDL_SetEventEnabled(SDL_EVENT_DROP_BEGIN, true);
+    SDL_SetEventEnabled(SDL_EVENT_DROP_FILE, true);
+    SDL_SetEventEnabled(SDL_EVENT_DROP_COMPLETE, true);
+    std::vector<std::string> pending_drop_batch;
+    std::vector<std::string> sdl_drop_batch;
+    bool sdl_drop_in_batch = false;
+    ScopedWindowDropTarget ole_drop_guard;
+    ole_drop_guard.install(hwnd, [&pending_drop_batch](std::vector<std::string> &&paths) {
+        for (auto &p : paths) {
+            if (!p.empty() && pending_drop_batch.size() < 512) {
+                pending_drop_batch.push_back(std::move(p));
+            }
+        }
+    });
 
     std::shared_ptr<EmbedControlState> embed_control;
     struct EmbedClosingGuard {
@@ -2181,10 +2402,20 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
     uint32_t last_reported_grab = UINT32_MAX;
     uint32_t last_reported_target_kbps = UINT32_MAX;
     uint32_t last_reported_abr_disabled = UINT32_MAX;
+    uint32_t last_reported_priv_sup = UINT32_MAX;
+    uint32_t last_reported_priv_on = UINT32_MAX;
+    uint32_t last_reported_xfer_act = UINT32_MAX;
+    uint32_t last_reported_xfer_pct = UINT32_MAX;
+    uint32_t last_reported_xfer_done = UINT32_MAX;
+    uint32_t last_reported_xfer_tot = UINT32_MAX;
+    uint32_t last_reported_xfer_seq = UINT32_MAX;
     uint32_t last_display_modes_serial = 0;
     uint32_t last_reported_locked = UINT32_MAX;
     uint32_t last_reported_can_unlock = UINT32_MAX;
     uint32_t last_unlock_result_serial = 0;
+    uint32_t last_reported_input_blocked = UINT32_MAX;
+    uint32_t last_reported_input_reason = UINT32_MAX;
+    uint32_t last_reported_input_sec = UINT32_MAX;
     bool has_reported_rtt = false;
     bool has_pipeline_ms = false;
     double last_pipeline_ms = 0.0;
@@ -2201,13 +2432,19 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         const uint32_t audio_on = audio_output.active() ? 1u : 0u;
         const uint32_t mute_on = (audio_output.active() && audio_output.muted()) ? 1u : 0u;
         const uint32_t grab_on = sys_key_grabber.enabled() ? 1u : 0u;
+        const uint32_t priv_sup = net.privacy_screen_supported != 0 ? 1u : 0u;
+        const uint32_t priv_on = net.privacy_screen_enabled != 0 ? 1u : 0u;
+        const uint32_t xfer_act = net.transfer_active != 0 ? 1u : 0u;
         std::fprintf(stdout,
                      "PF_TOOLBAR res=%ux%u lat=%.1f rtt=%.1f codec=%u chroma444=%u mask=%u disp=%u disp_count=%u "
-                     "conn=%u audio=%u mute=%u grab=%u target_kbps=%u rx_kbps=%u abr_disabled=%u\n",
+                     "conn=%u audio=%u mute=%u grab=%u target_kbps=%u rx_kbps=%u abr_disabled=%u "
+                     "priv_sup=%u priv_on=%u xfer_act=%u xfer_pct=%u xfer_done=%u xfer_tot=%u xfer_seq=%u\n",
                      eff_w, eff_h, lat_ms, rtt_ms, static_cast<unsigned int>(net.negotiated_codec),
                      net.negotiated_chroma_444 != 0 ? 1u : 0u, net.common_format_mask, net.active_display_index,
                      net.display_count, static_cast<unsigned int>(net.connection_mode), audio_on, mute_on, grab_on,
-                     net.target_bitrate_kbps, net.rx_bitrate_kbps, net.abr_disabled != 0 ? 1u : 0u);
+                     net.target_bitrate_kbps, net.rx_bitrate_kbps, net.abr_disabled != 0 ? 1u : 0u,
+                     priv_sup, priv_on, xfer_act, net.transfer_progress_permille, net.transfer_files_done,
+                     net.transfer_files_total, net.transfer_completed_serial);
         std::fflush(stdout);
         last_reported_w = eff_w;
         last_reported_h = eff_h;
@@ -2222,6 +2459,13 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
         last_reported_grab = grab_on;
         last_reported_target_kbps = net.target_bitrate_kbps;
         last_reported_abr_disabled = net.abr_disabled != 0 ? 1u : 0u;
+        last_reported_priv_sup = priv_sup;
+        last_reported_priv_on = priv_on;
+        last_reported_xfer_act = xfer_act;
+        last_reported_xfer_pct = net.transfer_progress_permille;
+        last_reported_xfer_done = net.transfer_files_done;
+        last_reported_xfer_tot = net.transfer_files_total;
+        last_reported_xfer_seq = net.transfer_completed_serial;
         has_reported_rtt = rtt_ms >= 0.0;
         toolbar_state_dirty = false;
     };
@@ -2512,6 +2756,9 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             bool next_mute = false;
             bool apply_set_key_grab = false;
             bool next_key_grab = true;
+            bool apply_set_privacy = false;
+            bool next_privacy = false;
+            std::vector<std::string> stdin_dropped_paths;
             bool apply_toggle_rel_mouse = false;
             bool apply_ai_mic = false;
             bool next_ai_mic = false;
@@ -2586,6 +2833,14 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                     apply_set_key_grab = true;
                     next_key_grab = embed_control->key_grab_on;
                     embed_control->has_set_key_grab = false;
+                }
+                if (embed_control->has_set_privacy) {
+                    apply_set_privacy = true;
+                    next_privacy = embed_control->privacy_on;
+                    embed_control->has_set_privacy = false;
+                }
+                if (!embed_control->pending_dropped_paths.empty()) {
+                    stdin_dropped_paths.swap(embed_control->pending_dropped_paths);
                 }
                 if (embed_control->toggle_rel_mouse) {
                     apply_toggle_rel_mouse = true;
@@ -2714,6 +2969,22 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             if (apply_set_key_grab) {
                 sys_key_grabber.set_enabled(next_key_grab);
                 toolbar_state_dirty = true;
+            }
+            if (apply_set_privacy) {
+                const pf_result pr = pf_session_set_privacy_screen(session.get(), next_privacy ? 1u : 0u);
+                if (pr == PF_OK) {
+                    toolbar_state_dirty = true;
+                    SDL_Log("requesting remote privacy screen: %s", next_privacy ? "on" : "off");
+                } else {
+                    SDL_Log("set_privacy_screen(%s) rejected: %s", next_privacy ? "on" : "off", pf_result_string(pr));
+                }
+            }
+            if (!stdin_dropped_paths.empty()) {
+                for (auto &p : stdin_dropped_paths) {
+                    if (!p.empty() && pending_drop_batch.size() < 512) {
+                        pending_drop_batch.push_back(std::move(p));
+                    }
+                }
             }
             if (apply_toggle_rel_mouse) {
                 cursor_controller.toggle_user_pause();
@@ -2911,11 +3182,55 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
             case SDL_EVENT_WINDOW_EXPOSED:
                 redraw = true;
                 break;
+            case SDL_EVENT_DROP_BEGIN:
+                sdl_drop_in_batch = true;
+                sdl_drop_batch.clear();
+                break;
+            case SDL_EVENT_DROP_FILE:
+                if (event.drop.data != nullptr && event.drop.data[0] != '\0') {
+                    if (sdl_drop_in_batch) {
+                        if (sdl_drop_batch.size() < 512) {
+                            sdl_drop_batch.emplace_back(event.drop.data);
+                        }
+                    } else if (pending_drop_batch.size() < 512) {
+                        pending_drop_batch.emplace_back(event.drop.data);
+                    }
+                }
+                break;
+            case SDL_EVENT_DROP_COMPLETE:
+                sdl_drop_in_batch = false;
+                for (auto &p : sdl_drop_batch) {
+                    if (!p.empty() && pending_drop_batch.size() < 512) {
+                        pending_drop_batch.push_back(std::move(p));
+                    }
+                }
+                sdl_drop_batch.clear();
+                break;
             default:
                 break;
             }
         }
         live.in_poll = false;
+        if (!pending_drop_batch.empty()) {
+            std::vector<const char *> c_paths;
+            c_paths.reserve(pending_drop_batch.size());
+            for (const auto &p : pending_drop_batch) {
+                if (!p.empty()) {
+                    c_paths.push_back(p.c_str());
+                }
+            }
+            if (!c_paths.empty()) {
+                const pf_result dr =
+                    pf_session_send_dropped_paths(session.get(), c_paths.data(), static_cast<uint32_t>(c_paths.size()));
+                if (dr == PF_OK) {
+                    toolbar_state_dirty = true;
+                    SDL_Log("sending %zu dropped path(s) to remote host Downloads\\Playfast", c_paths.size());
+                } else {
+                    SDL_Log("send_dropped_paths rejected: %s", pf_result_string(dr));
+                }
+            }
+            pending_drop_batch.clear();
+        }
         for (const auto &gev : sys_key_grabber.drain_events()) {
             flush_relative_motion();
             if (gev.scancode != 0 && gev.scancode <= 0xFFFFu) {
@@ -3019,6 +3334,24 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                 std::fprintf(stdout, "PF_DESKTOP_BLOCKED %d\n", desktop_blocked_now ? 1 : 0);
                 std::fflush(stdout);
             }
+            if (options.ui_session && reported_authentication) {
+                const uint32_t b_flag = blocked_now ? 1u : 0u;
+                const uint32_t b_reason = blocked_now ? static_cast<uint32_t>(reason_now) : 0u;
+                const uint32_t b_sec = (blocked_now && reason_now == PF_INPUT_BLOCK_LOCAL_USER)
+                    ? ((net.remote_input_block_remaining_ms > 0u)
+                           ? ((net.remote_input_block_remaining_ms + 999u) / 1000u)
+                           : 1u)
+                    : 0u;
+                if (b_flag != last_reported_input_blocked || b_reason != last_reported_input_reason
+                    || b_sec != last_reported_input_sec) {
+                    last_reported_input_blocked = b_flag;
+                    last_reported_input_reason = b_reason;
+                    last_reported_input_sec = b_sec;
+                    std::fprintf(stdout, "PF_INPUT_BLOCKED blocked=%u reason=%u remaining_ms=%u\n", b_flag, b_reason,
+                                 blocked_now ? net.remote_input_block_remaining_ms : 0u);
+                    std::fflush(stdout);
+                }
+            }
             if (blocked_now != last_remote_blocked || reason_now != last_block_reason) {
                 if (blocked_now && reason_now == PF_INPUT_BLOCK_LOCAL_USER) {
                     SDL_Log("remote input paused: host local keyboard/mouse active (%u ms)",
@@ -3093,6 +3426,9 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                     const uint32_t cur_audio_on = audio_output.active() ? 1u : 0u;
                     const uint32_t cur_mute_on = (audio_output.active() && audio_output.muted()) ? 1u : 0u;
                     const uint32_t cur_grab_on = sys_key_grabber.enabled() ? 1u : 0u;
+                    const uint32_t cur_priv_sup = net.privacy_screen_supported != 0 ? 1u : 0u;
+                    const uint32_t cur_priv_on = net.privacy_screen_enabled != 0 ? 1u : 0u;
+                    const uint32_t cur_xfer_act = net.transfer_active != 0 ? 1u : 0u;
                     const bool fields_changed = toolbar_state_dirty || current_frame_w != last_reported_w
                         || current_frame_h != last_reported_h || net.negotiated_codec != last_reported_codec
                         || net.negotiated_chroma_444 != last_reported_chroma_444
@@ -3105,6 +3441,13 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
                         || cur_grab_on != last_reported_grab
                         || net.target_bitrate_kbps != last_reported_target_kbps
                         || (net.abr_disabled != 0 ? 1u : 0u) != last_reported_abr_disabled
+                        || cur_priv_sup != last_reported_priv_sup
+                        || cur_priv_on != last_reported_priv_on
+                        || cur_xfer_act != last_reported_xfer_act
+                        || net.transfer_progress_permille != last_reported_xfer_pct
+                        || net.transfer_files_done != last_reported_xfer_done
+                        || net.transfer_files_total != last_reported_xfer_tot
+                        || net.transfer_completed_serial != last_reported_xfer_seq
                         || (rtt_ms >= 0.0 && !has_reported_rtt);
                     if (fields_changed && (net.connected != 0 || net.negotiated_codec != 0 || current_frame_w > 0)) {
                         emit_toolbar_state(net, current_frame_w, current_frame_h, latest_latency_ms, rtt_ms);
@@ -3125,6 +3468,7 @@ extern "C" PF_SESSION_API int pf_run_session(int argc, char *argv[])
     }
 
     cursor_controller.reset();
+    ole_drop_guard.uninstall();
     SDL_RemoveEventWatch(live_redraw_watch, &live);
 
     if (!failure.empty() && options.duration_s == 0 && !options.ui_session) {

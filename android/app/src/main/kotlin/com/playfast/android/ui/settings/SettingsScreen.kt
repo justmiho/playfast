@@ -1,108 +1,468 @@
 package com.playfast.android.ui.settings
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Devices
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Keyboard
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.playfast.android.data.AgentSettings
 import com.playfast.android.data.AppUpdateLogic
 import com.playfast.android.data.AppUpdateUiState
-import com.playfast.android.data.ServerAddressParser
 import com.playfast.android.data.ServerPreferences
 import com.playfast.android.nativebridge.HardwareCodecReport
+import com.playfast.android.nativebridge.PlayfastClientNative
 import com.playfast.android.ui.PlatformCapabilities
 import com.playfast.android.ui.agent.AgentSettingsForm
 import com.playfast.android.ui.agent.AgentSettingsSaveRequest
-import com.playfast.android.ui.components.PlayfastLogoMark
-import com.playfast.android.ui.components.PlayfastWordmark
-import com.playfast.android.ui.home.textFieldColors
-import com.playfast.android.ui.theme.LocalPlayfastPalette
-import com.playfast.android.ui.theme.PlayfastPalette
+import com.playfast.android.ui.components.PfAvatar
+import com.playfast.android.ui.components.PfBrandMark
+import com.playfast.android.ui.components.PfButtonSize
+import com.playfast.android.ui.components.PfChip
+import com.playfast.android.ui.components.PfCtaButton
+import com.playfast.android.ui.components.PfGlassButton
+import com.playfast.android.ui.components.PfHairline
+import com.playfast.android.ui.components.PfIcon
+import com.playfast.android.ui.components.PfIconButton
+import com.playfast.android.ui.components.PfIconName
+import com.playfast.android.ui.components.PfInput
+import com.playfast.android.ui.components.PfModalDialog
+import com.playfast.android.ui.components.PfOptionPills
+import com.playfast.android.ui.components.PfProgressBar
+import com.playfast.android.ui.components.PfSectionTitle
+import com.playfast.android.ui.components.PfSegmentedControl
+import com.playfast.android.ui.components.PfSemanticKind
+import com.playfast.android.ui.components.PfSpinner
+import com.playfast.android.ui.components.PfStatusDot
+import com.playfast.android.ui.components.PfSwitch
+import com.playfast.android.ui.components.PfThemePreviewPicker
+import com.playfast.android.ui.components.PfWallpaper
+import com.playfast.android.ui.components.pfBackdropBlur
+import com.playfast.android.ui.components.pfGlass
+import com.playfast.android.ui.components.pfInset
+import com.playfast.android.ui.theme.LocalPlayfastGlass
 import com.playfast.android.ui.theme.ThemeMode
+import com.playfast.android.ui.theme.tabular
+import kotlin.math.roundToInt
 
-private data class SettingsTabItem(
+internal data class MobileSettingsCategory(
     val id: String,
+    val icon: PfIconName,
     val label: String,
-    val icon: ImageVector,
 )
 
+internal fun buildSettingsCategories(capabilities: PlatformCapabilities): List<MobileSettingsCategory> = buildList {
+    add(MobileSettingsCategory("display", PfIconName.MONITOR, "显示"))
+    add(MobileSettingsCategory("control", PfIconName.KBD, "控制"))
+    add(MobileSettingsCategory("network", PfIconName.GLOBE, "网络"))
+    add(MobileSettingsCategory("agent", PfIconName.SPARK, "AI 助手"))
+    if (capabilities.supportsWindowsService) {
+        add(MobileSettingsCategory("service", PfIconName.SHIELD, "系统服务"))
+    }
+    add(MobileSettingsCategory("about", PfIconName.INFO, "关于"))
+}
+
 /**
- * 独立全屏多 Tab 设置页（严格对齐桌面 app/SettingsPage.qml 与 PlatformCapabilities 开关）。
- * 宽屏/横屏（>= 680.dp）显示左侧边栏，竖屏显示顶部横向标签栏。
+ * 1:1 复刻原型 `mSettingsList()`（Tab 2 根页面：标题 `设置` + 顶部账号卡 + 5 行分类列表）。
+ */
+@Composable
+fun SettingsRootContent(
+    prefs: ServerPreferences,
+    appUpdate: AppUpdateUiState,
+    capabilities: PlatformCapabilities = PlatformCapabilities.AndroidController,
+    onOpenSubPage: (subPageId: String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val g = LocalPlayfastGlass.current
+    val categories = remember(capabilities) { buildSettingsCategories(capabilities) }
+    val hasUpdateDot = appUpdate.updateAvailable || appUpdate.readyToInstall
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 116.dp),
+    ) {
+        // .m-top
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "设置",
+                color = g.ink,
+                fontSize = g.type.pageTitle,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.6).sp,
+            )
+        }
+
+        // Top Account Card -> opens "network" sub-page
+        val accountShape = RoundedCornerShape(g.radii.card)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .pfGlass(shape = accountShape, strong = false)
+                .clip(accountShape)
+                .clickable { onOpenSubPage("network") }
+                .padding(horizontal = 14.dp, vertical = 15.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            PfAvatar(
+                letter = if (prefs.isAccountLoggedIn) prefs.accountUsername.ifBlank { "A" } else "?",
+                size = 44.dp,
+                inactive = !prefs.isAccountLoggedIn,
+                statusDot = if (prefs.isAccountLoggedIn) PfSemanticKind.OK else null,
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = if (prefs.isAccountLoggedIn) prefs.accountUsername else "未登录",
+                    color = g.ink,
+                    fontSize = g.type.accountTitle,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (prefs.hasConfiguredServer) prefs.displayServerAddress else "请先填写中转服务器",
+                    color = g.muted,
+                    fontSize = g.type.label,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            PfIcon(name = PfIconName.CHEV, tint = g.faint, size = 16.dp)
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        // 5-Row Category List (.glass.m-list)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .pfGlass(shape = RoundedCornerShape(g.radii.card), strong = false)
+                .padding(vertical = 4.dp),
+        ) {
+            categories.forEachIndexed { index, cat ->
+                if (index > 0) {
+                    PfHairline(startIndent = 60.dp, endIndent = 14.dp)
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenSubPage(cat.id) }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .pfInset(shape = RoundedCornerShape(g.radii.glyphSm)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        PfIcon(name = cat.icon, tint = g.ink, size = 17.dp)
+                    }
+                    Text(
+                        text = cat.label,
+                        color = g.ink,
+                        fontSize = g.type.rowTitle,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (cat.id == "about" && hasUpdateDot) {
+                        PfStatusDot(kind = PfSemanticKind.ACCENT)
+                    }
+                    PfIcon(name = PfIconName.CHEV, tint = g.faint, size = 15.dp)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 1:1 复刻原型 `mSettingsPage(title, badge, sections)`（隐藏底部 TabBar 的设置二级页面）。
+ */
+@Composable
+fun SettingsSubPageContent(
+    subPageId: String,
+    prefs: ServerPreferences,
+    codecReport: HardwareCodecReport,
+    appVersion: String,
+    appUpdate: AppUpdateUiState = AppUpdateUiState(),
+    serverAuthBusy: Boolean = false,
+    serverProbeBusy: Boolean = false,
+    serverProbeError: String = "",
+    focusServerInput: Boolean = false,
+    onConsumedServerInputFocus: () -> Unit = {},
+    agentSettings: AgentSettings,
+    agentSaveNotice: String,
+    agentSaveNoticeOk: Boolean,
+    agentSaving: Boolean = false,
+    playbookCount: Int = 0,
+    sessionActive: Boolean = false,
+    capabilities: PlatformCapabilities = PlatformCapabilities.AndroidController,
+    onBack: () -> Unit,
+    onThemeModeChange: (String) -> Unit,
+    onUpdateStreamDefaults: (resolutionMode: String, bitrateMode: String, bitrateKbps: Int) -> Unit = { _, _, _ -> },
+    onUpdateControlDefaults: (defaultTouchpad: Boolean, defaultMuted: Boolean) -> Unit,
+    onSaveServerConfig: (rawServerInput: String) -> Unit = {},
+    onRequestServerAuth: (mode: String) -> Unit = {},
+    onLogoutServerAccount: () -> Unit = {},
+    onRequestDeleteAccountDialog: () -> Unit = {},
+    onClearServerAuthNotice: () -> Unit = {},
+    onUpdateForceRelay: (Boolean) -> Unit = {},
+    onSaveAgentSettings: (AgentSettingsSaveRequest) -> Unit,
+    onClearAgentPlaybook: () -> Unit = {},
+    onResolveSavedAgentChannelKey: (String) -> String = { "" },
+    onSelectUpdateSource: (sourceId: String, customUrl: String) -> Unit = { _, _ -> },
+    onCheckForUpdates: () -> Unit = {},
+    onStartAppUpdate: () -> Unit = {},
+    onCancelAppUpdate: () -> Unit = {},
+    onInstallDownloadedUpdate: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    BackHandler(onBack = onBack)
+    val g = LocalPlayfastGlass.current
+    val title = when (subPageId) {
+        "display" -> "显示"
+        "control" -> "控制"
+        "network" -> "网络"
+        "agent", "ai" -> "AI 助手"
+        "about" -> "关于"
+        else -> "显示"
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        // .m-back
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            PfIconButton(
+                icon = PfIconName.BACK,
+                onClick = onBack,
+                buttonSize = 34.dp,
+                iconSize = 20.dp,
+                tintOverride = g.ink,
+                contentDescription = "返回",
+                modifier = Modifier.offset(x = (-6).dp),
+            )
+            Text(
+                text = title,
+                color = g.ink,
+                fontSize = g.type.subPageTitle,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.weight(1f))
+            if (subPageId == "network") {
+                when {
+                    serverProbeBusy || serverAuthBusy -> PfChip(
+                        text = "正在连接…",
+                        kind = PfSemanticKind.NEUTRAL,
+                        small = true,
+                        busy = true,
+                    )
+                    prefs.isAccountLoggedIn -> PfChip(
+                        text = "已登录",
+                        kind = PfSemanticKind.OK,
+                        small = true,
+                    )
+                    prefs.hasConfiguredServer -> PfChip(
+                        text = "未登录",
+                        kind = PfSemanticKind.NEUTRAL,
+                        small = true,
+                    )
+                    else -> PfChip(
+                        text = "未填写",
+                        kind = PfSemanticKind.WARN,
+                        small = true,
+                    )
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 40.dp),
+        ) {
+            when (subPageId) {
+                "display" -> DisplaySettingsSubPage(
+                    prefs = prefs,
+                    onThemeModeChange = onThemeModeChange,
+                    onUpdateStreamDefaults = onUpdateStreamDefaults,
+                )
+                "control" -> ControlSettingsSubPage(
+                    prefs = prefs,
+                    capabilities = capabilities,
+                    onUpdateControlDefaults = onUpdateControlDefaults,
+                )
+                "network" -> NetworkSettingsSubPage(
+                    prefs = prefs,
+                    serverAuthBusy = serverAuthBusy,
+                    serverProbeBusy = serverProbeBusy,
+                    serverProbeError = serverProbeError,
+                    focusServerInput = focusServerInput,
+                    onConsumedServerInputFocus = onConsumedServerInputFocus,
+                    onSaveServerConfig = onSaveServerConfig,
+                    onRequestServerAuth = onRequestServerAuth,
+                    onLogoutServerAccount = onLogoutServerAccount,
+                    onRequestDeleteAccountDialog = onRequestDeleteAccountDialog,
+                    onClearServerAuthNotice = onClearServerAuthNotice,
+                    onUpdateForceRelay = onUpdateForceRelay,
+                )
+                "agent", "ai" -> AgentSettingsForm(
+                    settings = agentSettings,
+                    saveNotice = agentSaveNotice,
+                    saveNoticeOk = agentSaveNoticeOk,
+                    saving = agentSaving,
+                    onSave = onSaveAgentSettings,
+                    playbookCount = playbookCount,
+                    canClearPlaybook = sessionActive,
+                    onClearPlaybook = onClearAgentPlaybook,
+                    onResolveSavedChannelKey = onResolveSavedAgentChannelKey,
+                )
+                "about" -> AboutSettingsSubPage(
+                    prefs = prefs,
+                    codecReport = codecReport,
+                    appVersion = appVersion,
+                    updateState = appUpdate,
+                    onSelectUpdateSource = onSelectUpdateSource,
+                    onCheckForUpdates = onCheckForUpdates,
+                    onStartAppUpdate = onStartAppUpdate,
+                    onCancelAppUpdate = onCancelAppUpdate,
+                    onInstallDownloadedUpdate = onInstallDownloadedUpdate,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 1:1 复刻原型 `d-del-account` 注销账号模态弹窗。
+ */
+@Composable
+fun DeleteAccountModalDialog(
+    serverAuthBusy: Boolean,
+    serverAuthNotice: String,
+    onDismiss: () -> Unit,
+    onConfirmDelete: (currentPassword: String) -> Unit,
+) {
+    val g = LocalPlayfastGlass.current
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+
+    PfModalDialog(
+        title = "注销账号",
+        subtitle = "账号和设备绑定将被永久删除。",
+        onDismiss = { if (!serverAuthBusy) onDismiss() },
+        dismissEnabled = !serverAuthBusy,
+        centered = false,
+        actions = {
+            PfGlassButton(
+                text = "取消",
+                size = PfButtonSize.SMALL,
+                enabled = !serverAuthBusy,
+                onClick = onDismiss,
+            )
+            PfCtaButton(
+                text = if (serverAuthBusy) "正在注销…" else "确认注销",
+                size = PfButtonSize.SMALL,
+                danger = true,
+                busy = serverAuthBusy,
+                enabled = !serverAuthBusy && password.isNotEmpty(),
+                onClick = { onConfirmDelete(password) },
+            )
+        },
+    ) {
+        Spacer(Modifier.height(14.dp))
+        PfInput(
+            value = password,
+            onValueChange = { password = it },
+            placeholder = "当前密码",
+            leadingIcon = PfIconName.LOCK,
+            isPassword = true,
+            passwordVisible = showPassword,
+            onTogglePasswordVisible = { showPassword = !showPassword },
+            enabled = !serverAuthBusy,
+            isError = serverAuthNotice.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (serverAuthNotice.isNotEmpty()) {
+            Text(
+                text = serverAuthNotice,
+                color = g.err,
+                fontSize = g.type.label,
+                modifier = Modifier.padding(start = 4.dp, top = 8.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 独立入口封装（供外部直接打开某个设置子页时使用）。
  */
 @Composable
 fun SettingsScreen(
     initialTab: String,
     prefs: ServerPreferences,
-    hasBuiltinServer: Boolean,
-    builtinServerAddress: String,
     codecReport: HardwareCodecReport,
     appVersion: String,
     appUpdate: AppUpdateUiState = AppUpdateUiState(),
+    serverAuthBusy: Boolean = false,
+    serverAuthNotice: String = "",
+    serverProbeBusy: Boolean = false,
+    serverProbeError: String = "",
     agentSettings: AgentSettings,
     agentSaveNotice: String,
     agentSaveNoticeOk: Boolean,
@@ -113,12 +473,12 @@ fun SettingsScreen(
     onThemeModeChange: (String) -> Unit,
     onUpdateStreamDefaults: (resolutionMode: String, bitrateMode: String, bitrateKbps: Int) -> Unit = { _, _, _ -> },
     onUpdateControlDefaults: (defaultTouchpad: Boolean, defaultMuted: Boolean) -> Unit,
-    onSaveNetworkSettings: (
-        customAddr: String,
-        customKey: String,
-        clearCustom: Boolean,
-        forceRelay: Boolean,
-    ) -> String,
+    onSaveServerConfig: (rawServerInput: String) -> Unit = {},
+    onRequestServerAuth: (mode: String) -> Unit = {},
+    onLogoutServerAccount: () -> Unit = {},
+    onDeleteServerAccount: (currentPassword: String) -> Unit = {},
+    onClearServerAuthNotice: () -> Unit = {},
+    onUpdateForceRelay: (Boolean) -> Unit = {},
     onSaveAgentSettings: (AgentSettingsSaveRequest) -> Unit,
     onClearAgentPlaybook: () -> Unit = {},
     onResolveSavedAgentChannelKey: (String) -> String = { "" },
@@ -128,739 +488,430 @@ fun SettingsScreen(
     onCancelAppUpdate: () -> Unit = {},
     onInstallDownloadedUpdate: () -> Unit = {},
 ) {
-    BackHandler(onBack = onBack)
-    val palette = LocalPlayfastPalette.current
+    var activeSubPage by remember(initialTab) { mutableStateOf(initialTab.ifEmpty { null }) }
+    var deleteDialogOpen by remember { mutableStateOf(false) }
 
-    val tabs = remember(capabilities) {
-        buildList {
-            add(SettingsTabItem("display", "显示", Icons.Default.Devices))
-            add(SettingsTabItem("control", "控制", Icons.Default.Keyboard))
-            add(SettingsTabItem("network", "网络", Icons.Default.Language))
-            add(SettingsTabItem("agent", "AI 助手", Icons.Default.AutoAwesome))
-            if (capabilities.supportsWindowsService) {
-                add(SettingsTabItem("service", "系统服务", Icons.Default.Shield))
-            }
-            add(SettingsTabItem("about", "关于", Icons.Default.Info))
+    LaunchedEffect(prefs.isAccountLoggedIn) {
+        if (!prefs.isAccountLoggedIn && deleteDialogOpen) {
+            deleteDialogOpen = false
         }
-    }
-    var currentTab by remember(initialTab) {
-        mutableStateOf(if (tabs.any { it.id == initialTab }) initialTab else "display")
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = palette.bg) {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize().systemBarsPadding()) {
-            val wide = maxWidth >= 680.dp
-            if (wide) {
-                Row(modifier = Modifier.fillMaxSize()) {
-                    // 左侧导航栏（对齐桌面 SettingsPage.qml）
-                    Column(
-                        modifier = Modifier
-                            .width(210.dp)
-                            .fillMaxHeight()
-                            .background(palette.sidebarBg)
-                            .padding(horizontal = 12.dp, vertical = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.padding(start = 2.dp, bottom = 14.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(palette.panel)
-                                    .border(1.dp, palette.line, RoundedCornerShape(8.dp))
-                                    .clickable(onClick = onBack),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "返回首页",
-                                    tint = palette.ink,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                            Text(
-                                text = "设置",
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.ink,
-                            )
-                        }
-                        tabs.forEach { item ->
-                            val selected = currentTab == item.id
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (selected) palette.accent.copy(alpha = if (palette.isDark) 0.2f else 0.12f) else Color.Transparent)
-                                    .clickable { currentTab = item.id }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Icon(
-                                    item.icon,
-                                    contentDescription = null,
-                                    tint = if (selected) palette.accent else palette.muted,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = item.label,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (selected) palette.accent else palette.ink,
-                                )
-                            }
-                        }
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .fillMaxHeight()
-                            .background(palette.line),
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 28.dp, vertical = 22.dp),
-                        contentAlignment = Alignment.TopCenter,
-                    ) {
-                        SettingsTabBody(
-                            currentTab = currentTab,
-                            palette = palette,
-                            prefs = prefs,
-                            hasBuiltinServer = hasBuiltinServer,
-                            builtinServerAddress = builtinServerAddress,
-                            codecReport = codecReport,
-                            appVersion = appVersion,
-                            appUpdate = appUpdate,
-                            agentSettings = agentSettings,
-                            agentSaveNotice = agentSaveNotice,
-                            agentSaveNoticeOk = agentSaveNoticeOk,
-                            playbookCount = playbookCount,
-                            sessionActive = sessionActive,
-                            capabilities = capabilities,
-                            onThemeModeChange = onThemeModeChange,
-                            onUpdateStreamDefaults = onUpdateStreamDefaults,
-                            onUpdateControlDefaults = onUpdateControlDefaults,
-                            onSaveNetworkSettings = onSaveNetworkSettings,
-                            onSaveAgentSettings = onSaveAgentSettings,
-                            onClearAgentPlaybook = onClearAgentPlaybook,
-                            onResolveSavedAgentChannelKey = onResolveSavedAgentChannelKey,
-                            onSelectUpdateSource = onSelectUpdateSource,
-                            onCheckForUpdates = onCheckForUpdates,
-                            onStartAppUpdate = onStartAppUpdate,
-                            onCancelAppUpdate = onCancelAppUpdate,
-                            onInstallDownloadedUpdate = onInstallDownloadedUpdate,
-                            modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
-                        )
-                    }
-                }
-            } else {
-                // 竖屏：顶部标题栏 + 横向标签条
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.sidebarBg)
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回首页", tint = palette.ink)
-                        }
-                        Text("设置", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.sidebarBg)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        tabs.forEach { item ->
-                            val selected = currentTab == item.id
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(if (selected) palette.accent else palette.panel)
-                                    .border(1.dp, if (selected) palette.accent else palette.line, RoundedCornerShape(50))
-                                    .clickable { currentTab = item.id }
-                                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    item.icon,
-                                    contentDescription = null,
-                                    tint = if (selected) palette.onAccent else palette.muted,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text(
-                                    item.label,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (selected) palette.onAccent else palette.ink,
-                                )
-                            }
-                        }
-                    }
-                    HorizontalDivider(color = palette.line)
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 18.dp),
-                    ) {
-                        SettingsTabBody(
-                            currentTab = currentTab,
-                            palette = palette,
-                            prefs = prefs,
-                            hasBuiltinServer = hasBuiltinServer,
-                            builtinServerAddress = builtinServerAddress,
-                            codecReport = codecReport,
-                            appVersion = appVersion,
-                            appUpdate = appUpdate,
-                            agentSettings = agentSettings,
-                            agentSaveNotice = agentSaveNotice,
-                            agentSaveNoticeOk = agentSaveNoticeOk,
-                            playbookCount = playbookCount,
-                            sessionActive = sessionActive,
-                            capabilities = capabilities,
-                            onThemeModeChange = onThemeModeChange,
-                            onUpdateStreamDefaults = onUpdateStreamDefaults,
-                            onUpdateControlDefaults = onUpdateControlDefaults,
-                            onSaveNetworkSettings = onSaveNetworkSettings,
-                            onSaveAgentSettings = onSaveAgentSettings,
-                            onClearAgentPlaybook = onClearAgentPlaybook,
-                            onResolveSavedAgentChannelKey = onResolveSavedAgentChannelKey,
-                            onSelectUpdateSource = onSelectUpdateSource,
-                            onCheckForUpdates = onCheckForUpdates,
-                            onStartAppUpdate = onStartAppUpdate,
-                            onCancelAppUpdate = onCancelAppUpdate,
-                            onInstallDownloadedUpdate = onInstallDownloadedUpdate,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SettingsTabBody(
-    currentTab: String,
-    palette: PlayfastPalette,
-    prefs: ServerPreferences,
-    hasBuiltinServer: Boolean,
-    builtinServerAddress: String,
-    codecReport: HardwareCodecReport,
-    appVersion: String,
-    appUpdate: AppUpdateUiState,
-    agentSettings: AgentSettings,
-    agentSaveNotice: String,
-    agentSaveNoticeOk: Boolean,
-    playbookCount: Int,
-    sessionActive: Boolean,
-    capabilities: PlatformCapabilities,
-    onThemeModeChange: (String) -> Unit,
-    onUpdateStreamDefaults: (String, String, Int) -> Unit,
-    onUpdateControlDefaults: (Boolean, Boolean) -> Unit,
-    onSaveNetworkSettings: (String, String, Boolean, Boolean) -> String,
-    onSaveAgentSettings: (AgentSettingsSaveRequest) -> Unit,
-    onClearAgentPlaybook: () -> Unit,
-    onResolveSavedAgentChannelKey: (String) -> String,
-    onSelectUpdateSource: (String, String) -> Unit,
-    onCheckForUpdates: () -> Unit,
-    onStartAppUpdate: () -> Unit,
-    onCancelAppUpdate: () -> Unit,
-    onInstallDownloadedUpdate: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        when (currentTab) {
-            "display" -> DisplaySettingsTab(palette, prefs, onThemeModeChange, onUpdateStreamDefaults)
-            "control" -> ControlSettingsTab(palette, prefs, capabilities, onUpdateControlDefaults)
-            "network" -> NetworkSettingsTab(palette, prefs, hasBuiltinServer, builtinServerAddress, onSaveNetworkSettings)
-            "agent" -> {
-                Text("AI 助手", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-                SettingsCard(palette) {
-                    AgentSettingsForm(
-                        settings = agentSettings,
-                        saveNotice = agentSaveNotice,
-                        saveNoticeOk = agentSaveNoticeOk,
-                        saving = false,
-                        onSave = onSaveAgentSettings,
-                        saveButtonText = "保存 AI 配置",
-                        playbookCount = playbookCount,
-                        canClearPlaybook = sessionActive,
-                        onClearPlaybook = onClearAgentPlaybook,
-                        onResolveSavedChannelKey = onResolveSavedAgentChannelKey,
-                    )
-                }
-            }
-            "about" -> AboutSettingsTab(
-                palette = palette,
-                prefs = prefs,
-                codecReport = codecReport,
-                appVersion = appVersion,
-                updateState = appUpdate,
-                onSelectUpdateSource = onSelectUpdateSource,
-                onCheckForUpdates = onCheckForUpdates,
-                onStartAppUpdate = onStartAppUpdate,
-                onCancelAppUpdate = onCancelAppUpdate,
-                onInstallDownloadedUpdate = onInstallDownloadedUpdate,
-            )
-        }
-        Spacer(Modifier.height(20.dp))
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DisplaySettingsTab(
-    palette: PlayfastPalette,
-    prefs: ServerPreferences,
-    onThemeModeChange: (String) -> Unit,
-    onUpdateStreamDefaults: (String, String, Int) -> Unit,
-) {
-    val activeMode = ThemeMode.fromId(prefs.themeMode)
-    var sliderMbps by remember(prefs.bitrateKbps) {
-        mutableFloatStateOf((prefs.bitrateKbps / 1000f).coerceIn(2f, 100f))
-    }
-    Text("显示", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-    SettingsCard(palette) {
-        Text("颜色模式", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-        Text("使用浅色或深色模式，或跟随系统设置", fontSize = 12.sp, color = palette.muted)
-        Spacer(Modifier.height(4.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            ThemeMode.entries.forEach { mode ->
-                ThemeMockOption(
-                    mode = mode,
-                    selected = activeMode == mode,
-                    palette = palette,
-                    onClick = { onThemeModeChange(mode.id) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-    SettingsCard(palette) {
-        Text("默认远程分辨率", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-        Text(
-            "默认按被控端物理分辨率原生传输，避免降采样变糊；弱网时可改为自适应窗口或上限档位。会话中也可热切远端系统物理分辨率。",
-            fontSize = 12.sp,
-            color = palette.muted,
-            lineHeight = 18.sp,
-        )
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            listOf(
-                "native" to "原生物理分辨率",
-                "adaptive" to "自适应窗口",
-                "cap_2160p" to "上限 4K",
-                "cap_1440p" to "上限 2K",
-                "cap_1080p" to "上限 1080p",
-                "cap_720p" to "上限 720p",
-            ).forEach { (id, label) ->
-                val selected = prefs.resolutionMode == id
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(
-                            if (selected) palette.accent.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
-                            else palette.inset,
-                        )
-                        .border(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) palette.accent else palette.line,
-                            shape = RoundedCornerShape(8.dp),
-                        )
-                        .clickable { onUpdateStreamDefaults(id, prefs.bitrateMode, prefs.bitrateKbps) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    Text(
-                        text = label,
-                        fontSize = 13.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) palette.accent else palette.ink,
-                    )
-                }
-            }
-        }
-    }
-    SettingsCard(palette) {
-        Text("默认视频码率", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-        Text(
-            "自适应模式（ABR）根据网络状态动态调节且不超过设定上限；固定码率模式按设定值编码（中继路径仍受服务端上限保护）。",
-            fontSize = 12.sp,
-            color = palette.muted,
-            lineHeight = 18.sp,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("auto" to "自适应 (ABR)", "fixed" to "固定码率").forEach { (id, label) ->
-                val selected = prefs.bitrateMode == id
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(
-                            if (selected) palette.accent.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
-                            else palette.inset,
-                        )
-                        .border(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) palette.accent else palette.line,
-                            shape = RoundedCornerShape(8.dp),
-                        )
-                        .clickable { onUpdateStreamDefaults(prefs.resolutionMode, id, prefs.bitrateKbps) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    Text(
-                        text = label,
-                        fontSize = 13.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) palette.accent else palette.ink,
-                    )
-                }
-            }
-        }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            listOf(
-                4000 to "流畅 · 4M",
-                8000 to "标清 · 8M",
-                15000 to "高清 · 15M",
-                20000 to "超清 · 20M",
-                35000 to "原画 · 35M",
-                50000 to "极清 · 50M",
-            ).forEach { (kbps, label) ->
-                val selected = (prefs.bitrateKbps / 1000) == (kbps / 1000)
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(
-                            if (selected) palette.accent.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
-                            else palette.inset,
-                        )
-                        .border(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) palette.accent else palette.line,
-                            shape = RoundedCornerShape(8.dp),
-                        )
-                        .clickable {
-                            sliderMbps = kbps / 1000f
-                            onUpdateStreamDefaults(prefs.resolutionMode, prefs.bitrateMode, kbps)
-                        }
-                        .padding(horizontal = 11.dp, vertical = 7.dp),
-                ) {
-                    Text(
-                        text = label,
-                        fontSize = 12.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) palette.accent else palette.ink,
-                    )
-                }
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Slider(
-                value = sliderMbps,
-                onValueChange = { sliderMbps = it },
-                onValueChangeFinished = {
-                    onUpdateStreamDefaults(
-                        prefs.resolutionMode,
-                        prefs.bitrateMode,
-                        sliderMbps.roundToInt() * 1000,
-                    )
-                },
-                valueRange = 2f..100f,
-                steps = 97,
-                colors = SliderDefaults.colors(
-                    thumbColor = palette.accent,
-                    activeTrackColor = palette.accent,
-                    inactiveTrackColor = palette.line,
-                ),
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = "${sliderMbps.roundToInt()} Mbps",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.ink,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ThemeMockOption(
-    mode: ThemeMode,
-    selected: Boolean,
-    palette: PlayfastPalette,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(palette.inset)
-            .border(
-                width = if (selected) 2.dp else 1.dp,
-                color = if (selected) palette.accent else palette.line,
-                shape = RoundedCornerShape(12.dp),
-            )
-            .clickable(onClick = onClick)
-            .padding(10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        // 迷你窗口预览（对齐桌面 ThemeMockWindow）
+    Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (mode == ThemeMode.LIGHT) Color(0xFFF2F3F6) else Color(0xFF202126)),
+                .fillMaxSize()
+                .pfBackdropBlur(blurred = deleteDialogOpen),
         ) {
-            if (mode == ThemeMode.SYSTEM) {
-                Row(Modifier.fillMaxSize()) {
-                    Box(Modifier.weight(1f).fillMaxHeight().background(Color(0xFFF2F3F6)))
-                    Box(Modifier.weight(1f).fillMaxHeight().background(Color(0xFF0E0F12)))
-                }
-            }
+            PfWallpaper(scaleFactor = 0.62f)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(if (mode == ThemeMode.LIGHT) Color.White else if (mode == ThemeMode.DARK) Color(0xFF0E0F12) else Color.Transparent)
-                    .border(
-                        1.dp,
-                        if (mode == ThemeMode.LIGHT) Color(0xFFE3E5EA) else Color(0xFF2A2B32),
-                        RoundedCornerShape(5.dp),
-                    ),
+                    .statusBarsPadding()
+                    .padding(horizontal = 18.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(5.dp)
-                        .size(width = 16.dp, height = 5.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(palette.accent),
-                )
+                val sub = activeSubPage
+                if (sub == null) {
+                    BackHandler(onBack = onBack)
+                    SettingsRootContent(
+                        prefs = prefs,
+                        appUpdate = appUpdate,
+                        capabilities = capabilities,
+                        onOpenSubPage = { activeSubPage = it },
+                    )
+                } else {
+                    SettingsSubPageContent(
+                        subPageId = sub,
+                        prefs = prefs,
+                        codecReport = codecReport,
+                        appVersion = appVersion,
+                        appUpdate = appUpdate,
+                        serverAuthBusy = serverAuthBusy,
+                        serverProbeBusy = serverProbeBusy,
+                        serverProbeError = serverProbeError,
+                        agentSettings = agentSettings,
+                        agentSaveNotice = agentSaveNotice,
+                        agentSaveNoticeOk = agentSaveNoticeOk,
+                        playbookCount = playbookCount,
+                        sessionActive = sessionActive,
+                        capabilities = capabilities,
+                        onBack = {
+                            if (initialTab.isNotEmpty()) onBack() else activeSubPage = null
+                        },
+                        onThemeModeChange = onThemeModeChange,
+                        onUpdateStreamDefaults = onUpdateStreamDefaults,
+                        onUpdateControlDefaults = onUpdateControlDefaults,
+                        onSaveServerConfig = onSaveServerConfig,
+                        onRequestServerAuth = onRequestServerAuth,
+                        onLogoutServerAccount = onLogoutServerAccount,
+                        onRequestDeleteAccountDialog = {
+                            onClearServerAuthNotice()
+                            deleteDialogOpen = true
+                        },
+                        onClearServerAuthNotice = onClearServerAuthNotice,
+                        onUpdateForceRelay = onUpdateForceRelay,
+                        onSaveAgentSettings = onSaveAgentSettings,
+                        onClearAgentPlaybook = onClearAgentPlaybook,
+                        onResolveSavedAgentChannelKey = onResolveSavedAgentChannelKey,
+                        onSelectUpdateSource = onSelectUpdateSource,
+                        onCheckForUpdates = onCheckForUpdates,
+                        onStartAppUpdate = onStartAppUpdate,
+                        onCancelAppUpdate = onCancelAppUpdate,
+                        onInstallDownloadedUpdate = onInstallDownloadedUpdate,
+                    )
+                }
             }
         }
-        Text(
-            text = mode.label,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) palette.accent else palette.ink,
-        )
+
+        if (deleteDialogOpen && prefs.isAccountLoggedIn) {
+            DeleteAccountModalDialog(
+                serverAuthBusy = serverAuthBusy,
+                serverAuthNotice = serverAuthNotice,
+                onDismiss = { deleteDialogOpen = false },
+                onConfirmDelete = onDeleteServerAccount,
+            )
+        }
     }
 }
 
+/* ═══════════════════════ 1. 显示 (`SET.display(false)`) ═══════════════════════ */
 @Composable
-private fun ControlSettingsTab(
-    palette: PlayfastPalette,
+private fun DisplaySettingsSubPage(
+    prefs: ServerPreferences,
+    onThemeModeChange: (String) -> Unit,
+    onUpdateStreamDefaults: (String, String, Int) -> Unit,
+) {
+    val g = LocalPlayfastGlass.current
+    val activeMode = ThemeMode.fromId(prefs.themeMode)
+
+    SettingsGlassCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "颜色模式",
+                color = g.ink,
+                fontSize = g.type.rowTitle,
+                fontWeight = FontWeight.SemiBold,
+            )
+            PfThemePreviewPicker(
+                activeMode = activeMode,
+                onSelect = { onThemeModeChange(it.id) },
+            )
+        }
+    }
+
+    PfSectionTitle(title = "远程画面")
+    SettingsGlassCard {
+        SettingsBlockRow(title = "默认分辨率") {
+            PfOptionPills(
+                items = listOf(
+                    "native" to "原生",
+                    "adaptive" to "自适应窗口",
+                    "cap_2160p" to "最高 4K",
+                    "cap_1440p" to "最高 2K",
+                    "cap_1080p" to "最高 1080p",
+                    "cap_720p" to "最高 720p",
+                ),
+                selected = prefs.resolutionMode,
+                onSelect = { mode -> onUpdateStreamDefaults(mode, prefs.bitrateMode, prefs.bitrateKbps) },
+            )
+        }
+        PfHairline()
+        SettingsBlockRow(title = "默认码率") {
+            PfSegmentedControl(
+                options = listOf("自适应", "固定"),
+                selectedIndex = if (prefs.bitrateMode == "fixed") 1 else 0,
+                minItemWidth = 68.dp,
+                onSelect = { idx ->
+                    val nextMode = if (idx == 1) "fixed" else "auto"
+                    onUpdateStreamDefaults(prefs.resolutionMode, nextMode, prefs.bitrateKbps)
+                },
+            )
+            val currentMbps = (prefs.bitrateKbps / 1000) * 1000
+            PfOptionPills(
+                items = listOf(
+                    4000 to "4 Mbps",
+                    8000 to "8 Mbps",
+                    15000 to "15 Mbps",
+                    20000 to "20 Mbps",
+                    35000 to "35 Mbps",
+                    50000 to "50 Mbps",
+                ),
+                selected = currentMbps,
+                onSelect = { kbps -> onUpdateStreamDefaults(prefs.resolutionMode, prefs.bitrateMode, kbps) },
+            )
+        }
+    }
+}
+
+/* ═══════════════════════ 2. 控制 (`SET.control(false)`) ═══════════════════════ */
+@Composable
+private fun ControlSettingsSubPage(
     prefs: ServerPreferences,
     capabilities: PlatformCapabilities,
     onUpdateControlDefaults: (Boolean, Boolean) -> Unit,
 ) {
-    Text("控制", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-    SettingsCard(palette) {
-        Text("主控端（控制远端电脑时）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-        SettingsToggleRow(
-            title = "默认触控板相对模式",
-            subtitle = "开启后手指不遮挡目标图标；可在会话底部工具栏随时切换直触模式。",
-            checked = prefs.defaultTouchpadMode,
-            palette = palette,
-            onCheckedChange = { onUpdateControlDefaults(it, prefs.defaultMuted) },
-        )
-        HorizontalDivider(color = palette.line)
-        SettingsToggleRow(
-            title = "默认静音远端声音",
-            subtitle = "进入远程桌面时默认静音，可在会话内一键恢复。",
-            checked = prefs.defaultMuted,
-            palette = palette,
-            onCheckedChange = { onUpdateControlDefaults(prefs.defaultTouchpadMode, it) },
-        )
+    val g = LocalPlayfastGlass.current
+
+    PfSectionTitle(title = "控制远端时", modifier = Modifier.padding(top = 4.dp))
+    SettingsGlassCard {
+        SettingsInlineRow(title = "默认触控板模式") {
+            PfSwitch(
+                checked = prefs.defaultTouchpadMode,
+                onCheckedChange = { onUpdateControlDefaults(it, prefs.defaultMuted) },
+            )
+        }
+        PfHairline()
+        SettingsInlineRow(title = "默认静音") {
+            PfSwitch(
+                checked = prefs.defaultMuted,
+                onCheckedChange = { onUpdateControlDefaults(prefs.defaultTouchpadMode, it) },
+            )
+        }
     }
 
     if (capabilities.isTouchDevice) {
-        SettingsCard(palette) {
-            Text("触控手势与快捷操作说明", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-            val rows = listOf(
-                "单指滑动" to "相对移动远端光标（触控板模式）",
-                "单指轻点" to "鼠标左键单击",
-                "双指轻点" to "鼠标右键单击",
-                "长按震动后拖拽" to "左键拖选文字 / 拖动窗口",
-                "双指上下滑动" to "平滑滚动鼠标滚轮",
-                "双指捏合" to "本地无级缩放与平移画面",
-                "外接蓝牙键鼠" to "自动透传原始 USB HID 扫描码与相对指针",
+        PfSectionTitle(title = "手势")
+        SettingsGlassCard {
+            val gestures = listOf(
+                "单指滑动" to "移动光标",
+                "单指轻点" to "左键",
+                "双指轻点" to "右键",
+                "长按后拖动" to "拖动",
+                "双指滑动" to "滚动",
+                "双指捏合" to "缩放",
             )
-            rows.forEachIndexed { idx, (gesture, desc) ->
-                if (idx > 0) HorizontalDivider(color = palette.line)
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(gesture, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.ink)
-                    Text(desc, fontSize = 12.sp, color = palette.muted)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NetworkSettingsTab(
-    palette: PlayfastPalette,
-    prefs: ServerPreferences,
-    hasBuiltinServer: Boolean,
-    builtinServerAddress: String,
-    onSaveNetworkSettings: (String, String, Boolean, Boolean) -> String,
-) {
-    var addr by remember(prefs.customServerAddress) { mutableStateOf(prefs.customServerAddress) }
-    var key by remember { mutableStateOf("") }
-    var keyVisible by remember { mutableStateOf(false) }
-    var forceRelay by remember(prefs.forceRelay) { mutableStateOf(prefs.forceRelay) }
-    var feedback by remember { mutableStateOf("") }
-    var feedbackTone by remember { mutableStateOf(palette.muted) }
-
-    Text("网络", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-    SettingsCard(palette) {
-        Text("信令与中转服务器", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-        if (hasBuiltinServer) {
-            Text(
-                text = "当前客户端已内置默认信令中继（$builtinServerAddress，密钥已隐藏保护）。如需覆盖，请填写下方自定义服务器。",
-                fontSize = 12.sp,
-                color = palette.success,
-            )
-        } else {
-            Text(
-                text = "未内置默认中继服务器。填写自定义信令/中继服务器后即可通过 9 位控制码远程连接。",
-                fontSize = 12.sp,
-                color = palette.muted,
-            )
-        }
-
-        OutlinedTextField(
-            value = addr,
-            onValueChange = { addr = it },
-            label = { Text("服务器地址（支持 pfk_密钥@host:port）") },
-            placeholder = { Text("relay.example.com:36881") },
-            singleLine = true,
-            colors = textFieldColors(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = key,
-            onValueChange = { key = it },
-            label = { Text("服务器 KEY") },
-            placeholder = { Text(if (prefs.hasCustomServer) "已保存密钥，留空可保留" else "输入服务器密钥（如 pfk_...）") },
-            singleLine = true,
-            visualTransformation = if (keyVisible) VisualTransformation.None else PasswordVisualTransformation(),
-            trailingIcon = {
-                IconButton(onClick = { keyVisible = !keyVisible }) {
-                    Icon(
-                        if (keyVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                        contentDescription = if (keyVisible) "隐藏服务器 KEY" else "显示服务器 KEY",
-                        tint = palette.muted,
-                    )
-                }
-            },
-            colors = textFieldColors(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        if (feedback.isNotEmpty()) {
-            Text(feedback, fontSize = 12.sp, color = feedbackTone)
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (prefs.hasCustomServer || addr.isNotEmpty()) {
-                OutlinedButton(
-                    onClick = {
-                        addr = ""
-                        key = ""
-                        onSaveNetworkSettings("", "", true, forceRelay)
-                        feedback = if (hasBuiltinServer) "已清除自定义配置，将使用内置中转服务" else "已清除中转服务配置"
-                        feedbackTone = palette.muted
-                    },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("清空", color = palette.ink)
-                }
-            }
-            Button(
-                onClick = {
-                    val trimmedAddr = addr.trim()
-                    val trimmedKey = key.trim()
-                    val err = onSaveNetworkSettings(trimmedAddr, trimmedKey, trimmedAddr.isEmpty(), forceRelay)
-                    if (err.isNotEmpty()) {
-                        feedback = err
-                        feedbackTone = palette.warning
-                        return@Button
-                    }
-                    key = ""
-                    feedback = if (trimmedAddr.isEmpty()) "已清除中转服务配置" else "已保存"
-                    feedbackTone = palette.success
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
-                modifier = Modifier.weight(1f),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("保存", fontWeight = FontWeight.SemiBold)
+                gestures.forEach { (gesture, action) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = gesture,
+                            color = g.muted,
+                            fontSize = g.type.body,
+                        )
+                        Text(
+                            text = action,
+                            color = g.ink,
+                            fontSize = g.type.meta,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
             }
         }
-
-        HorizontalDivider(color = palette.line)
-        SettingsToggleRow(
-            title = "默认强制经 4B UDP 中继连接",
-            subtitle = "跳过 P2P 打洞，适用于严格对称 NAT 或调试中继链路；会话内也可随时一键切换。",
-            checked = forceRelay,
-            palette = palette,
-            onCheckedChange = {
-                forceRelay = it
-                val err = onSaveNetworkSettings(prefs.customServerAddress, "", prefs.customServerAddress.isBlank(), it)
-                if (err.isNotEmpty()) {
-                    feedback = err
-                    feedbackTone = palette.warning
-                }
-            },
-        )
     }
 }
 
+/* ═══════════════════════ 3. 网络 (`SET.network(false)`) ═══════════════════════ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AboutSettingsTab(
-    palette: PlayfastPalette,
+private fun NetworkSettingsSubPage(
+    prefs: ServerPreferences,
+    serverAuthBusy: Boolean,
+    serverProbeBusy: Boolean,
+    serverProbeError: String,
+    focusServerInput: Boolean,
+    onConsumedServerInputFocus: () -> Unit,
+    onSaveServerConfig: (String) -> Unit,
+    onRequestServerAuth: (String) -> Unit,
+    onLogoutServerAccount: () -> Unit,
+    onRequestDeleteAccountDialog: () -> Unit,
+    onClearServerAuthNotice: () -> Unit,
+    onUpdateForceRelay: (Boolean) -> Unit,
+) {
+    val g = LocalPlayfastGlass.current
+    val context = LocalContext.current
+    val focusRequester = remember { FocusRequester() }
+    var serverAddrText by remember(prefs.displayServerAddress) { mutableStateOf(prefs.displayServerAddress) }
+    var forceRelay by remember(prefs.forceRelay) { mutableStateOf(prefs.forceRelay) }
+
+    LaunchedEffect(focusServerInput) {
+        if (focusServerInput) {
+            runCatching { focusRequester.requestFocus() }
+            onConsumedServerInputFocus()
+        }
+    }
+
+    PfSectionTitle(title = "中转服务器", modifier = Modifier.padding(top = 4.dp))
+    SettingsGlassCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PfInput(
+                    value = serverAddrText,
+                    onValueChange = {
+                        serverAddrText = it
+                        onClearServerAuthNotice()
+                    },
+                    placeholder = "pf.example.com",
+                    leadingIcon = PfIconName.GLOBE,
+                    enabled = !serverProbeBusy && !serverAuthBusy,
+                    isError = serverProbeError.isNotEmpty(),
+                    tabularNums = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    focusRequester = focusRequester,
+                    modifier = Modifier.weight(1f),
+                )
+
+                val trimmedAddr = serverAddrText.trim()
+                val canSave = !serverProbeBusy && !serverAuthBusy && trimmedAddr.isNotEmpty()
+                PfCtaButton(
+                    text = "保存",
+                    size = PfButtonSize.SMALL,
+                    busy = serverProbeBusy,
+                    enabled = canSave,
+                    onClick = { onSaveServerConfig(trimmedAddr) },
+                    modifier = Modifier.height(46.dp),
+                )
+
+                if (prefs.hasConfiguredServer) {
+                    PfGlassButton(
+                        text = "清空",
+                        size = PfButtonSize.SMALL,
+                        enabled = !serverProbeBusy && !serverAuthBusy,
+                        onClick = {
+                            serverAddrText = ""
+                            onSaveServerConfig("")
+                        },
+                        modifier = Modifier.height(46.dp),
+                    )
+                }
+            }
+            if (serverProbeError.isNotEmpty()) {
+                Text(
+                    text = serverProbeError,
+                    color = g.err,
+                    fontSize = g.type.label,
+                    modifier = Modifier.padding(start = 4.dp),
+                )
+            }
+        }
+    }
+
+    PfSectionTitle(title = "账号")
+    SettingsGlassCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                PfAvatar(
+                    letter = if (prefs.isAccountLoggedIn) prefs.accountUsername.ifBlank { "A" } else "?",
+                    size = 40.dp,
+                    inactive = !prefs.isAccountLoggedIn,
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = if (prefs.isAccountLoggedIn) prefs.accountUsername else "未登录",
+                        color = g.ink,
+                        fontSize = g.type.rowTitle,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (prefs.hasConfiguredServer) prefs.displayServerAddress else "请先填写中转服务器",
+                        color = g.muted,
+                        fontSize = g.type.label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (prefs.hasConfiguredServer) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PfGlassButton(
+                        text = "打开网页",
+                        size = PfButtonSize.SMALL,
+                        leadingIcon = PfIconName.EXT,
+                        enabled = !serverAuthBusy,
+                        onClick = {
+                            val url = PlayfastClientNative.buildServerWebPortalUrlStr(prefs.displayServerAddress)
+                            if (url.isNotEmpty()) {
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                            }
+                        },
+                    )
+                    if (!prefs.isAccountLoggedIn) {
+                        PfCtaButton(
+                            text = "登录",
+                            size = PfButtonSize.SMALL,
+                            enabled = !serverAuthBusy,
+                            onClick = { onRequestServerAuth("login") },
+                        )
+                    } else {
+                        PfGlassButton(
+                            text = "退出登录",
+                            size = PfButtonSize.SMALL,
+                            enabled = !serverAuthBusy,
+                            onClick = onLogoutServerAccount,
+                        )
+                        if (prefs.accountRole != "admin" && prefs.accountUsername != "admin") {
+                            PfGlassButton(
+                                text = "注销账号",
+                                size = PfButtonSize.SMALL,
+                                danger = true,
+                                enabled = !serverAuthBusy,
+                                onClick = onRequestDeleteAccountDialog,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    PfSectionTitle(title = "连接")
+    SettingsGlassCard {
+        SettingsInlineRow(title = "始终使用中继") {
+            PfSwitch(
+                checked = forceRelay,
+                onCheckedChange = {
+                    forceRelay = it
+                    onUpdateForceRelay(it)
+                },
+            )
+        }
+    }
+}
+
+/* ═══════════════════════ 5. 关于 (`SET.about(false)`) ═══════════════════════ */
+@Composable
+private fun AboutSettingsSubPage(
     prefs: ServerPreferences,
     codecReport: HardwareCodecReport,
     appVersion: String,
@@ -871,248 +922,319 @@ private fun AboutSettingsTab(
     onCancelAppUpdate: () -> Unit,
     onInstallDownloadedUpdate: () -> Unit,
 ) {
+    val g = LocalPlayfastGlass.current
     var customUrlText by remember(prefs.customUpdateUrl) { mutableStateOf(prefs.customUpdateUrl) }
-    val statusColor = when {
-        updateState.error -> palette.warning
-        updateState.updateAvailable || updateState.readyToInstall -> palette.accent
-        updateState.statusText.contains("最新") -> palette.success
-        else -> palette.muted
-    }
+    val targetVer = updateState.latestVersion.removePrefix("v").ifBlank { appVersion }
 
-    Text("关于", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-    SettingsCard(palette) {
+    // Brand card
+    SettingsGlassCard {
         Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            PlayfastLogoMark(size = 48.dp)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                PlayfastWordmark(color = palette.ink, height = 14.dp)
+            PfBrandMark(size = 48.dp, cornerRadius = 15.dp)
+            Column {
                 Text(
-                    "追求低延迟与高画质的跨厂商硬件编解码远程桌面客户端",
-                    fontSize = 12.sp,
-                    color = palette.muted,
+                    text = "Playfast",
+                    color = g.ink,
+                    fontSize = g.type.brandTitle,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "v${appVersion.removePrefix("v")}",
+                    style = TextStyle(
+                        color = g.muted,
+                        fontSize = g.type.meta,
+                    ).tabular(),
+                    modifier = Modifier.padding(top = 3.dp),
                 )
             }
         }
-        HorizontalDivider(color = palette.line)
-        SpecRow("核心版本", "v$appVersion", palette)
-        SpecRow("界面框架", "Jetpack Compose · Android NDK C++20", palette)
-        SpecRow("视频管线", "AMediaCodec 纯硬解零拷贝直出 SurfaceView", palette)
-        SpecRow("安全传输", "QUIC TLS 1.3 · SPAKE2 · AES-256-GCM", palette)
     }
 
-    SettingsCard(palette) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("版本更新", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-            Text(
-                text = updateState.statusText.ifEmpty { "当前版本 v$appVersion" },
-                fontSize = 13.sp,
-                color = statusColor,
-                lineHeight = 18.sp,
-            )
-        }
-
-        if (updateState.downloading) {
-            LinearProgressIndicator(
-                progress = { updateState.progress.coerceIn(0f, 1f) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp)),
-                color = palette.accent,
-                trackColor = palette.well,
-            )
-        }
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+    // Update card (6 states from SET.about)
+    PfSectionTitle(title = "更新")
+    SettingsGlassCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
         ) {
-            if (updateState.readyToInstall && !updateState.downloading) {
-                Button(
-                    onClick = onInstallDownloadedUpdate,
-                    enabled = !updateState.checking,
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
-                ) {
-                    Text(
-                        if (updateState.latestVersion.isNotEmpty()) "安装 v${updateState.latestVersion}" else "立即安装",
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            } else if (updateState.updateAvailable && !updateState.downloading) {
-                Button(
-                    onClick = onStartAppUpdate,
-                    enabled = !updateState.checking,
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
-                ) {
-                    Text(
-                        if (updateState.latestVersion.isNotEmpty()) "立即更新 v${updateState.latestVersion}" else "立即更新",
-                        fontWeight = FontWeight.SemiBold,
-                    )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when {
+                    updateState.checking -> {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PfSpinner(size = 15.dp)
+                            Text(
+                                text = "正在检查更新…",
+                                color = g.muted,
+                                fontSize = g.type.panelTitle,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        PfGlassButton(
+                            text = "检查更新",
+                            size = PfButtonSize.SMALL,
+                            enabled = false,
+                            onClick = {},
+                        )
+                    }
+                    updateState.downloading -> {
+                        val pct = (updateState.progress.coerceIn(0f, 1f) * 100f).roundToInt()
+                        Text(
+                            text = "正在下载 v$targetVer · $pct%",
+                            style = TextStyle(
+                                color = g.ink,
+                                fontSize = g.type.panelTitle,
+                                fontWeight = FontWeight.SemiBold,
+                            ).tabular(),
+                            modifier = Modifier.weight(1f),
+                        )
+                        PfGlassButton(
+                            text = "取消",
+                            size = PfButtonSize.SMALL,
+                            onClick = onCancelAppUpdate,
+                        )
+                    }
+                    updateState.readyToInstall -> {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            PfIcon(name = PfIconName.CHECK, tint = g.ok, size = 15.dp)
+                            Text(
+                                text = "v$targetVer 已就绪",
+                                style = TextStyle(
+                                    color = g.ok,
+                                    fontSize = g.type.panelTitle,
+                                    fontWeight = FontWeight.SemiBold,
+                                ).tabular(),
+                            )
+                        }
+                        PfCtaButton(
+                            text = "安装 v$targetVer",
+                            size = PfButtonSize.SMALL,
+                            onClick = onInstallDownloadedUpdate,
+                        )
+                    }
+                    updateState.error -> {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            PfIcon(name = PfIconName.ALERT, tint = g.err, size = 15.dp)
+                            Text(
+                                text = updateState.statusText.ifBlank { "更新包校验失败" },
+                                color = g.err,
+                                fontSize = g.type.panelTitle,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        PfGlassButton(
+                            text = "重试",
+                            size = PfButtonSize.SMALL,
+                            onClick = {
+                                if (updateState.updateAvailable) onStartAppUpdate() else onCheckForUpdates()
+                            },
+                        )
+                    }
+                    updateState.updateAvailable -> {
+                        Text(
+                            text = "新版本 v$targetVer",
+                            style = TextStyle(
+                                color = g.accent,
+                                fontSize = g.type.panelTitle,
+                                fontWeight = FontWeight.SemiBold,
+                            ).tabular(),
+                            modifier = Modifier.weight(1f),
+                        )
+                        PfGlassButton(
+                            text = "检查更新",
+                            size = PfButtonSize.SMALL,
+                            onClick = onCheckForUpdates,
+                        )
+                        PfCtaButton(
+                            text = "更新",
+                            size = PfButtonSize.SMALL,
+                            onClick = onStartAppUpdate,
+                        )
+                    }
+                    else -> {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            PfIcon(name = PfIconName.CHECK, tint = g.ok, size = 15.dp)
+                            Text(
+                                text = "已是最新版本",
+                                color = g.ok,
+                                fontSize = g.type.panelTitle,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        PfGlassButton(
+                            text = "检查更新",
+                            size = PfButtonSize.SMALL,
+                            onClick = onCheckForUpdates,
+                        )
+                    }
                 }
             }
 
             if (updateState.downloading) {
-                OutlinedButton(onClick = onCancelAppUpdate) {
-                    Text("取消", color = palette.ink)
-                }
-            } else {
-                OutlinedButton(
-                    onClick = onCheckForUpdates,
-                    enabled = !updateState.checking,
-                ) {
-                    Text(
-                        when {
-                            updateState.checking -> "检查中…"
-                            updateState.updateAvailable -> "重新检查"
-                            else -> "检查更新"
-                        },
-                        color = if (updateState.checking) palette.muted else palette.ink,
-                    )
-                }
-            }
-        }
-
-        HorizontalDivider(color = palette.line)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "下载源：",
-                fontSize = 12.sp,
-                color = palette.muted,
-                modifier = Modifier.padding(top = 6.dp, end = 2.dp),
-            )
-            AppUpdateLogic.SOURCE_PRESETS.forEach { preset ->
-                val selected = prefs.updateSourceId == preset.id
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(13.dp))
-                        .background(
-                            if (selected) palette.accent.copy(alpha = if (palette.isDark) 0.22f else 0.12f) else palette.inset,
-                        )
-                        .border(1.dp, if (selected) palette.accent else palette.line, RoundedCornerShape(13.dp))
-                        .clickable(enabled = !updateState.checking && !updateState.downloading) {
-                            onSelectUpdateSource(preset.id, customUrlText)
-                        }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                ) {
-                    Text(
-                        text = preset.label,
-                        fontSize = 12.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) palette.accent else palette.ink,
-                    )
-                }
-            }
-        }
-
-        if (prefs.updateSourceId == "custom") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedTextField(
-                    value = customUrlText,
-                    onValueChange = { customUrlText = it },
-                    singleLine = true,
-                    enabled = !updateState.checking && !updateState.downloading,
-                    placeholder = { Text("https://mirror.example.com/playfast/releases/latest/", fontSize = 12.sp, color = palette.muted) },
-                    colors = textFieldColors(),
-                    modifier = Modifier.weight(1f),
+                PfProgressBar(
+                    progress = updateState.progress,
+                    modifier = Modifier.padding(top = 12.dp),
                 )
-                OutlinedButton(
+            }
+
+            Text(
+                text = "下载源",
+                color = g.muted,
+                fontSize = g.type.label,
+                modifier = Modifier.padding(top = 14.dp, bottom = 8.dp),
+            )
+            PfOptionPills(
+                items = AppUpdateLogic.SOURCE_PRESETS.map { it.id to it.label },
+                selected = prefs.updateSourceId,
+                enabled = !updateState.checking && !updateState.downloading,
+                onSelect = { sourceId -> onSelectUpdateSource(sourceId, customUrlText) },
+            )
+
+            if (prefs.updateSourceId == "custom") {
+                PfInput(
+                    value = customUrlText,
+                    onValueChange = {
+                        customUrlText = it
+                        onSelectUpdateSource("custom", it)
+                    },
+                    placeholder = "https://mirror.example.com",
+                    leadingIcon = PfIconName.GLOBE,
                     enabled = !updateState.checking && !updateState.downloading,
-                    onClick = { onSelectUpdateSource("custom", customUrlText) },
-                ) {
-                    Text("应用源", fontSize = 12.sp, color = palette.ink)
-                }
+                    tabularNums = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                )
             }
         }
     }
 
-    SettingsCard(palette) {
-        Text("本机已验证硬件解码器", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-        Text(
-            "严格过滤软解组件（c2.android.* / OMX.google.* 等），仅上报真实硬件解码能力。",
-            fontSize = 12.sp,
-            color = palette.muted,
+    // Hardware decoding card (`SET.about(false)` -> `.spec.mono`)
+    PfSectionTitle(title = "硬件解码")
+    SettingsGlassCard {
+        val specs = listOf(
+            "AV1" to codecReport.av1Decoder.ifEmpty { "不支持" },
+            "HEVC" to codecReport.hevcDecoder.ifEmpty { "不支持" },
+            "H.264" to codecReport.h264Decoder.ifEmpty { "不支持" },
         )
-        SpecRow("AV1", codecReport.av1Decoder.ifEmpty { "不支持" }, palette, mono = true)
-        SpecRow("HEVC (H.265)", codecReport.hevcDecoder.ifEmpty { "不支持" }, palette, mono = true)
-        SpecRow("H.264 (AVC)", codecReport.h264Decoder.ifEmpty { "不支持" }, palette, mono = true)
-    }
-
-    SettingsCard(palette) {
-        Text("开源许可说明", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.ink)
-        Text(
-            "Android 端仅静态链接宽松许可原生库，不包含 Qt、SDL3 或 FFmpeg（libavcodec）：",
-            fontSize = 12.sp,
-            color = palette.muted,
-        )
-        Text(
-            "• OpenSSL 3.6（Apache-2.0）\n• ngtcp2（MIT）\n• Opus（BSD-3-Clause）\n• AndroidX / Jetpack Compose（Apache-2.0）",
-            fontSize = 12.sp,
-            color = palette.ink,
-            lineHeight = 19.sp,
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            specs.forEach { (codec, decoder) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = codec,
+                        color = g.muted,
+                        fontSize = g.type.label,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.width(84.dp),
+                    )
+                    Text(
+                        text = decoder,
+                        color = g.ink,
+                        fontSize = g.type.label,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun SettingsCard(
-    palette: PlayfastPalette,
+private fun SettingsGlassCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val g = LocalPlayfastGlass.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(palette.panel)
-            .border(1.dp, palette.line, RoundedCornerShape(14.dp))
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .pfGlass(shape = RoundedCornerShape(g.radii.card), strong = false)
+            .padding(horizontal = 16.dp, vertical = 4.dp),
         content = content,
     )
 }
 
 @Composable
-private fun SettingsToggleRow(
+private fun SettingsInlineRow(
     title: String,
-    subtitle: String,
-    checked: Boolean,
-    palette: PlayfastPalette,
-    onCheckedChange: (Boolean) -> Unit,
+    trailing: @Composable () -> Unit,
 ) {
+    val g = LocalPlayfastGlass.current
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.ink)
-            Text(subtitle, fontSize = 12.sp, color = palette.muted, lineHeight = 16.sp)
-        }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Text(
+            text = title,
+            color = g.ink,
+            fontSize = g.type.rowTitle,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f),
+        )
+        trailing()
     }
 }
 
 @Composable
-private fun SpecRow(label: String, value: String, palette: PlayfastPalette, mono: Boolean = false) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+private fun SettingsBlockRow(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val g = LocalPlayfastGlass.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 13.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(label, fontSize = 13.sp, color = palette.muted)
         Text(
-            text = value,
-            fontSize = if (mono) 11.sp else 13.sp,
-            fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
-            color = palette.ink,
+            text = title,
+            color = g.ink,
+            fontSize = g.type.rowTitle,
+            fontWeight = FontWeight.SemiBold,
         )
+        content()
     }
 }

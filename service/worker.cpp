@@ -561,6 +561,49 @@ int run_worker(const std::string &raw_data_dir, const std::wstring &pipe_name, c
             const std::lock_guard<std::mutex> lock(state_mu);
             return format_status_response(cached_snapshot);
         }
+        if (req.rfind("PREPARE_ENROLL ", 0) == 0) {
+            std::string uname;
+            uint64_t ts_ms = 0;
+            size_t pos = 15;
+            while (pos < req.size()) {
+                while (pos < req.size() && req[pos] == ' ') {
+                    ++pos;
+                }
+                size_t end = req.find(' ', pos);
+                if (end == std::string_view::npos) {
+                    end = req.size();
+                }
+                const std::string_view tok = req.substr(pos, end - pos);
+                pos = end;
+                const size_t eq = tok.find('=');
+                if (eq != std::string_view::npos) {
+                    const std::string_view k = tok.substr(0, eq);
+                    const std::string v = unescape_ipc_value(tok.substr(eq + 1));
+                    if (k == "username") {
+                        uname = v;
+                    } else if (k == "ts_ms") {
+                        ts_ms = static_cast<uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
+                    }
+                }
+            }
+            pf_host_identity hid{};
+            char owner_sec[64]{};
+            char pub_hex[160]{};
+            char sig_hex[256]{};
+            if (uname.empty() || ts_ms == 0
+                || pf_get_host_identity(data_dir.c_str(), &hid) != PF_OK
+                || pf_get_host_owner_secret(data_dir.c_str(), owner_sec, sizeof(owner_sec)) != PF_OK
+                || pf_build_host_enrollment_proof(data_dir.c_str(), uname.c_str(), ts_ms, pub_hex, sizeof(pub_hex),
+                                                  sig_hex, sizeof(sig_hex))
+                    != PF_OK) {
+                return "ERR reason=" + escape_ipc_value("failed to sign service host enrollment proof");
+            }
+            return "OK device_id=" + escape_ipc_value(hid.device_id)
+                + " cert_fp=" + escape_ipc_value(hid.cert_fingerprint)
+                + " owner_secret=" + escape_ipc_value(owner_sec)
+                + " pubkey_hex=" + escape_ipc_value(pub_hex)
+                + " sig_hex=" + escape_ipc_value(sig_hex);
+        }
         // Do not overwrite a damaged configuration during the UI's automatic server sync.
         if (!cfg_err.empty()) {
             return "ERR reason=" + escape_ipc_value(cfg_err);
@@ -723,12 +766,11 @@ int run_worker(const std::string &raw_data_dir, const std::wstring &pipe_name, c
         } else {
             hc.local_input_hold_ms = cfg.local_hold_ms;
         }
-        const std::string effective_server_address = !cfg.server_address.empty()
-            ? cfg.server_address
-            : (allow_builtin_server && pf::has_builtin_server() ? std::string(pf::builtin_server_address()) : std::string());
-        const std::string effective_server_key = !cfg.server_address.empty()
-            ? cfg.server_key
-            : (allow_builtin_server && pf::has_builtin_server() ? std::string(pf::builtin_server_key()) : std::string());
+        (void)allow_builtin_server;
+        const std::string effective_server_address =
+            (!cfg.server_address.empty() && !cfg.server_key.empty()) ? cfg.server_address : std::string();
+        const std::string effective_server_key =
+            (!cfg.server_address.empty() && !cfg.server_key.empty()) ? cfg.server_key : std::string();
         hc.server_address = effective_server_address.empty() ? nullptr : effective_server_address.c_str();
         hc.server_key = effective_server_key.empty() ? nullptr : effective_server_key.c_str();
         hc.disable_abr = cfg.disable_abr ? 1u : 0u;

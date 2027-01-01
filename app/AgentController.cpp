@@ -4,9 +4,14 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
+#include <QSaveFile>
 #include <QSettings>
 #include <QStringList>
 #include <QVariantMap>
@@ -164,6 +169,32 @@ QVariantList buildDisplaysModel(const std::vector<pf::client::AgentRemoteDisplay
     return out;
 }
 
+QString localPlaybookDiskPath()
+{
+    QString base = qEnvironmentVariable("LOCALAPPDATA").trimmed();
+    if (base.isEmpty()) {
+        base = QDir::homePath() + QStringLiteral("/AppData/Local");
+    }
+    return QDir::toNativeSeparators(QDir(base).filePath(QStringLiteral("Playfast/agent_playbook.json")));
+}
+
+int readPlaybookEntryCountFromDisk(const QString &filePath)
+{
+    QFile f(filePath);
+    if (!f.exists() || !f.open(QIODevice::ReadOnly)) {
+        return 0;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (doc.isObject()) {
+        const QJsonValue entries = doc.object().value(QStringLiteral("entries"));
+        return entries.isArray() ? static_cast<int>(entries.toArray().size()) : 0;
+    }
+    if (doc.isArray()) {
+        return static_cast<int>(doc.array().size());
+    }
+    return 0;
+}
+
 } // namespace
 
 AgentController::AgentController(QObject *parent, bool localMode)
@@ -179,6 +210,9 @@ AgentController::AgentController(QObject *parent, bool localMode)
 {
     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.load(settings, m_localMode);
+    if (m_localMode) {
+        m_offlineLocalPlaybookCount = readPlaybookEntryCountFromDisk(localPlaybookDiskPath());
+    }
     syncReducerSettingsMeta();
     syncCachesFromState(true);
 
@@ -202,12 +236,27 @@ void AgentController::reloadSettingsFromDisk()
 {
     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.load(settings, m_localMode);
+    if (m_localMode) {
+        refreshLocalPlaybookCountFromDisk();
+    }
     syncReducerSettingsMeta();
-    if (m_reducer.state().session_connected) {
+    if (m_reducer.state().session_connected || (m_reducer.state().host_available && m_settings.isConfigured())) {
         applyEffects(m_reducer.sync_updated_config());
     }
     emit settingsChanged();
     emit overlayChanged();
+}
+
+void AgentController::refreshLocalPlaybookCountFromDisk()
+{
+    if (!m_localMode) {
+        return;
+    }
+    const int next = readPlaybookEntryCountFromDisk(localPlaybookDiskPath());
+    if (next != m_offlineLocalPlaybookCount) {
+        m_offlineLocalPlaybookCount = next;
+        emit stateChanged();
+    }
 }
 
 void AgentController::syncReducerSettingsMeta()
@@ -222,6 +271,156 @@ bool AgentController::fastIsRealtime() const
     return pf::client::is_realtime_dialect(m_settings.dialect.toStdString());
 }
 
+namespace {
+
+pf::client::AgentModelThinkingProfile activeFastProfile(const AgentSettings &s)
+{
+    std::string dialect = s.dialect.toStdString();
+    std::string tf = "auto";
+    std::string url = s.url.toStdString();
+    std::string model = (s.fastModel.isEmpty() ? s.model : s.fastModel).toStdString();
+    for (const auto &ch : s.channels) {
+        if (QString::fromStdString(ch.id) == s.fastProviderId) {
+            dialect = ch.dialect;
+            tf = ch.thinking_format;
+            url = ch.base_url;
+            break;
+        }
+    }
+    return pf::client::infer_model_thinking_profile(model, dialect, tf, url);
+}
+
+pf::client::AgentModelThinkingProfile activeSlowProfile(const AgentSettings &s)
+{
+    if (s.slowMode != QStringLiteral("custom") || s.slowProviderId.isEmpty() || s.slowModel.isEmpty()) {
+        return activeFastProfile(s);
+    }
+    std::string dialect = "deepseek";
+    std::string tf = "auto";
+    std::string url;
+    for (const auto &ch : s.channels) {
+        if (QString::fromStdString(ch.id) == s.slowProviderId) {
+            dialect = ch.dialect;
+            tf = ch.thinking_format;
+            url = ch.base_url;
+            break;
+        }
+    }
+    return pf::client::infer_model_thinking_profile(s.slowModel.toStdString(), dialect, tf, url);
+}
+
+QString badgeForDialect(const std::string &d)
+{
+    if (d == "openai_realtime") return QStringLiteral("Realtime");
+    if (d == "gemini_live") return QStringLiteral("Live");
+    if (d == "openai_responses") return QStringLiteral("Responses");
+    if (d == "anthropic_messages") return QStringLiteral("Anthropic");
+    return QStringLiteral("VLM");
+}
+
+void snapActiveBrainEfforts(AgentSettings &s)
+{
+    const auto fp = activeFastProfile(s);
+    if (fp.supports_thinking && !fp.supported_efforts.empty()) {
+        s.fastReasoningEffort =
+            QString::fromStdString(pf::client::snap_effort_to_profile(s.fastReasoningEffort.toStdString(), fp, false));
+    }
+    const auto sp = activeSlowProfile(s);
+    if (sp.supports_thinking && !sp.supported_efforts.empty()) {
+        s.slowReasoningEffort =
+            QString::fromStdString(pf::client::snap_effort_to_profile(s.slowReasoningEffort.toStdString(), sp, true));
+    }
+}
+
+bool remoteDisplaysEqual(const std::vector<pf::client::AgentRemoteDisplay> &a,
+                         const std::vector<pf::client::AgentRemoteDisplay> &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].id != b[i].id || a[i].device != b[i].device || a[i].width != b[i].width || a[i].height != b[i].height) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+QStringList AgentController::fastSupportedEfforts() const
+{
+    const auto prof = activeFastProfile(m_settings);
+    QStringList out;
+    for (const auto &ef : prof.supported_efforts) out.append(QString::fromStdString(ef));
+    return out;
+}
+
+QString AgentController::fastMinEnabledEffort() const
+{
+    return QString::fromStdString(activeFastProfile(m_settings).min_enabled_effort);
+}
+
+bool AgentController::fastSupportsThinking() const
+{
+    return activeFastProfile(m_settings).supports_thinking;
+}
+
+bool AgentController::fastSupportsDisable() const
+{
+    return activeFastProfile(m_settings).supports_disable;
+}
+
+QStringList AgentController::slowSupportedEfforts() const
+{
+    const auto prof = activeSlowProfile(m_settings);
+    QStringList out;
+    for (const auto &ef : prof.supported_efforts) out.append(QString::fromStdString(ef));
+    return out;
+}
+
+QString AgentController::slowMinEnabledEffort() const
+{
+    return QString::fromStdString(activeSlowProfile(m_settings).min_enabled_effort);
+}
+
+QString AgentController::snapEffort(const QString &effort, const QStringList &supportedEfforts,
+                                    const QString &minEnabledEffort, bool isSlowSlot) const
+{
+    pf::client::AgentModelThinkingProfile prof;
+    prof.supports_thinking = !supportedEfforts.isEmpty();
+    prof.min_enabled_effort = minEnabledEffort.isEmpty() ? std::string("low") : minEnabledEffort.toStdString();
+    for (const QString &e : supportedEfforts) {
+        prof.supported_efforts.push_back(e.toStdString());
+    }
+    return QString::fromStdString(pf::client::snap_effort_to_profile(effort.toStdString(), prof, isSlowSlot));
+}
+
+bool AgentController::slowSupportsThinking() const
+{
+    return activeSlowProfile(m_settings).supports_thinking;
+}
+
+bool AgentController::slowSupportsDisable() const
+{
+    return activeSlowProfile(m_settings).supports_disable;
+}
+
+QVariantMap AgentController::inferModelThinkingProfile(const QString &model, const QString &dialect,
+                                                       const QString &thinkingFormat, const QString &baseUrl) const
+{
+    const auto prof = pf::client::infer_model_thinking_profile(
+        model.toStdString(), dialect.toStdString(), thinkingFormat.toStdString(), baseUrl.toStdString());
+    QVariantMap m;
+    m.insert(QStringLiteral("resolvedProtocol"), QString::fromStdString(prof.resolved_protocol));
+    m.insert(QStringLiteral("resolvedFormat"), QString::fromStdString(prof.resolved_format));
+    m.insert(QStringLiteral("supportsThinking"), prof.supports_thinking);
+    m.insert(QStringLiteral("supportsDisable"), prof.supports_disable);
+    m.insert(QStringLiteral("minEnabledEffort"), QString::fromStdString(prof.min_enabled_effort));
+    QStringList effs;
+    for (const auto &e : prof.supported_efforts) effs.append(QString::fromStdString(e));
+    m.insert(QStringLiteral("supportedEfforts"), effs);
+    return m;
+}
+
 QVariantList AgentController::fastModelPool() const
 {
     QVariantList out;
@@ -230,10 +429,9 @@ QVariantList AgentController::fastModelPool() const
         const QString pid = QString::fromStdString(ch.id);
         const QString pname = QString::fromStdString(ch.name);
         const QString pdialect = QString::fromStdString(ch.dialect);
+        const QString ptf = QString::fromStdString(ch.thinking_format);
         const bool isRt = pf::client::is_realtime_dialect(ch.dialect);
-        const QString badge = (ch.dialect == "openai_realtime") ? QStringLiteral("Realtime")
-                            : (ch.dialect == "gemini_live")     ? QStringLiteral("Live")
-                                                                : QStringLiteral("VLM");
+        const QString badge = badgeForDialect(ch.dialect);
         if (ch.models.empty() && isRt) {
             const QString pm = QString::fromStdString(pf::client::dialect_preset_model(ch.dialect));
             if (!pm.isEmpty()) {
@@ -242,6 +440,7 @@ QVariantList AgentController::fastModelPool() const
                 row.insert(QStringLiteral("providerId"), pid);
                 row.insert(QStringLiteral("providerName"), pname);
                 row.insert(QStringLiteral("dialect"), pdialect);
+                row.insert(QStringLiteral("thinkingFormat"), ptf);
                 row.insert(QStringLiteral("badge"), badge);
                 row.insert(QStringLiteral("model"), pm);
                 row.insert(QStringLiteral("label"), pname + QStringLiteral(" / ") + pm);
@@ -258,6 +457,7 @@ QVariantList AgentController::fastModelPool() const
             row.insert(QStringLiteral("providerId"), pid);
             row.insert(QStringLiteral("providerName"), pname);
             row.insert(QStringLiteral("dialect"), pdialect);
+            row.insert(QStringLiteral("thinkingFormat"), ptf);
             row.insert(QStringLiteral("badge"), badge);
             row.insert(QStringLiteral("model"), mid);
             row.insert(QStringLiteral("label"), pname + QStringLiteral(" / ") + mid);
@@ -384,11 +584,14 @@ void AgentController::onTunnelMessage(quint32 kind, const QByteArray &jsonUtf8)
         kind, std::string_view(jsonUtf8.constData(), static_cast<size_t>(jsonUtf8.size())), nowMs());
     applyEffects(fx);
     const auto &after = m_reducer.state();
+    if (m_localMode && after.session_connected && after.host_available) {
+        m_offlineLocalPlaybookCount = after.playbook_count;
+    }
     syncCachesFromState();
 
     if (before.save_notice != after.save_notice || before.save_notice_ok != after.save_notice_ok ||
         before.saving_config != after.saving_config ||
-        before.remote_displays.size() != after.remote_displays.size() || kind == PF_AGENT_MSG_RPC_RESPONSE) {
+        !remoteDisplaysEqual(before.remote_displays, after.remote_displays)) {
         emit settingsChanged();
     }
     if (before.reply_seq != after.reply_seq || before.caption_seq != after.caption_seq ||
@@ -587,7 +790,7 @@ void AgentController::syncPlayfastConfigPatch()
 {
     const std::string patch = pf::client::build_playfast_patch_json(
         m_settings.maxStepsPerTask, m_settings.clickHoverMs, m_settings.clickHoldMs,
-        m_settings.remoteEscStop, m_settings.playbookEnabled);
+        m_settings.remoteEscStop, m_settings.playbookEnabled, m_settings.contextMaxTokens);
     applyEffects(m_reducer.push_partial_config(patch));
 }
 
@@ -601,6 +804,24 @@ void AgentController::setMaxStepsPerTask(int steps)
     syncPlayfastConfigPatch();
     emit settingsChanged();
     emit settingsPersisted();
+}
+
+void AgentController::setContextMaxTokens(int tokens)
+{
+    const int clamped = pf::client::clamp_context_max_tokens(tokens);
+    if (m_settings.contextMaxTokens == clamped) return;
+    m_settings.contextMaxTokens = clamped;
+    QSettings s(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(s, m_localMode);
+    syncPlayfastConfigPatch();
+    emit settingsChanged();
+    emit settingsPersisted();
+}
+
+void AgentController::stageTaskLimits(int contextMaxTokens, int maxStepsPerTask)
+{
+    m_settings.contextMaxTokens = pf::client::clamp_context_max_tokens(contextMaxTokens);
+    m_settings.maxStepsPerTask = std::clamp(maxStepsPerTask, pf::client::kMinMaxStepsPerTask, pf::client::kMaxMaxStepsPerTask);
 }
 
 void AgentController::setClickTiming(int hoverMs, int holdMs)
@@ -729,6 +950,8 @@ void AgentController::saveConfig(const QString &dialect, const QString &url, con
     const bool effAsrHasKey = !clearAsrApiKey && (!asrApiKey.trimmed().isEmpty() || m_settings.hasAsrApiKey());
     if (normAsrMode == QStringLiteral("http") &&
         pf::client::is_insecure_public_cleartext_endpoint(cleanAsrEndpoint.toStdString(), effAsrHasKey)) {
+        QSettings disk(QStringLiteral("playfast"), QStringLiteral("playfast"));
+        m_settings.load(disk, m_localMode);
         m_reducer.set_save_notice("安全拦截：公网 ASR 接口携带语音密钥时须使用 HTTPS（仅本机或内网支持明文 HTTP）。", false);
         emit settingsChanged();
         return;
@@ -796,6 +1019,7 @@ void AgentController::saveConfig(const QString &dialect, const QString &url, con
             m_settings.fastModel = cleanModel;
         }
         m_settings.normalizeAndSync();
+        snapActiveBrainEfforts(m_settings);
     } else {
         m_settings.dialect = normDialect;
         m_settings.url = cleanUrl;
@@ -829,7 +1053,7 @@ void AgentController::saveConfig(const QString &dialect, const QString &url, con
 QString AgentController::saveProviderChannel(const QString &id, const QString &name, const QString &dialect,
                                              const QString &baseUrl, const QStringList &models,
                                              const QString &plainApiKey, bool clearApiKey, bool enabled,
-                                             bool deferCommit)
+                                             bool deferCommit, const QString &thinkingFormat)
 {
     bool existingHasKey = false;
     for (const auto &ch : m_settings.channels) {
@@ -846,8 +1070,9 @@ QString AgentController::saveProviderChannel(const QString &id, const QString &n
     }
 
     const QString assignedId =
-        m_settings.upsertChannel(id, name, dialect, baseUrl, models, plainApiKey, clearApiKey, enabled);
+        m_settings.upsertChannel(id, name, dialect, baseUrl, models, plainApiKey, clearApiKey, enabled, thinkingFormat);
     if (!deferCommit) {
+        snapActiveBrainEfforts(m_settings);
         QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
         m_settings.save(settings, m_localMode);
         syncReducerSettingsMeta();
@@ -874,9 +1099,22 @@ void AgentController::selectFastBrain(const QString &providerId, const QString &
     m_settings.fastProviderId = providerId.trimmed();
     m_settings.fastModel = AgentSettings::cleanAsciiField(model);
     m_settings.normalizeAndSync();
+    snapActiveBrainEfforts(m_settings);
     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.save(settings, m_localMode);
     syncReducerSettingsMeta();
+    applyEffects(m_reducer.sync_updated_config());
+    emit settingsChanged();
+    emit settingsPersisted();
+}
+
+void AgentController::setFastReasoningEffort(const QString &effort)
+{
+    const QString norm = QString::fromStdString(pf::client::normalize_fast_reasoning_effort(effort.toStdString()));
+    if (m_settings.fastReasoningEffort == norm) return;
+    m_settings.fastReasoningEffort = norm;
+    QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
+    m_settings.save(settings, m_localMode);
     applyEffects(m_reducer.sync_updated_config());
     emit settingsChanged();
     emit settingsPersisted();
@@ -891,6 +1129,7 @@ void AgentController::selectSlowBrain(const QString &mode, const QString &provid
     m_settings.slowReasoningEffort =
         QString::fromStdString(pf::client::normalize_slow_reasoning_effort(reasoningEffort.toStdString()));
     m_settings.normalizeAndSync();
+    snapActiveBrainEfforts(m_settings);
     QSettings settings(QStringLiteral("playfast"), QStringLiteral("playfast"));
     m_settings.save(settings, m_localMode);
     syncReducerSettingsMeta();
@@ -924,6 +1163,36 @@ void AgentController::setPlaybookEnabled(bool on)
 
 void AgentController::clearPlaybook()
 {
+    if (m_localMode && (!m_reducer.state().session_connected || !m_reducer.state().host_available)) {
+        const QString filePath = localPlaybookDiskPath();
+        const QFileInfo fi(filePath);
+        QDir dir(fi.absolutePath());
+        bool ok = dir.exists() || dir.mkpath(QStringLiteral("."));
+        if (ok) {
+            QSaveFile sf(filePath);
+            if (sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                QJsonObject payload;
+                payload.insert(QStringLiteral("schema"), 1);
+                payload.insert(QStringLiteral("updated_at"),
+                               static_cast<double>(QDateTime::currentMSecsSinceEpoch()) / 1000.0);
+                payload.insert(QStringLiteral("entries"), QJsonArray{});
+                sf.write(QJsonDocument(payload).toJson(QJsonDocument::Indented));
+                ok = sf.commit();
+            } else {
+                ok = false;
+            }
+        }
+        if (ok) {
+            m_offlineLocalPlaybookCount = 0;
+            m_reducer.set_save_notice("已清空本机经验记忆", true);
+        } else {
+            m_reducer.set_save_notice("清空本机经验记忆文件失败", false);
+        }
+        emit replyChanged();
+        emit settingsChanged();
+        emit stateChanged();
+        return;
+    }
     applyEffects(m_reducer.clear_playbook());
     emit replyChanged();
     emit settingsChanged();
@@ -945,7 +1214,8 @@ void AgentController::dismissPlaybookToast()
 }
 
 void AgentController::fetchProviderModels(const QString &channelId, const QString &draftBaseUrl,
-                                          const QString &draftPlainApiKey, bool skipSavedFallback)
+                                          const QString &draftPlainApiKey, bool skipSavedFallback,
+                                          const QString &draftDialect)
 {
     const std::string modelsUrl = pf::client::build_openai_models_url(draftBaseUrl.toStdString());
     if (modelsUrl.empty()) {
@@ -956,6 +1226,17 @@ void AgentController::fetchProviderModels(const QString &channelId, const QStrin
         emit modelsFetched(channelId, {}, false, m_modelsFetchStatus);
         return;
     }
+
+    std::string resolvedDialect = draftDialect.trimmed().toStdString();
+    if (resolvedDialect.empty() && !channelId.trimmed().isEmpty()) {
+        for (const auto &ch : m_settings.channels) {
+            if (QString::fromStdString(ch.id) == channelId.trimmed()) {
+                resolvedDialect = ch.dialect;
+                break;
+            }
+        }
+    }
+    const bool wantAnthropicAuth = (pf::client::normalize_dialect(resolvedDialect) == "anthropic_messages");
 
     QByteArray tokenUtf8 = AgentSettings::cleanAsciiField(draftPlainApiKey).toUtf8();
     if (tokenUtf8.isEmpty() && !skipSavedFallback && !channelId.trimmed().isEmpty()) {
@@ -981,7 +1262,7 @@ void AgentController::fetchProviderModels(const QString &channelId, const QStrin
 
 #ifdef Q_OS_WIN
     QPointer<AgentController> weakThis(this);
-    std::thread([weakThis, fetchGen, gen, channelId, modelsUrl, tokenUtf8]() mutable {
+    std::thread([weakThis, fetchGen, gen, channelId, modelsUrl, tokenUtf8, wantAnthropicAuth]() mutable {
         bool ok = false;
         QString statusMsg;
         std::string respBody;
@@ -1027,12 +1308,17 @@ void AgentController::fetchProviderModels(const QString &channelId, const QStrin
                         const QString hostLower = QString::fromWCharArray(hostBuf).toLower();
                         const bool isGoogleHost = hostLower.contains(QStringLiteral("googleapis.com"))
                             || hostLower.contains(QStringLiteral("generativelanguage"));
+                        const bool isAnthropicHost = hostLower == QStringLiteral("anthropic.com")
+                            || hostLower.endsWith(QStringLiteral(".anthropic.com"));
                         std::wstring hdrs = L"Accept: application/json\r\n";
                         if (!tokenUtf8.isEmpty()) {
                             std::wstring tokW = QString::fromUtf8(tokenUtf8).toStdWString();
                             hdrs += L"Authorization: Bearer " + tokW + L"\r\n";
                             if (isGoogleHost) {
                                 hdrs += L"x-goog-api-key: " + tokW + L"\r\n";
+                            }
+                            if (isAnthropicHost || wantAnthropicAuth) {
+                                hdrs += L"x-api-key: " + tokW + L"\r\nanthropic-version: 2023-06-01\r\n";
                             }
                             if (!tokW.empty()) {
                                 SecureZeroMemory(tokW.data(), tokW.size() * sizeof(wchar_t));
@@ -1114,9 +1400,23 @@ void AgentController::fetchProviderModels(const QString &channelId, const QStrin
     }).detach();
 #else
     auto *nam = new QNetworkAccessManager(this);
-    QNetworkRequest req(QUrl(QString::fromStdString(modelsUrl)));
+    const QUrl qurl(QString::fromStdString(modelsUrl));
+    QNetworkRequest req(qurl);
+    req.setRawHeader("Accept", "application/json");
     if (!tokenUtf8.isEmpty()) {
+        const QString hostLower = qurl.host().toLower();
+        const bool isGoogleHost = hostLower.contains(QStringLiteral("googleapis.com"))
+            || hostLower.contains(QStringLiteral("generativelanguage"));
+        const bool isAnthropicHost = hostLower == QStringLiteral("anthropic.com")
+            || hostLower.endsWith(QStringLiteral(".anthropic.com"));
         req.setRawHeader("Authorization", QByteArrayLiteral("Bearer ") + tokenUtf8);
+        if (isGoogleHost) {
+            req.setRawHeader("x-goog-api-key", tokenUtf8);
+        }
+        if (isAnthropicHost || wantAnthropicAuth) {
+            req.setRawHeader("x-api-key", tokenUtf8);
+            req.setRawHeader("anthropic-version", "2023-06-01");
+        }
     }
     wipeQByteArray(tokenUtf8);
     QNetworkReply *reply = nam->get(req);

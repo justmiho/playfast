@@ -8,7 +8,6 @@ plugins {
 }
 
 val pfServerAddress: String = (project.findProperty("PF_DEFAULT_SERVER_ADDRESS") as String?) ?: ""
-val pfServerKey: String = (project.findProperty("PF_DEFAULT_SERVER_KEY") as String?) ?: ""
 val pfVcpkgInstalledDir: String = (project.findProperty("PF_VCPKG_INSTALLED_DIR") as String?)
     ?: rootProject.file("../build/android-deps").absolutePath
 
@@ -116,7 +115,6 @@ android {
                     "-DANDROID_STL=c++_static",
                     "-DPF_VCPKG_INSTALLED_DIR=$pfVcpkgInstalledDir",
                     "-DPF_DEFAULT_SERVER_ADDRESS=$pfServerAddress",
-                    "-DPF_DEFAULT_SERVER_KEY=$pfServerKey",
                     "-DPF_APP_VERSION=$pfVersionName",
                     "-DCMAKE_BUILD_TYPE=Release"
                 )
@@ -221,6 +219,38 @@ fun resolveHostJavaHome(): String {
     return daemonHome.ifEmpty { envHome }
 }
 
+fun runHostCmakeCommand(cmd: List<String>, workDir: File) {
+    val pb = ProcessBuilder(cmd)
+    pb.directory(workDir)
+    pb.redirectErrorStream(true)
+    if (hostIsWindows) {
+        // .NET Framework MSBuild throws MSB6001 ArgumentException if two environment variables
+        // differ only by case (e.g. NO_PROXY vs no_proxy inherited from Node/POSIX shells).
+        val env = pb.environment()
+        val seen = HashMap<String, String>()
+        for ((k, _) in ArrayList(env.entries)) {
+            val upper = k.uppercase()
+            val existingKey = seen[upper]
+            if (existingKey != null && existingKey != k) {
+                if (k == upper) {
+                    env.remove(existingKey)
+                    seen[upper] = k
+                } else {
+                    env.remove(k)
+                }
+            } else {
+                seen[upper] = k
+            }
+        }
+    }
+    val proc = pb.start()
+    val output = proc.inputStream.bufferedReader().readText()
+    val exitCode = proc.waitFor()
+    if (exitCode != 0) {
+        throw GradleException("Host CMake failed (exit=$exitCode): ${cmd.joinToString(" ")}\n$output")
+    }
+}
+
 val buildHostClientJni by tasks.registering {
     inputs.dir(rootProject.file("../core/src/client"))
     inputs.file(rootProject.file("../core/include/playfast/client_common.h"))
@@ -245,19 +275,16 @@ val buildHostClientJni by tasks.registering {
         } else {
             configureCmd.add("-DCMAKE_BUILD_TYPE=Release")
         }
-        val cfgRes = providers.exec {
-            commandLine(configureCmd)
-        }
-        cfgRes.result.get().assertNormalExitValue()
-        val buildRes = providers.exec {
-            commandLine(
+        runHostCmakeCommand(configureCmd, projectDir)
+        runHostCmakeCommand(
+            listOf(
                 cmakeExe,
                 "--build", hostJniBuildDir.absolutePath,
                 "--config", "Release",
                 "--target", "playfast_client_jni",
-            )
-        }
-        buildRes.result.get().assertNormalExitValue()
+            ),
+            projectDir,
+        )
         if (!hostJniOutputFile.isFile) {
             throw GradleException("Expected host JNI library missing: ${hostJniOutputFile.absolutePath}")
         }

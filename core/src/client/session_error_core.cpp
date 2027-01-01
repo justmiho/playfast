@@ -221,4 +221,53 @@ std::string dump_session_failure_json(const SessionFailureInfo &info)
     return pf::json::dump(obj);
 }
 
+std::string format_input_block_message(bool blocked, uint32_t reason, uint32_t remaining_ms)
+{
+    if (!blocked || reason == kInputBlockNone) {
+        return {};
+    }
+    switch (reason) {
+    case kInputBlockLocalUser: {
+        const uint32_t sec = (remaining_ms > 0u) ? ((remaining_ms + 999u) / 1000u) : 1u;
+        return "被控端正在本地操作（" + std::to_string(sec) + "s 后恢复远控）";
+    }
+    case kInputBlockViewOnly:
+        return "当前为仅观看模式（被控端未允许输入注入）";
+    case kInputBlockElevated:
+        return "前台为管理员窗口（Windows UIPI 拦截，需被控端启用 SYSTEM 服务）";
+    case kInputBlockDesktopInaccessible:
+        return "被控端处于锁屏或 UAC 安全桌面（需被控端启用 SYSTEM 服务）";
+    default:
+        return "远端暂时暂停接收输入";
+    }
+}
+
+std::string compute_relay_status(bool has_server_config, bool signaling_online, bool timed_out)
+{
+    if (!has_server_config) {
+        return "unconfigured";
+    }
+    if (signaling_online) {
+        return "online";
+    }
+    if (timed_out) {
+        return "unavailable";
+    }
+    return "connecting";
+}
+
+std::string compute_connection_stage(bool has_active_session, bool authenticated, bool frame_ready)
+{
+    if (!has_active_session) {
+        return "idle";
+    }
+    if (frame_ready) {
+        return "connected";
+    }
+    if (authenticated) {
+        return "loading_frame";
+    }
+    return "connecting";
+}
+
 } // namespace pf::client

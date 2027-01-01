@@ -15,6 +15,7 @@ devices.tab
 service.conf
 /data/
 /srv_data/
+/runs/
 
 # IDE & build/cache artifacts
 *.user

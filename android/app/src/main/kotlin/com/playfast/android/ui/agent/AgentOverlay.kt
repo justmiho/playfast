@@ -29,37 +29,21 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
-import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -73,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -107,9 +92,16 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.playfast.android.agent.AgentUiState
+import com.playfast.android.ui.components.PfButtonSize
+import com.playfast.android.ui.components.PfCtaButton
+import com.playfast.android.ui.components.PfGlassButton
+import com.playfast.android.ui.components.PfIcon
+import com.playfast.android.ui.components.PfIconName
+import com.playfast.android.ui.components.PfModalDialog
 import com.playfast.android.ui.components.frostedGlass
+import com.playfast.android.ui.components.pfInset
 import com.playfast.android.ui.session.ViewportTransform
-import com.playfast.android.ui.theme.LocalPlayfastPalette
+import com.playfast.android.ui.theme.LocalPlayfastGlass
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.hypot
 import kotlin.math.max
@@ -121,8 +113,25 @@ private fun parseHexColor(hex: String, fallback: Color): Color {
     return runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrDefault(fallback)
 }
 
+private fun formatCursorVerbLabel(rawVerb: String): String {
+    val trimmed = rawVerb.trim()
+    if (trimmed.isEmpty()) return ""
+    return when (trimmed.lowercase()) {
+        "click", "left_click", "tap" -> "点击"
+        "double_click", "dblclick" -> "双击"
+        "right_click", "context_click" -> "右键"
+        "middle_click" -> "中键"
+        "drag", "move_drag" -> "拖动"
+        "scroll", "wheel" -> "滚动"
+        "type", "text", "input" -> "输入"
+        "key", "press", "hotkey" -> "按键"
+        "move", "hover" -> ""
+        else -> trimmed
+    }
+}
+
 /**
- * AI 虚拟光标、点击波纹与画笔圈选叠加层（严格对齐当前缩放/平移后的远端画面矩形）。
+ * 1:1 复刻原型 `.aicur`（26.dp 冰蓝准星环 `.rg` + 右侧 `.vb` 冰白动作胶囊徽标）+ `.ripple` 点击波纹 + 画笔圈选叠加层。
  */
 @Composable
 fun AgentCanvasOverlay(
@@ -133,74 +142,128 @@ fun AgentCanvasOverlay(
     nowMs: Long,
     modifier: Modifier = Modifier,
 ) {
-    val palette = LocalPlayfastPalette.current
+    val g = LocalPlayfastGlass.current
+    val density = LocalDensity.current
     if (!agentState.hostAvailable) return
-    val hasVisual = agentState.inkItems.isNotEmpty() || agentState.ripples.isNotEmpty() ||
-        (agentState.virtualCursorEnabled && agentState.cursorVisible)
+    val showCursor = agentState.virtualCursorEnabled && agentState.cursorVisible
+    val hasVisual = agentState.inkItems.isNotEmpty() || agentState.ripples.isNotEmpty() || showCursor
     if (!hasVisual) return
 
-    Canvas(modifier = modifier.fillMaxSize()) {
-        val rect = viewport.contentRect(size.width, size.height, remoteWidth, remoteHeight)
-        val rw = (rect[2] - rect[0]).coerceAtLeast(1f)
-        val rh = (rect[3] - rect[1]).coerceAtLeast(1f)
+    var containerWPx by remember { mutableFloatStateOf(0f) }
+    var containerHPx by remember { mutableFloatStateOf(0f) }
 
-        // 画笔圈选标注
-        for (item in agentState.inkItems) {
-            val color = parseHexColor(item.colorHex, palette.accent)
-            if (item.points.size >= 2) {
-                val path = Path()
-                val p0 = item.points.first()
-                path.moveTo(rect[0] + p0.x * rw, rect[1] + p0.y * rh)
-                for (i in 1 until item.points.size) {
-                    val p = item.points[i]
-                    path.lineTo(rect[0] + p.x * rw, rect[1] + p.y * rh)
+    Box(modifier = modifier.fillMaxSize()) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            containerWPx = size.width
+            containerHPx = size.height
+            val rect = viewport.contentRect(size.width, size.height, remoteWidth, remoteHeight)
+            val rw = (rect[2] - rect[0]).coerceAtLeast(1f)
+            val rh = (rect[3] - rect[1]).coerceAtLeast(1f)
+
+            // 画笔圈选标注
+            for (item in agentState.inkItems) {
+                val color = parseHexColor(item.colorHex, g.accent)
+                if (item.points.size >= 2) {
+                    val path = Path()
+                    val p0 = item.points.first()
+                    path.moveTo(rect[0] + p0.x * rw, rect[1] + p0.y * rh)
+                    for (i in 1 until item.points.size) {
+                        val p = item.points[i]
+                        path.lineTo(rect[0] + p.x * rw, rect[1] + p.y * rh)
+                    }
+                    drawPath(
+                        path = path,
+                        color = color,
+                        style = Stroke(width = item.width.coerceIn(2f, 10f), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                    )
+                } else if (item.nx != null && item.ny != null) {
+                    val cx = rect[0] + item.nx * rw
+                    val cy = rect[1] + item.ny * rh
+                    drawCircle(color = color, radius = 26f, center = Offset(cx, cy), style = Stroke(width = 4f))
                 }
-                drawPath(
-                    path = path,
-                    color = color,
-                    style = Stroke(width = item.width.coerceIn(2f, 10f), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            }
+
+            // 点击波纹 (`.ripple` border-color: rgba(160,210,255,.8))
+            for (ripple in agentState.ripples) {
+                val progress = ((nowMs - ripple.startedAtMs).toFloat() / 750f).coerceIn(0f, 1f)
+                val cx = rect[0] + ripple.nx * rw
+                val cy = rect[1] + ripple.ny * rh
+                drawCircle(
+                    color = Color(0xFFA0D2FF).copy(alpha = (1f - progress) * 0.80f),
+                    radius = (9.dp.toPx()) + progress * (32.dp.toPx()),
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 2.dp.toPx()),
                 )
-            } else if (item.nx != null && item.ny != null) {
-                val cx = rect[0] + item.nx * rw
-                val cy = rect[1] + item.ny * rh
-                drawCircle(color = color, radius = 26f, center = Offset(cx, cy), style = Stroke(width = 4f))
+            }
+
+            // AI 虚拟光标准星环 (`.aicur .rg`: 26.dp 直径，2.5.dp `#7CC8FF` 描边 + 7.dp 白色中心点)
+            if (showCursor) {
+                val cx = rect[0] + agentState.cursorNx * rw
+                val cy = rect[1] + agentState.cursorNy * rh
+                val ringRadius = 13.dp.toPx()
+                drawCircle(
+                    color = Color(0xFF7CC8FF).copy(alpha = 0.28f),
+                    radius = ringRadius + 4.dp.toPx(),
+                    center = Offset(cx, cy),
+                )
+                drawCircle(
+                    color = Color(0xFF7CC8FF),
+                    radius = ringRadius,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 2.5.dp.toPx()),
+                )
+                drawCircle(
+                    color = Color.White,
+                    radius = 3.5.dp.toPx(),
+                    center = Offset(cx, cy),
+                )
             }
         }
 
-        // 点击波纹
-        for (ripple in agentState.ripples) {
-            val progress = ((nowMs - ripple.startedAtMs).toFloat() / 650f).coerceIn(0f, 1f)
-            val cx = rect[0] + ripple.nx * rw
-            val cy = rect[1] + ripple.ny * rh
-            drawCircle(
-                color = palette.accent.copy(alpha = (1f - progress) * 0.85f),
-                radius = 12f + progress * 46f,
-                center = Offset(cx, cy),
-                style = Stroke(width = 3.5f),
-            )
-        }
-
-        // AI 虚拟光标
-        if (agentState.virtualCursorEnabled && agentState.cursorVisible) {
+        // `.aicur .vb` 冰白动作胶囊徽标 (`left: +30px; top: +2px` from ring top-left -> `+17.dp, -11.dp` from center)
+        val verbLabel = if (showCursor) formatCursorVerbLabel(agentState.cursorVerb) else ""
+        if (showCursor && verbLabel.isNotEmpty() && containerWPx > 0f && containerHPx > 0f) {
+            val rect = viewport.contentRect(containerWPx, containerHPx, remoteWidth, remoteHeight)
+            val rw = (rect[2] - rect[0]).coerceAtLeast(1f)
+            val rh = (rect[3] - rect[1]).coerceAtLeast(1f)
             val cx = rect[0] + agentState.cursorNx * rw
             val cy = rect[1] + agentState.cursorNy * rh
-            drawCircle(color = palette.accent.copy(alpha = 0.25f), radius = 18f, center = Offset(cx, cy))
-            drawCircle(color = palette.accent, radius = 7f, center = Offset(cx, cy))
-            drawCircle(color = Color.White, radius = 3f, center = Offset(cx, cy))
+            val badgeX = (cx + with(density) { 17.dp.toPx() }).roundToInt()
+            val badgeY = (cy - with(density) { 11.dp.toPx() }).roundToInt()
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(badgeX, badgeY) }
+                    .height(22.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color(0xF2FFFFFF), Color(0xEBE1F0FF)),
+                        ),
+                    )
+                    .padding(horizontal = 9.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = verbLabel,
+                    color = Color(0xFF0B2A4A),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
 
 /**
- * Zone 3: C3 灵动悬浮毛玻璃 AI 圆球 / 原地单行输入胶囊：
- * - 仅在已配置 AI 参数（或被手动展开）时显示；
- * - 圆球全悬浮不贴边，支持 2D 自由拖动；
- * - 长按 >= 260ms 按住持续录音（翠绿光环 + 动态波形），松开发送；
- * - 短按原地平滑舒展为极简单行毛玻璃灵动胶囊。
+ * 1:1 复刻原型水晶玻璃 AI 悬浮球 `.aiball`（48.dp，5 种状态）、单行胶囊 `.mpill`（48.dp）、
+ * 持续目标胶囊 `.goal.mgoal`（36.dp）与经验已记住浮条 `.memo`（40.dp）。
  */
 @Composable
 fun AgentFloatingOrbAndCapsule(
     agentState: AgentUiState,
+    hostTitle: String,
     containerWidthPx: Float,
     containerHeightPx: Float,
     onWillExpand: () -> Unit,
@@ -221,6 +284,7 @@ fun AgentFloatingOrbAndCapsule(
 ) {
     if (!agentState.barVisible || (!agentState.isConfigured && !agentState.barExpanded)) return
 
+    val g = LocalPlayfastGlass.current
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -244,27 +308,27 @@ fun AgentFloatingOrbAndCapsule(
 
     val showGoalBar = editingGoal || agentState.hasGoal
 
-    val orbSizeDp = 46.dp
+    val orbSizeDp = 48.dp
     val orbSizePx = with(density) { orbSizeDp.toPx() }
-    val edgeXGapPx = with(density) { 12.dp.toPx() }
+    val edgeXGapPx = with(density) { 14.dp.toPx() }
     val edgeYGapPx = with(density) { 14.dp.toPx() }
     val dragThresholdPx = with(density) { 10.dp.toPx() }
     val safeW = containerWidthPx.coerceAtLeast(with(density) { 360.dp.toPx() })
     val safeH = containerHeightPx.coerceAtLeast(with(density) { 240.dp.toPx() })
-    val expandedWidthDp = minOf(348.dp, with(density) { safeW.toDp() } - 24.dp).coerceAtLeast(220.dp)
+    val expandedWidthDp = minOf(480.dp, with(density) { safeW.toDp() } - 32.dp).coerceAtLeast(240.dp)
     val expandedWidthPx = with(density) { expandedWidthDp.toPx() }
-    val playbookToastHeightDp = if (agentState.hasPlaybookToast) 40.dp else 0.dp
+    val playbookToastHeightDp = if (agentState.hasPlaybookToast) 46.dp else 0.dp
     val expandedHeightPx = with(density) {
-        ((if (showGoalBar) 88.dp else 46.dp) + playbookToastHeightDp).toPx()
+        ((if (showGoalBar) 90.dp else 48.dp) + playbookToastHeightDp).toPx()
     }
     val collapsedWidthPx = if (agentState.hasPlaybookToast) expandedWidthPx else orbSizePx
     val collapsedHeightPx = with(density) { (orbSizeDp + playbookToastHeightDp).toPx() }
 
-    var posX by remember { mutableFloatStateOf(with(density) { 18.dp.toPx() }) }
+    var posX by remember { mutableFloatStateOf(with(density) { 24.dp.toPx() }) }
     var posY by remember { mutableFloatStateOf(-1f) }
     var isDragging by remember { mutableStateOf(false) }
 
-    val effectivePosY = if (posY < 0f) safeH * 0.56f else posY
+    val effectivePosY = if (posY < 0f) (safeH - orbSizePx) * 0.50f else posY
     val activeWidthPx = if (agentState.barExpanded) expandedWidthPx else collapsedWidthPx
     val activeHeightPx = if (agentState.barExpanded) expandedHeightPx else collapsedHeightPx
     val clampedX = posX.coerceIn(edgeXGapPx, maxOf(edgeXGapPx, safeW - activeWidthPx - edgeXGapPx))
@@ -290,8 +354,9 @@ fun AgentFloatingOrbAndCapsule(
     val currentOnStartPtt by rememberUpdatedState(onStartPushToTalk)
     val currentOnFinishPtt by rememberUpdatedState(onFinishPushToTalk)
 
+    val isRecordingVisual = agentState.pttRecording || agentState.liveOn
     val orbScale by animateFloatAsState(
-        targetValue = if (agentState.pttRecording) 1.08f else 1f,
+        targetValue = if (isRecordingVisual) 1.08f else 1f,
         animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
         label = "aiOrbScale",
     )
@@ -300,7 +365,7 @@ fun AgentFloatingOrbAndCapsule(
         modifier = modifier.offset { IntOffset(renderX.roundToInt(), renderY.roundToInt()) },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            // 自进化经验手册提炼轻提示（在收起悬浮球态与展开胶囊态均可见，支持一键撤销）
+            // `.glass.strong.memo` 经验已记住轻提示胶囊（无 Emoji，无内部括号标签）
             AnimatedVisibility(
                 visible = agentState.hasPlaybookToast,
                 enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.94f),
@@ -308,614 +373,558 @@ fun AgentFloatingOrbAndCapsule(
             ) {
                 Row(
                     modifier = Modifier
-                        .width(expandedWidthDp)
-                        .height(34.dp)
-                        .frostedGlass(shape = RoundedCornerShape(999.dp), strong = true)
-                        .padding(start = 11.dp, end = 8.dp),
+                        .widthIn(max = expandedWidthDp)
+                        .height(40.dp)
+                        .frostedGlass(shape = RoundedCornerShape(g.radii.pill), strong = true)
+                        .padding(start = 14.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    val scopeLbl = agentState.playbookToastLabel.ifBlank { "全局" }
+                    PfIcon(name = PfIconName.SPARK, tint = g.accent, size = 15.dp)
                     Text(
-                        text = "💡 已记住 [$scopeLbl]：${agentState.playbookToastRule}",
-                        color = Color(0xFFF5F7FB),
-                        fontSize = 11.sp,
+                        text = "已记住：${agentState.playbookToastRule}",
+                        color = g.sessionInk,
+                        fontSize = g.type.body,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    Text(
+                    PfGlassButton(
                         text = "撤销",
-                        color = Color(0xFF67E8F9),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(99.dp))
-                            .clickable(onClick = onUndoPlaybookToast)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                    Text(
-                        text = "✕",
-                        color = Color(0xFFF5F7FB).copy(alpha = 0.72f),
-                        fontSize = 11.sp,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable(onClick = onDismissPlaybookToast)
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        size = PfButtonSize.MINI,
+                        onClick = onUndoPlaybookToast,
                     )
                 }
             }
 
             AnimatedContent(
-            targetState = agentState.barExpanded,
-            transitionSpec = {
-                (fadeIn(tween(180)) + scaleIn(
-                    initialScale = 0.48f,
-                    transformOrigin = TransformOrigin(0f, 0.5f),
-                    animationSpec = spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium),
-                )) togetherWith (fadeOut(tween(120)) + scaleOut(
-                    targetScale = 0.62f,
-                    transformOrigin = TransformOrigin(0f, 0.5f),
-                ))
-            },
-            label = "aiOrbCapsuleMorph",
-        ) { expanded ->
-            if (!expanded) {
-                val labelLc = agentState.statusLabel.trim().lowercase()
-                val detailLc = agentState.statusDetail.trim().lowercase()
-                val isVoiceAsr = agentState.awaitingVoiceAsr || labelLc == "hearing" || detailLc == "hearing"
-                val isThinkingPhase = detailLc in setOf("thinking", "planning", "search") ||
-                    labelLc in setOf("thinking", "planning", "search")
-                val orbitColors = when {
-                    isVoiceAsr -> listOf(Color(0xFF34D399), Color(0xFF38BDF8))
-                    isThinkingPhase -> listOf(Color(0xFF0A84FF), Color(0xFF7CC4FF), Color(0xFFA78BFA))
-                    else -> listOf(Color(0xFF0A84FF), Color(0xFF22D3EE))
-                }
-                val orbitDurationMs = when {
-                    isVoiceAsr -> 1300
-                    isThinkingPhase -> 1400
-                    else -> 1000
-                }
-                val orbitDualArc = agentState.busy && !isVoiceAsr && !isThinkingPhase
+                targetState = agentState.barExpanded,
+                transitionSpec = {
+                    (fadeIn(tween(180)) + scaleIn(
+                        initialScale = 0.48f,
+                        transformOrigin = TransformOrigin(0f, 0.5f),
+                        animationSpec = spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium),
+                    )) togetherWith (fadeOut(tween(120)) + scaleOut(
+                        targetScale = 0.62f,
+                        transformOrigin = TransformOrigin(0f, 0.5f),
+                    ))
+                },
+                label = "aiOrbCapsuleMorph",
+            ) { expanded ->
+                if (!expanded) {
+                    val isGoalRun = agentState.hasGoal && agentState.goalRunning
+                    val isGoalPaused = agentState.hasGoal && !agentState.goalRunning
+                    val isBusy = agentState.busy
 
-                val glowColor = when {
-                    agentState.pttRecording -> Color(0xFF5EE69A).copy(alpha = 0.72f)
-                    agentState.busy -> null // 由流光彗星轨道接管动态光晕
-                    else -> null
-                }
-                val tintOverride = if (agentState.pttRecording) Color(0xFF0C1C16).copy(alpha = 0.62f) else null
-                val borderBrush = when {
-                    agentState.pttRecording -> Brush.verticalGradient(
-                        listOf(Color(0xFF5EE69A).copy(alpha = 0.90f), Color(0xFF10B981).copy(alpha = 0.55f)),
-                    )
-                    agentState.busy || agentState.goalState == "done" -> Brush.verticalGradient(
-                        listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.06f)),
-                    )
-                    else -> null
-                }
+                    val discTint = when {
+                        isRecordingVisual -> Color(0xC716B076)
+                        isGoalRun -> Color(0x940E4A68)
+                        isGoalPaused -> Color(0x8F5C3E0E)
+                        g.isDark -> Color(0x470C101A)
+                        else -> Color(0xC7FFFFFF)
+                    }
+                    val discRim = when {
+                        isRecordingVisual -> Brush.verticalGradient(
+                            listOf(Color.White.copy(alpha = 0.32f), Color(0xFF34D399).copy(alpha = 0.45f)),
+                        )
+                        isGoalRun -> SolidColor(Color(0xA667E8F9))
+                        isGoalPaused -> SolidColor(Color(0x99FBBF24))
+                        g.isDark -> SolidColor(Color(0x38FFFFFF))
+                        else -> SolidColor(Color(0xBFFFFFFF))
+                    }
+                    val discGlow = when {
+                        isRecordingVisual -> Color(0xFF34D399)
+                        isGoalRun -> Color(0xFF38BDF8)
+                        isBusy -> Color(0xFF96C3FF)
+                        else -> null
+                    }
 
-                Box(
-                    modifier = Modifier
-                        .size(orbSizeDp)
-                        .graphicsLayer {
-                            scaleX = orbScale
-                            scaleY = orbScale
+                    Box(
+                        modifier = Modifier
+                            .size(orbSizeDp + 10.dp)
+                            .graphicsLayer {
+                                scaleX = orbScale
+                                scaleY = orbScale
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        // Outer rotating `.comet` ring (`inset: -5px` around 48.dp disc)
+                        if (!isRecordingVisual && (isGoalRun || (!isGoalPaused && isBusy))) {
+                            CometHaloRing(
+                                cyanTheme = isGoalRun,
+                                modifier = Modifier.fillMaxSize(),
+                            )
                         }
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                down.consume()
-                                if (posY < 0f) {
-                                    posY = currentH * 0.56f
-                                }
-                                val startLocalPos = down.position
-                                var totalDx = 0f
-                                var totalDy = 0f
-                                var maxMove = 0f
-                                var isHolding = false
-                                var isDraggingNow = false
-                                var cancelled = false
 
-                                val holdJob = scope.launch {
-                                    delay(260L)
-                                    if (!isDraggingNow && maxMove < dragThresholdPx) {
-                                        isHolding = true
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        currentOnStartPtt()
-                                    }
-                                }
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!change.pressed) {
-                                            change.consume()
-                                            break
+                        Box(
+                            modifier = Modifier
+                                .size(orbSizeDp)
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
+                                        if (posY < 0f) {
+                                            posY = (currentH - orbSizePx) * 0.50f
                                         }
-                                        // offset 跟随移动时，使用相对 startLocalPos 的差值避免本地坐标系回跳抖动。
-                                        val delta = change.position - startLocalPos
-                                        totalDx += delta.x
-                                        totalDy += delta.y
-                                        maxMove = max(maxMove, hypot(totalDx, totalDy))
-                                        if (!isHolding && maxMove >= dragThresholdPx) {
-                                            if (!isDraggingNow) {
-                                                isDraggingNow = true
-                                                isDragging = true
-                                                holdJob.cancel()
+                                        val startLocalPos = down.position
+                                        var totalDx = 0f
+                                        var totalDy = 0f
+                                        var maxMove = 0f
+                                        var isHolding = false
+                                        var isDraggingNow = false
+                                        var cancelled = false
+
+                                        val holdJob = scope.launch {
+                                            delay(260L)
+                                            if (!isDraggingNow && maxMove < dragThresholdPx) {
+                                                isHolding = true
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                currentOnStartPtt()
                                             }
-                                            posX = (posX + delta.x).coerceIn(
-                                                edgeXGapPx,
-                                                maxOf(edgeXGapPx, currentW - orbSizePx - edgeXGapPx),
-                                            )
-                                            posY = (posY + delta.y).coerceIn(
-                                                edgeYGapPx,
-                                                maxOf(edgeYGapPx, currentH - orbSizePx - edgeYGapPx),
-                                            )
-                                            change.consume()
-                                        } else if (isHolding) {
-                                            change.consume()
+                                        }
+                                        try {
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                if (!change.pressed) {
+                                                    change.consume()
+                                                    break
+                                                }
+                                                val delta = change.position - startLocalPos
+                                                totalDx += delta.x
+                                                totalDy += delta.y
+                                                maxMove = max(maxMove, hypot(totalDx, totalDy))
+                                                if (!isHolding && maxMove >= dragThresholdPx) {
+                                                    if (!isDraggingNow) {
+                                                        isDraggingNow = true
+                                                        isDragging = true
+                                                        holdJob.cancel()
+                                                    }
+                                                    posX = (posX + delta.x).coerceIn(
+                                                        edgeXGapPx,
+                                                        maxOf(edgeXGapPx, currentW - orbSizePx - edgeXGapPx),
+                                                    )
+                                                    posY = (posY + delta.y).coerceIn(
+                                                        edgeYGapPx,
+                                                        maxOf(edgeYGapPx, currentH - orbSizePx - edgeYGapPx),
+                                                    )
+                                                    change.consume()
+                                                } else if (isHolding) {
+                                                    change.consume()
+                                                }
+                                            }
+                                        } catch (_: CancellationException) {
+                                            cancelled = true
+                                        } finally {
+                                            holdJob.cancel()
+                                            isDragging = false
+                                        }
+
+                                        if (isHolding) {
+                                            currentOnFinishPtt(cancelled)
+                                        } else if (!isDraggingNow && maxMove < dragThresholdPx && !cancelled) {
+                                            currentOnWillExpand()
+                                            currentOnToggleExpand()
                                         }
                                     }
-                                } catch (_: CancellationException) {
-                                    cancelled = true
-                                } finally {
-                                    holdJob.cancel()
-                                    isDragging = false
                                 }
-
-                                if (isHolding) {
-                                    currentOnFinishPtt(cancelled)
-                                } else if (!isDraggingNow && maxMove < dragThresholdPx && !cancelled) {
-                                    currentOnWillExpand()
-                                    currentOnToggleExpand()
-                                }
+                                .frostedGlass(
+                                    shape = CircleShape,
+                                    strong = false,
+                                    borderBrush = discRim,
+                                    tintOverride = discTint,
+                                    glowColor = discGlow,
+                                )
+                                .then(
+                                    if (!isRecordingVisual && !isGoalRun && !isGoalPaused && g.isDark) {
+                                        Modifier.background(
+                                            Brush.verticalGradient(
+                                                listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.10f)),
+                                            ),
+                                            CircleShape,
+                                        )
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            when {
+                                isRecordingVisual -> RecordingWaveformBars()
+                                isGoalRun -> PfIcon(
+                                    name = PfIconName.TARGET,
+                                    tint = Color(0xFF67E8F9),
+                                    size = 20.dp,
+                                )
+                                isGoalPaused -> PfIcon(
+                                    name = PfIconName.TARGET,
+                                    tint = Color(0xFFFBBF24),
+                                    size = 20.dp,
+                                )
+                                else -> PfIcon(
+                                    name = PfIconName.SPARK,
+                                    tint = if (g.isDark) Color.White else g.ink,
+                                    size = 20.dp,
+                                )
                             }
                         }
-                        .frostedGlass(
-                            shape = CircleShape,
-                            strong = agentState.pttRecording,
-                            borderBrush = borderBrush,
-                            tintOverride = tintOverride,
-                            glowColor = glowColor,
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (agentState.goalState == "done" && !agentState.pttRecording) {
-                        OrbitingGlowRing(
-                            colors = listOf(Color(0xFF34D399), Color(0xFF10B981)),
-                            durationMs = 1500,
-                            dualArc = true,
-                            strokeWidthDp = 2.4f,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else if (agentState.busy && !agentState.pttRecording) {
-                        OrbitingGlowRing(
-                            colors = orbitColors,
-                            durationMs = orbitDurationMs,
-                            dualArc = orbitDualArc,
-                            strokeWidthDp = 2.4f,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else if (agentState.liveOn && !agentState.pttRecording) {
-                        BreathingLiveBorder(modifier = Modifier.fillMaxSize())
                     }
-
-                    if (agentState.pttRecording) {
-                        RecordingWaveformBars()
-                    } else if (agentState.hasGoal) {
-                        val goalTint = when (agentState.goalState) {
-                            "running" -> Color(0xFF67E8F9)
-                            "done" -> Color(0xFF34D399)
-                            else -> Color(0xFFFBBF24)
+                } else {
+                    val keyboard = LocalSoftwareKeyboardController.current
+                    DisposableEffect(Unit) {
+                        onDispose { onInputFocusChanged(false) }
+                    }
+                    LaunchedEffect(editingGoal) {
+                        if (editingGoal) {
+                            delay(60)
+                            runCatching { goalFocusRequester.requestFocus() }
+                            keyboard?.show()
+                        } else {
+                            delay(80)
+                            runCatching { focusRequester.requestFocus() }
+                            keyboard?.show()
                         }
-                        PulsingTargetIcon(
-                            color = goalTint,
-                            active = agentState.goalRunning,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    } else {
-                        PulsingSparkleIcon(
-                            tint = if (agentState.busy) orbitColors.first().copy(alpha = 0.98f) else Color.White,
-                            active = agentState.busy,
-                            modifier = Modifier.size(18.dp),
-                            desc = "AI 助手（长按说话，短按展开，可拖动）",
-                        )
                     }
-                }
-            } else {
-                val keyboard = LocalSoftwareKeyboardController.current
-                DisposableEffect(Unit) {
-                    onDispose { onInputFocusChanged(false) }
-                }
-                LaunchedEffect(editingGoal) {
-                    if (editingGoal) {
-                        delay(60)
-                        runCatching { goalFocusRequester.requestFocus() }
-                        keyboard?.show()
-                    } else {
-                        delay(80)
-                        runCatching { focusRequester.requestFocus() }
-                        keyboard?.show()
-                    }
-                }
 
-                val sendAndCollapse = {
-                    val txt = prompt.trim()
-                    if (txt.isNotEmpty()) {
-                        onSendText(txt)
-                        prompt = ""
-                        onToggleExpand()
+                    val sendAndCollapse = {
+                        val txt = prompt.trim()
+                        if (txt.isNotEmpty()) {
+                            onSendText(txt)
+                            prompt = ""
+                            onToggleExpand()
+                        }
                     }
-                }
-                val commitGoal = { startNow: Boolean ->
-                    val cleaned = goalDraft.trim()
-                    editingGoal = false
-                    goalFocused = false
-                    onInputFocusChanged(mainFocused)
-                    if (cleaned.isEmpty()) {
-                        goalDraft = ""
-                        onClearGoal()
-                    } else {
-                        onSetGoal(cleaned, startNow)
-                    }
-                }
-                val clearAndHideGoal = {
-                    editingGoal = false
-                    goalDraft = ""
-                    goalFocused = false
-                    onInputFocusChanged(mainFocused)
-                    onClearGoal()
-                }
-                val handleGoalBtnClick = {
-                    if (!editingGoal && !agentState.hasGoal) {
-                        goalDraft = ""
-                        editingGoal = true
-                    } else if (editingGoal && goalDraft.trim().isEmpty() && !agentState.hasGoal) {
+                    val commitGoal = { startNow: Boolean ->
+                        val cleaned = goalDraft.trim()
                         editingGoal = false
                         goalFocused = false
                         onInputFocusChanged(mainFocused)
-                    } else {
-                        goalDraft = agentState.goalText
-                        editingGoal = true
-                    }
-                }
-
-                Column(
-                    modifier = Modifier.width(expandedWidthDp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    // 方案 A：上层按需浮出的 36.dp 极窄毛玻璃持续目标条
-                    AnimatedVisibility(
-                        visible = showGoalBar,
-                        enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.94f),
-                        exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.94f),
-                    ) {
-                        val goalBorder = if (editingGoal) {
-                            Brush.verticalGradient(
-                                listOf(Color(0xFF78BEFF).copy(alpha = 0.85f), Color(0xFF0A84FF).copy(alpha = 0.60f)),
-                            )
+                        if (cleaned.isEmpty()) {
+                            goalDraft = ""
+                            onClearGoal()
                         } else {
-                            null
+                            onSetGoal(cleaned, startNow)
                         }
-                        val goalAccent = when {
-                            editingGoal -> Color(0xFF67E8F9)
-                            agentState.goalState == "running" -> Color(0xFF67E8F9)
-                            agentState.goalState == "done" -> Color(0xFF34D399)
-                            else -> Color(0xFF94A3B8)
+                    }
+                    val clearAndHideGoal = {
+                        editingGoal = false
+                        goalDraft = ""
+                        goalFocused = false
+                        onInputFocusChanged(mainFocused)
+                        onClearGoal()
+                    }
+                    val handleGoalBtnClick = {
+                        if (!editingGoal && !agentState.hasGoal) {
+                            goalDraft = ""
+                            editingGoal = true
+                        } else if (editingGoal && goalDraft.trim().isEmpty() && !agentState.hasGoal) {
+                            editingGoal = false
+                            goalFocused = false
+                            onInputFocusChanged(mainFocused)
+                        } else {
+                            goalDraft = agentState.goalText
+                            editingGoal = true
                         }
+                    }
+
+                    Column(
+                        modifier = Modifier.width(expandedWidthDp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        // `.glass.goal.mgoal`（36.dp 水晶玻璃持续目标胶囊）
+                        AnimatedVisibility(
+                            visible = showGoalBar,
+                            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.94f),
+                            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.94f),
+                        ) {
+                            val isRunningOrEdit = editingGoal || agentState.goalState == "running"
+                            val goalAccent = if (isRunningOrEdit) g.goalCyan else g.goalAmber
+                            val goalBorder = if (editingGoal) SolidColor(g.accent.copy(alpha = 0.85f)) else null
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(36.dp)
+                                    .frostedGlass(
+                                        shape = RoundedCornerShape(g.radii.pill),
+                                        crystal = true,
+                                        borderBrush = goalBorder,
+                                    )
+                                    .padding(start = 13.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PfIcon(
+                                    name = PfIconName.TARGET,
+                                    tint = goalAccent,
+                                    size = 15.dp,
+                                )
+                                if (!editingGoal) {
+                                    val statusText = when (agentState.goalState) {
+                                        "running" -> "进行中"
+                                        "done" -> "已完成"
+                                        else -> "已暂停"
+                                    }
+                                    Text(
+                                        text = statusText,
+                                        color = goalAccent,
+                                        fontSize = g.type.label,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = agentState.goalText,
+                                        color = g.crInk,
+                                        fontSize = g.type.body,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable {
+                                                goalDraft = agentState.goalText
+                                                editingGoal = true
+                                            }
+                                            .padding(vertical = 4.dp),
+                                    )
+                                    GoalMicroButton(
+                                        icon = if (agentState.goalState == "running") PfIconName.PAUSE else PfIconName.PLAY,
+                                        tint = if (agentState.goalState == "running") g.goalCyan else g.crInk.copy(alpha = 0.85f),
+                                        onClick = onToggleGoalRunning,
+                                    )
+                                    GoalMicroButton(
+                                        icon = PfIconName.TRASH,
+                                        tint = g.crInk.copy(alpha = 0.80f),
+                                        onClick = clearAndHideGoal,
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier.weight(1f),
+                                        contentAlignment = Alignment.CenterStart,
+                                    ) {
+                                        if (goalDraft.isEmpty()) {
+                                            Text(
+                                                text = "输入持续目标，回车开始",
+                                                color = g.crInk.copy(alpha = 0.45f),
+                                                fontSize = g.type.body,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = goalDraft,
+                                            onValueChange = { goalDraft = it },
+                                            singleLine = true,
+                                            textStyle = TextStyle(
+                                                color = g.crInk,
+                                                fontSize = g.type.body,
+                                                fontWeight = FontWeight.Medium,
+                                            ),
+                                            cursorBrush = SolidColor(g.accent),
+                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                            keyboardActions = KeyboardActions(
+                                                onSend = { commitGoal(true) },
+                                                onDone = { commitGoal(true) },
+                                                onGo = { commitGoal(true) },
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .focusRequester(goalFocusRequester)
+                                                .onFocusChanged {
+                                                    goalFocused = it.isFocused
+                                                    onInputFocusChanged(mainFocused || goalFocused)
+                                                }
+                                                .onPreviewKeyEvent { ev ->
+                                                    when {
+                                                        ev.type == KeyEventType.KeyDown &&
+                                                            (ev.key == Key.Enter || ev.key == Key.NumPadEnter) -> {
+                                                            commitGoal(true)
+                                                            true
+                                                        }
+                                                        ev.type == KeyEventType.KeyDown &&
+                                                            ev.key == Key.Backspace && goalDraft.isEmpty() -> {
+                                                            clearAndHideGoal()
+                                                            true
+                                                        }
+                                                        else -> false
+                                                    }
+                                                },
+                                        )
+                                    }
+                                    GoalMicroButton(
+                                        icon = PfIconName.PLAY,
+                                        tint = g.goalCyan,
+                                        onClick = { commitGoal(true) },
+                                    )
+                                    GoalMicroButton(
+                                        icon = PfIconName.TRASH,
+                                        tint = g.crInk.copy(alpha = 0.80f),
+                                        onClick = clearAndHideGoal,
+                                    )
+                                }
+                            }
+                        }
+
+                        // `.glass.mpill`（48.dp 水晶玻璃单行胶囊）
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(36.dp)
+                                .height(48.dp)
                                 .frostedGlass(
-                                    shape = RoundedCornerShape(999.dp),
-                                    strong = true,
-                                    borderBrush = goalBorder,
+                                    shape = RoundedCornerShape(g.radii.pill),
+                                    crystal = true,
                                 )
-                                .padding(start = 11.dp, end = 6.dp),
+                                .padding(horizontal = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            TargetBullseyeIcon(
-                                color = goalAccent,
-                                modifier = Modifier.size(15.dp),
+                            CapsuleActionIconButton(
+                                icon = PfIconName.X,
+                                iconSize = 15.dp,
+                                tint = g.crInk.copy(alpha = 0.80f),
+                                onClick = onToggleExpand,
                             )
-                            if (!editingGoal) {
-                                val statusText = when (agentState.goalState) {
-                                    "running" -> "进行中"
-                                    "done" -> "已完成"
-                                    else -> "已暂停"
-                                }
-                                val statusColor = when (agentState.goalState) {
-                                    "running" -> Color(0xFF67E8F9)
-                                    "done" -> Color(0xFF34D399)
-                                    else -> Color(0xFFCBD5E1)
-                                }
-                                Text(
-                                    text = statusText,
-                                    color = statusColor,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    text = agentState.goalText,
-                                    color = Color(0xFFF5F7FB),
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable {
-                                            goalDraft = agentState.goalText
-                                            editingGoal = true
-                                        },
-                                )
-                                CapsuleMicroIcon(
-                                    icon = if (agentState.goalState == "running") Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    desc = if (agentState.goalState == "running") "暂停目标" else "继续目标",
-                                    tint = if (agentState.goalState == "running") Color(0xFF67E8F9) else Color(0xFFF5F7FB).copy(alpha = 0.85f),
-                                    onClick = onToggleGoalRunning,
-                                )
-                                CapsuleMicroIcon(
-                                    icon = Icons.Default.DeleteOutline,
-                                    desc = "删除目标",
-                                    tint = Color(0xFFF5F7FB).copy(alpha = 0.72f),
-                                    onClick = clearAndHideGoal,
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier.weight(1f),
-                                    contentAlignment = Alignment.CenterStart,
-                                ) {
-                                    if (goalDraft.isEmpty()) {
-                                        Text(
-                                            text = "输入持续目标，回车开始…",
-                                            color = Color(0xFFF0F5FF).copy(alpha = 0.52f),
-                                            fontSize = 12.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    BasicTextField(
-                                        value = goalDraft,
-                                        onValueChange = { goalDraft = it },
-                                        singleLine = true,
-                                        textStyle = TextStyle(color = Color(0xFFF5F7FB), fontSize = 12.sp),
-                                        cursorBrush = SolidColor(Color(0xFF0A84FF)),
-                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                        keyboardActions = KeyboardActions(
-                                            onSend = { commitGoal(true) },
-                                            onDone = { commitGoal(true) },
-                                            onGo = { commitGoal(true) },
-                                        ),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .focusRequester(goalFocusRequester)
-                                            .onFocusChanged {
-                                                goalFocused = it.isFocused
-                                                onInputFocusChanged(mainFocused || goalFocused)
-                                            }
-                                            .onPreviewKeyEvent { ev ->
-                                                when {
-                                                    ev.type == KeyEventType.KeyDown &&
-                                                        (ev.key == Key.Enter || ev.key == Key.NumPadEnter) -> {
-                                                        commitGoal(true)
-                                                        true
-                                                    }
-                                                    ev.type == KeyEventType.KeyDown &&
-                                                        ev.key == Key.Backspace && goalDraft.isEmpty() -> {
-                                                        clearAndHideGoal()
-                                                        true
-                                                    }
-                                                    else -> false
-                                                }
-                                            },
+
+                            val placeholderText = when {
+                                agentState.liveOn -> "正在聆听…"
+                                agentState.busy -> "补充指令…"
+                                else -> "操控 $hostTitle"
+                            }
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                if (prompt.isEmpty()) {
+                                    Text(
+                                        text = placeholderText,
+                                        color = g.crInk.copy(alpha = 0.45f),
+                                        fontSize = g.type.panelTitle,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                CapsuleMicroIcon(
-                                    icon = Icons.Default.PlayArrow,
-                                    desc = "开始目标",
-                                    tint = Color(0xFF67E8F9),
-                                    onClick = { commitGoal(true) },
-                                )
-                                CapsuleMicroIcon(
-                                    icon = Icons.Default.DeleteOutline,
-                                    desc = "删除目标",
-                                    tint = Color(0xFFF5F7FB).copy(alpha = 0.72f),
-                                    onClick = clearAndHideGoal,
-                                )
-                            }
-                        }
-                    }
-
-                    // 下层 46.dp 主输入胶囊（已移除 ⚙ 设置图标，原位替换为 🎯 持续目标按钮）
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .frostedGlass(
-                                shape = RoundedCornerShape(999.dp),
-                                strong = true,
-                            )
-                            .padding(start = 4.dp, end = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        val labelLc = agentState.statusLabel.trim().lowercase()
-                        val detailLc = agentState.statusDetail.trim().lowercase()
-                        val isVoiceAsr = agentState.awaitingVoiceAsr || labelLc == "hearing" || detailLc == "hearing"
-                        val isThinkingPhase = detailLc in setOf("thinking", "planning", "search") ||
-                            labelLc in setOf("thinking", "planning", "search")
-                        val capOrbitColors = when {
-                            agentState.goalState == "done" -> listOf(Color(0xFF34D399), Color(0xFF10B981))
-                            isVoiceAsr -> listOf(Color(0xFF34D399), Color(0xFF38BDF8))
-                            isThinkingPhase -> listOf(Color(0xFF0A84FF), Color(0xFF7CC4FF), Color(0xFFA78BFA))
-                            else -> listOf(Color(0xFF0A84FF), Color(0xFF22D3EE))
-                        }
-                        val capOrbitDurationMs = when {
-                            isVoiceAsr -> 1300
-                            isThinkingPhase -> 1400
-                            else -> 1000
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onToggleExpand),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (agentState.busy || agentState.goalState == "done") {
-                                OrbitingGlowRing(
-                                    colors = capOrbitColors,
-                                    durationMs = capOrbitDurationMs,
-                                    dualArc = agentState.goalState == "done" || (!isVoiceAsr && !isThinkingPhase),
-                                    strokeWidthDp = 2.0f,
-                                    modifier = Modifier.size(34.dp),
-                                )
-                            }
-                            if (agentState.hasGoal) {
-                                val gTint = when (agentState.goalState) {
-                                    "running" -> Color(0xFF67E8F9)
-                                    "done" -> Color(0xFF34D399)
-                                    else -> Color(0xFFFBBF24)
-                                }
-                                PulsingTargetIcon(
-                                    color = gTint,
-                                    active = agentState.goalRunning,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            } else {
-                                PulsingSparkleIcon(
-                                    tint = if (agentState.busy) capOrbitColors.first() else Color(0xFF8CC8FF),
-                                    active = agentState.busy,
-                                    modifier = Modifier.size(18.dp),
-                                    desc = "收起 AI 胶囊",
-                                )
-                            }
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 2.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            if (prompt.isEmpty()) {
-                                Text(
-                                    text = if (agentState.goalRunning) "输入补充指导，回车注入目标…" else "输入指令，回车发送…",
-                                    color = Color(0xFFF0F5FF).copy(alpha = 0.52f),
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            BasicTextField(
-                                value = prompt,
-                                onValueChange = { prompt = it },
-                                singleLine = true,
-                                textStyle = TextStyle(color = Color(0xFFF5F7FB), fontSize = 13.sp),
-                                cursorBrush = SolidColor(Color(0xFF0A84FF)),
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = KeyboardActions(
-                                    onSend = { sendAndCollapse() },
-                                    onDone = { sendAndCollapse() },
-                                    onGo = { sendAndCollapse() },
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .focusRequester(focusRequester)
-                                    .onFocusChanged {
-                                        mainFocused = it.isFocused
-                                        onInputFocusChanged(mainFocused || goalFocused)
-                                    }
-                                    .onPreviewKeyEvent { ev ->
-                                        if (ev.type == KeyEventType.KeyDown &&
-                                            (ev.key == Key.Enter || ev.key == Key.NumPadEnter)
-                                        ) {
-                                            sendAndCollapse()
-                                            true
-                                        } else {
-                                            false
+                                BasicTextField(
+                                    value = prompt,
+                                    onValueChange = { prompt = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        color = g.crInk,
+                                        fontSize = g.type.panelTitle,
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    cursorBrush = SolidColor(g.accent),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                    keyboardActions = KeyboardActions(
+                                        onSend = { sendAndCollapse() },
+                                        onDone = { sendAndCollapse() },
+                                        onGo = { sendAndCollapse() },
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(focusRequester)
+                                        .onFocusChanged {
+                                            mainFocused = it.isFocused
+                                            onInputFocusChanged(mainFocused || goalFocused)
                                         }
-                                    },
-                            )
-                        }
+                                        .onPreviewKeyEvent { ev ->
+                                            if (ev.type == KeyEventType.KeyDown &&
+                                                (ev.key == Key.Enter || ev.key == Key.NumPadEnter)
+                                            ) {
+                                                sendAndCollapse()
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        },
+                                )
+                            }
 
-                        IconButton(
-                            onClick = handleGoalBtnClick,
-                            modifier = Modifier.size(26.dp),
-                        ) {
-                            TargetBullseyeIcon(
-                                color = if (showGoalBar) Color(0xFF67E8F9) else Color(0xFFF5F7FB).copy(alpha = 0.78f),
-                                modifier = Modifier.size(16.dp),
+                            CapsuleActionIconButton(
+                                icon = PfIconName.MIC,
+                                iconSize = 16.dp,
+                                tint = if (agentState.liveOn) g.ok else g.crInk.copy(alpha = 0.80f),
+                                highlightBg = if (agentState.liveOn) g.ok.copy(alpha = 0.18f) else null,
+                                highlightBorder = if (agentState.liveOn) g.ok.copy(alpha = 0.50f) else null,
+                                onClick = onToggleLive,
                             )
-                        }
-                        CapsuleMicroIcon(
-                            icon = if (agentState.liveOn) Icons.Default.Mic else Icons.Default.MicOff,
-                            desc = "免提语音开关",
-                            tint = if (agentState.liveOn) Color(0xFF5EE69A) else Color(0xFFF5F7FB).copy(alpha = 0.78f),
-                            onClick = onToggleLive,
-                        )
-                        CapsuleMicroIcon(
-                            icon = Icons.AutoMirrored.Filled.FormatListBulleted,
-                            desc = "任务历史",
-                            tint = Color(0xFFF5F7FB).copy(alpha = 0.78f),
-                            onClick = onOpenHistory,
-                        )
 
-                        val showSend = prompt.trim().isNotEmpty() || !agentState.busy
-                        if (agentState.busy && prompt.trim().isNotEmpty()) {
+                            val goalStateHighlight = when {
+                                showGoalBar && (editingGoal || agentState.goalState == "running") -> "on"
+                                showGoalBar -> "paused"
+                                else -> ""
+                            }
+                            CapsuleActionIconButton(
+                                icon = PfIconName.TARGET,
+                                iconSize = 16.dp,
+                                tint = when (goalStateHighlight) {
+                                    "on" -> g.goalCyan
+                                    "paused" -> g.goalAmber
+                                    else -> g.crInk.copy(alpha = 0.80f)
+                                },
+                                highlightBg = when (goalStateHighlight) {
+                                    "on" -> g.goalCyan.copy(alpha = if (g.isDark) 0.22f else 0.16f)
+                                    "paused" -> g.goalAmber.copy(alpha = if (g.isDark) 0.20f else 0.16f)
+                                    else -> null
+                                },
+                                highlightBorder = when (goalStateHighlight) {
+                                    "on" -> g.goalCyan.copy(alpha = 0.55f)
+                                    "paused" -> g.goalAmber.copy(alpha = 0.50f)
+                                    else -> null
+                                },
+                                onClick = handleGoalBtnClick,
+                            )
+
+                            CapsuleActionIconButton(
+                                icon = PfIconName.HISTORY,
+                                iconSize = 16.dp,
+                                tint = g.crInk.copy(alpha = 0.80f),
+                                onClick = onOpenHistory,
+                            )
+
+                            val showSend = prompt.trim().isNotEmpty() || !agentState.busy
+                            val btnBase = if (showSend) g.accent else Color(0xFFE5484D)
                             Box(
                                 modifier = Modifier
-                                    .padding(start = 2.dp)
-                                    .size(30.dp)
+                                    .size(34.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFFCF3D32))
-                                    .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
-                                    .clickable(onClick = onStopActiveTask),
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(
+                                                Color.White.copy(alpha = 0.30f),
+                                                Color.Transparent,
+                                            ),
+                                        ),
+                                    )
+                                    .background(btnBase)
+                                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                                    .clickable {
+                                        if (showSend) sendAndCollapse() else onStopActiveTask()
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Stop,
-                                    contentDescription = "急停",
+                                PfIcon(
+                                    name = if (showSend) PfIconName.SEND else PfIconName.STOP,
                                     tint = Color.White,
-                                    modifier = Modifier.size(16.dp),
+                                    size = if (showSend) 15.dp else 13.dp,
                                 )
                             }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .padding(start = 2.dp)
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(if (showSend) Color(0xFF0A84FF).copy(alpha = 0.90f) else Color(0xFFCF3D32))
-                                .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
-                                .clickable {
-                                    if (showSend) sendAndCollapse() else onStopActiveTask()
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = if (showSend) Icons.Default.ArrowUpward else Icons.Default.Stop,
-                                contentDescription = if (showSend) "发送" else "急停",
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp),
-                            )
                         }
                     }
                 }
             }
         }
-        }
     }
 }
 
 /**
- * Zone 4: 底部电影级无框描边字幕（1:1 对齐桌面 app/AgentOverlayWindow.qml 角色前缀与三色规范，100% 点击穿透）。
+ * 1:1 复刻原型无框双行悬浮字幕 `.mcap`（`docs/design-system.md` §2 规则 3：
+ * 零背景底板、零边框、零模糊、100% 点击穿透；上行 `.sub-prev` 轻显用户话，下行 `.sub-line` 发光圆点 + 正文，零前缀词）。
  */
 @Composable
 fun AgentFloatingSubtitle(
     agentState: AgentUiState,
+    lastUserUtterance: String = "",
     modifier: Modifier = Modifier,
 ) {
     val activeText: String
@@ -923,12 +932,12 @@ fun AgentFloatingSubtitle(
     val activeSeq: Int
     when {
         agentState.replyText.isNotBlank() -> {
-            activeText = agentState.replyText
+            activeText = agentState.replyText.trim()
             activeRole = if (agentState.replyWarning) "warning" else agentState.replyRole.ifBlank { "ai" }
             activeSeq = agentState.replySeq
         }
         agentState.captionText.isNotBlank() -> {
-            activeText = agentState.captionText
+            activeText = agentState.captionText.trim()
             activeRole = agentState.captionRole.ifBlank { "ai" }
             activeSeq = agentState.captionSeq
         }
@@ -939,20 +948,28 @@ fun AgentFloatingSubtitle(
         }
     }
 
-    val roleInk = when (activeRole) {
+    val prevLine = if (
+        activeRole == "ai" &&
+        lastUserUtterance.isNotBlank() &&
+        lastUserUtterance.trim() != activeText
+    ) {
+        lastUserUtterance.trim()
+    } else {
+        ""
+    }
+
+    val dotColor = when (activeRole) {
         "warning" -> Color(0xFFFBBF24)
-        "user" -> Color(0xFFFFFFFF)
-        else -> Color(0xFF67E8F9)
+        "user" -> Color(0xFF34D399)
+        else -> Color(0xFF7CC8FF)
     }
-    val rolePrefix = when (activeRole) {
-        "warning" -> "⚠ "
-        "user" -> "你说："
-        else -> "✦ AI："
+    val textColor = when (activeRole) {
+        "warning" -> Color(0xFFFDE68A)
+        else -> Color.White
     }
-    val fullText = if (activeText.isNotEmpty()) rolePrefix + activeText else ""
 
     AnimatedVisibility(
-        visible = fullText.isNotEmpty(),
+        visible = activeText.isNotEmpty(),
         enter = fadeIn(tween(150)),
         exit = fadeOut(tween(200)),
         modifier = modifier,
@@ -960,171 +977,122 @@ fun AgentFloatingSubtitle(
         val density = LocalDensity.current
         val enterAlpha = remember { Animatable(1f) }
         val enterOffsetY = remember { Animatable(0f) }
-        val slidePx = with(density) { 6.dp.toPx() }
+        val slidePx = with(density) { 5.dp.toPx() }
         LaunchedEffect(activeRole, activeSeq) {
-            enterAlpha.snapTo(0.25f)
+            enterAlpha.snapTo(0.30f)
             enterOffsetY.snapTo(slidePx)
             launch { enterAlpha.animateTo(1f, tween(160, easing = FastOutSlowInEasing)) }
             launch { enterOffsetY.animateTo(0f, tween(160, easing = FastOutSlowInEasing)) }
         }
 
-        Box(
+        Column(
             modifier = Modifier
-                .widthIn(max = 640.dp)
+                .widthIn(max = 580.dp)
                 .graphicsLayer {
                     alpha = enterAlpha.value
                     translationY = enterOffsetY.value
                 }
-                .padding(horizontal = 18.dp, vertical = 4.dp),
-            contentAlignment = Alignment.Center,
+                .padding(horizontal = 12.dp, vertical = 2.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            // 底层深色电影级圆角描边 + 柔化投影（亮白桌面背景下依然清晰可读）
-            Text(
-                text = fullText,
-                maxLines = 6,
-                overflow = TextOverflow.Ellipsis,
-                style = TextStyle(
-                    color = Color(0xE607090D),
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 21.sp,
-                    textAlign = TextAlign.Center,
-                    drawStyle = Stroke(width = 4f, join = StrokeJoin.Round),
-                    shadow = Shadow(
-                        color = Color(0xAD000000),
-                        offset = Offset(0f, 1.5f),
-                        blurRadius = 6f,
+            if (prevLine.isNotEmpty()) {
+                Text(
+                    text = prevLine,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(
+                        color = Color(0xC7E8F0FF),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        lineHeight = 16.sp,
+                        textAlign = TextAlign.Center,
+                        shadow = Shadow(
+                            color = Color(0xEB000000),
+                            offset = Offset(0f, 1.5f),
+                            blurRadius = 8f,
+                        ),
                     ),
-                ),
-            )
-            // 表层角色色实心字（你说：纯白 / ✦ AI：冰青 / ⚠：琥珀黄）
-            Text(
-                text = fullText,
-                maxLines = 6,
-                overflow = TextOverflow.Ellipsis,
-                style = TextStyle(
-                    color = roleInk,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 21.sp,
-                    textAlign = TextAlign.Center,
-                ),
-            )
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .drawBehind {
+                            drawCircle(
+                                color = dotColor.copy(alpha = 0.72f),
+                                radius = this.size.minDimension * 0.5f + 3.dp.toPx(),
+                            )
+                        }
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = activeText,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(
+                        color = textColor,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 20.sp,
+                        textAlign = TextAlign.Center,
+                        shadow = Shadow(
+                            color = Color(0xF5000000),
+                            offset = Offset(0f, 1.5f),
+                            blurRadius = 10f,
+                        ),
+                    ),
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun TargetBullseyeIcon(
-    color: Color,
+private fun CometHaloRing(
+    cyanTheme: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    Canvas(modifier = modifier) {
-        val s = size.minDimension / 16f
-        val cx = size.width * 0.5f
-        val cy = size.height * 0.5f
-        val stroke = Stroke(width = 1.35f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        drawCircle(color = color, radius = 5.8f * s, center = Offset(cx, cy), style = stroke)
-        drawCircle(color = color, radius = 3.0f * s, center = Offset(cx, cy), style = stroke)
-        drawCircle(color = color, radius = 1.0f * s, center = Offset(cx, cy))
-        val dart = Path().apply {
-            moveTo(cx + 2.4f * s, cy - 2.4f * s)
-            lineTo(cx + 6.0f * s, cy - 6.0f * s)
-            moveTo(cx + 3.6f * s, cy - 6.0f * s)
-            lineTo(cx + 6.0f * s, cy - 6.0f * s)
-            lineTo(cx + 6.0f * s, cy - 3.6f * s)
-        }
-        drawPath(path = dart, color = color, style = stroke)
-    }
-}
-
-@Composable
-private fun PulsingTargetIcon(
-    color: Color,
-    active: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    if (!active) {
-        TargetBullseyeIcon(color = color, modifier = modifier)
-        return
-    }
-    val transition = rememberInfiniteTransition(label = "aiTargetPulse")
-    val scale by transition.animateFloat(
-        initialValue = 0.90f,
-        targetValue = 1.08f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(850, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "aiTargetScale",
-    )
-    TargetBullseyeIcon(
-        color = color,
-        modifier = modifier.graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-        },
-    )
-}
-
-@Composable
-private fun OrbitingGlowRing(
-    colors: List<Color>,
-    durationMs: Int,
-    dualArc: Boolean,
-    strokeWidthDp: Float,
-    modifier: Modifier = Modifier,
-) {
-    val transition = rememberInfiniteTransition(label = "aiOrbit")
+    val transition = rememberInfiniteTransition(label = "aiComet")
     val angleDeg by transition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMs, easing = LinearEasing),
+            animation = tween(1400, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
-        label = "aiOrbitAngle",
+        label = "aiCometAngle",
     )
-    val glowAlpha by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 0.85f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "aiOrbitGlow",
-    )
-    val sweepColors = remember(colors, dualArc) {
-        if (dualArc) {
+    val sweepColors = remember(cyanTheme) {
+        if (cyanTheme) {
             listOf(
                 Color.Transparent,
-                colors.first(),
-                colors.last(),
                 Color.Transparent,
-                colors.first(),
-                colors.last(),
-                Color.Transparent,
+                Color(0x0038BDF8),
+                Color(0xA638BDF8),
+                Color(0xFF67E8F9),
+                Color.White,
             )
         } else {
-            buildList {
-                add(Color.Transparent)
-                add(Color.Transparent)
-                addAll(colors)
-                add(Color.Transparent)
-            }
+            listOf(
+                Color.Transparent,
+                Color.Transparent,
+                Color(0x00AACDFF),
+                Color(0x8CAACDFF),
+                Color(0xF2FFFFFF),
+                Color.White,
+            )
         }
     }
     Canvas(modifier = modifier) {
-        val strokePx = strokeWidthDp.dp.toPx()
-        val inset = strokePx * 0.55f
-        val radius = (size.minDimension / 2f - inset).coerceAtLeast(1f)
-        // 外沿柔和呼吸光晕
-        drawCircle(
-            color = colors.first().copy(alpha = glowAlpha * 0.24f),
-            radius = radius + strokePx * 1.15f,
-            style = Stroke(width = strokePx * 2.1f),
-        )
-        // 360° 旋转流光彗星圆弧
+        val strokePx = 2.2.dp.toPx()
+        val radius = (size.minDimension * 0.5f - strokePx * 0.6f).coerceAtLeast(1f)
         rotate(degrees = angleDeg, pivot = center) {
             drawCircle(
                 brush = Brush.sweepGradient(colors = sweepColors, center = center),
@@ -1136,136 +1104,94 @@ private fun OrbitingGlowRing(
 }
 
 @Composable
-private fun BreathingLiveBorder(modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "aiLivePulse")
-    val alpha by transition.animateFloat(
-        initialValue = 0.30f,
-        targetValue = 0.72f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "aiLiveAlpha",
-    )
-    Canvas(modifier = modifier) {
-        val strokePx = 1.6.dp.toPx()
-        drawCircle(
-            color = Color(0xFF5EE69A).copy(alpha = alpha),
-            radius = (size.minDimension / 2f - strokePx * 0.6f).coerceAtLeast(1f),
-            style = Stroke(width = strokePx),
-        )
-    }
-}
-
-@Composable
-private fun PulsingSparkleIcon(
-    tint: Color,
-    active: Boolean,
-    desc: String,
-    modifier: Modifier = Modifier,
-) {
-    if (!active) {
-        Icon(
-            imageVector = Icons.Default.AutoAwesome,
-            contentDescription = desc,
-            tint = tint,
-            modifier = modifier,
-        )
-        return
-    }
-    val transition = rememberInfiniteTransition(label = "aiSparklePulse")
-    val scale by transition.animateFloat(
-        initialValue = 0.90f,
-        targetValue = 1.08f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(850, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "aiSparkleScale",
-    )
-    Icon(
-        imageVector = Icons.Default.AutoAwesome,
-        contentDescription = desc,
-        tint = tint,
-        modifier = modifier.graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-        },
-    )
-}
-
-@Composable
 private fun RecordingWaveformBars() {
     val transition = rememberInfiniteTransition(label = "pttWave")
-    val bar1 by transition.animateFloat(
-        initialValue = 0.42f,
+    val b1 by transition.animateFloat(
+        initialValue = 0.45f,
         targetValue = 1.0f,
         animationSpec = infiniteRepeatable(tween(420, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "bar1",
+        label = "b1",
     )
-    val bar2 by transition.animateFloat(
+    val b2 by transition.animateFloat(
         initialValue = 1.0f,
-        targetValue = 0.48f,
+        targetValue = 0.42f,
         animationSpec = infiniteRepeatable(tween(360, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "bar2",
+        label = "b2",
     )
-    val bar3 by transition.animateFloat(
-        initialValue = 0.56f,
-        targetValue = 0.95f,
+    val b3 by transition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 0.96f,
         animationSpec = infiniteRepeatable(tween(460, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "bar3",
+        label = "b3",
+    )
+    val b4 by transition.animateFloat(
+        initialValue = 0.88f,
+        targetValue = 0.45f,
+        animationSpec = infiniteRepeatable(tween(390, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "b4",
     )
     Row(
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.height(16.dp),
     ) {
-        Box(
-            Modifier
-                .width(2.5.dp)
-                .height((14f * bar1).dp)
-                .clip(RoundedCornerShape(99.dp))
-                .background(Color(0xFF5EE69A)),
-        )
-        Box(
-            Modifier
-                .width(2.5.dp)
-                .height((16f * bar2).dp)
-                .clip(RoundedCornerShape(99.dp))
-                .background(Color(0xFF5EE69A)),
-        )
-        Box(
-            Modifier
-                .width(2.5.dp)
-                .height((14f * bar3).dp)
-                .clip(RoundedCornerShape(99.dp))
-                .background(Color(0xFF5EE69A)),
-        )
+        listOf(6f * b1 + 3f, 14f * b2, 9f * b3 + 2f, 12f * b4 + 1f).forEach { h ->
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .height(h.coerceIn(4f, 15f).dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(Color.White),
+            )
+        }
     }
 }
 
 @Composable
-private fun CapsuleMicroIcon(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    desc: String,
+private fun CapsuleActionIconButton(
+    icon: PfIconName,
+    iconSize: androidx.compose.ui.unit.Dp,
+    tint: Color,
+    highlightBg: Color? = null,
+    highlightBorder: Color? = null,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(30.dp)
+            .clip(CircleShape)
+            .then(
+                if (highlightBg != null) Modifier.background(highlightBg) else Modifier,
+            )
+            .then(
+                if (highlightBorder != null) Modifier.border(1.dp, highlightBorder, CircleShape) else Modifier,
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        PfIcon(name = icon, tint = tint, size = iconSize)
+    }
+}
+
+@Composable
+private fun GoalMicroButton(
+    icon: PfIconName,
     tint: Color,
     onClick: () -> Unit,
 ) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier.size(26.dp),
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = desc,
-            tint = tint,
-            modifier = Modifier.size(15.dp),
-        )
+        PfIcon(name = icon, tint = tint, size = 14.dp)
     }
 }
 
 /**
- * AI 完整任务历史弹窗（对齐桌面 app/AgentHistoryWindow.qml）。
+ * 1:1 复刻原型 `a-history` / `a-history-empty`（横屏居中液态玻璃历史记录弹窗）。
  */
 @Composable
 fun AgentHistoryDialog(
@@ -1275,100 +1201,103 @@ fun AgentHistoryDialog(
     onRerunTask: (String) -> Unit,
     onStopActiveTask: () -> Unit,
 ) {
-    val palette = LocalPlayfastPalette.current
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.panel,
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+    val g = LocalPlayfastGlass.current
+    val hasCompleted = agentState.tasks.any { it.state != "active" }
+
+    PfModalDialog(
+        title = "历史记录",
+        onDismiss = onDismiss,
+        centered = true,
+        maxWidth = 440.dp,
+        actions = {
+            PfGlassButton(
+                text = "清除已完成",
+                size = PfButtonSize.SMALL,
+                enabled = hasCompleted,
+                onClick = onClearCompleted,
+            )
+            PfCtaButton(
+                text = "关闭",
+                size = PfButtonSize.SMALL,
+                onClick = onDismiss,
+            )
+        },
+    ) {
+        Spacer(Modifier.height(12.dp))
+        if (agentState.tasks.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pfInset(shape = RoundedCornerShape(g.radii.banner))
+                    .padding(vertical = 28.dp, horizontal = 16.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Text("共 ${agentState.tasks.size} 条任务", color = palette.ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                if (agentState.tasks.any { it.state != "active" }) {
-                    TextButton(onClick = onClearCompleted) {
-                        Text("清除已完成", color = palette.accent, fontSize = 12.sp)
-                    }
-                }
+                Text(
+                    text = "暂无任务记录",
+                    color = g.faint,
+                    fontSize = g.type.body,
+                )
             }
-        },
-        text = {
-            if (agentState.tasks.isEmpty()) {
-                Text("暂无任务记录，说出或输入指令后会自动出现在这里。", fontSize = 13.sp, color = palette.muted)
-            } else {
-                Column(
-                    modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    agentState.tasks.forEach { task ->
-                        val statusColor = when (task.state) {
-                            "active" -> palette.accent
-                            "done" -> palette.success
-                            else -> palette.dangerInk
-                        }
-                        val statusText = when (task.state) {
-                            "active" -> "执行中"
-                            "done" -> "已完成"
-                            else -> "已中断"
-                        }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                agentState.tasks.forEach { task ->
+                    val isActive = task.state == "active"
+                    val isDone = task.state == "done"
+                    val statusText = when {
+                        isActive -> "执行中"
+                        isDone -> "已完成"
+                        else -> "已停止"
+                    }
+                    val statusColor = when {
+                        isActive -> g.accent
+                        isDone -> g.ok
+                        else -> g.muted
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pfInset(shape = RoundedCornerShape(g.radii.task))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(palette.inset)
-                                .border(1.dp, palette.line, RoundedCornerShape(12.dp))
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
-                                Text(
-                                    text = task.title.ifBlank { task.taskId },
-                                    color = palette.ink,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Text(statusText, color = statusColor, fontSize = 11.sp)
-                                if (task.state == "active") {
-                                    Text(
-                                        "停止",
-                                        color = palette.dangerInk,
-                                        fontSize = 12.sp,
-                                        modifier = Modifier.clickable(onClick = onStopActiveTask).padding(horizontal = 4.dp),
-                                    )
-                                } else {
-                                    Text(
-                                        "重跑",
-                                        color = palette.accent,
-                                        fontSize = 12.sp,
-                                        modifier = Modifier.clickable { onRerunTask(task.title) }.padding(horizontal = 4.dp),
-                                    )
-                                }
-                            }
-                            if (task.notes.isNotEmpty()) {
-                                Text(
-                                    text = task.notes.joinToString("\n"),
-                                    color = palette.muted,
-                                    fontSize = 11.sp,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                            Text(
+                                text = task.title.ifBlank { task.taskId },
+                                color = g.ink,
+                                fontSize = g.type.body,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = statusText,
+                                color = statusColor,
+                                fontSize = g.type.caption,
+                            )
+                        }
+                        if (isActive) {
+                            PfGlassButton(
+                                text = "停止",
+                                size = PfButtonSize.MINI,
+                                danger = true,
+                                onClick = onStopActiveTask,
+                            )
+                        } else {
+                            PfGlassButton(
+                                text = "重跑",
+                                size = PfButtonSize.MINI,
+                                onClick = {
+                                    if (task.title.isNotBlank()) onRerunTask(task.title)
+                                },
+                            )
                         }
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭", color = palette.muted)
-            }
-        },
-    )
+        }
+    }
 }

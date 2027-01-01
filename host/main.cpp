@@ -298,8 +298,8 @@ extern "C" PF_HOST_API int pf_run_host(int argc, char *argv[])
     }
 
     if (use_builtin_server) {
-        if (!server_address.empty() || !server_key.empty() || server_key_stdin) {
-            std::fprintf(stderr, "--builtin-server cannot be combined with --server or --server-key\n");
+        if (!server_address.empty()) {
+            std::fprintf(stderr, "--builtin-server cannot be combined with --server\n");
             return 2;
         }
         if (!pf::has_builtin_server()) {
@@ -307,7 +307,6 @@ extern "C" PF_HOST_API int pf_run_host(int argc, char *argv[])
             return 2;
         }
         server_address.assign(pf::builtin_server_address());
-        server_key.assign(pf::builtin_server_key());
     }
     if (server_key_stdin && (server_address.empty() || server_address.find('@') != std::string::npos
                              || !pf::read_server_key(server_key))) {

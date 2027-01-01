@@ -41,6 +41,7 @@ from plugins.desktop_perception import DesktopPerceptionPlugin
 from plugins.desktop_shortcuts import DesktopShortcutsPlugin
 from plugins.dual_brain import DualBrainPlugin
 from plugins.goal_supervisor import GoalSupervisorPlugin
+from plugins.memory_compaction import MemoryCompactionPlugin
 from plugins.playbook import PlaybookPlugin
 from plugins.roi_zoom import (
     RoiZoomPlugin,
@@ -92,6 +93,7 @@ def build_default_plugin_manager() -> PluginManager:
     mgr.register(DesktopPerceptionPlugin())
     mgr.register(DesktopShortcutsPlugin())
     mgr.register(ActionGuardPlugin())
+    mgr.register(MemoryCompactionPlugin())
     mgr.register(DualBrainPlugin())
     mgr.register(PlaybookPlugin())
     return mgr
@@ -148,6 +150,8 @@ class PipeWriter:
 
 class HostInputProxy:
     """Routes Win32 SendInput batches to Playfast's SYSTEM host worker over the private stdin/stdout pipe."""
+
+    updates_os_cursor: bool = True
 
     def __init__(self, writer: PipeWriter) -> None:
         self._writer = writer
@@ -381,10 +385,12 @@ class HostBridge:
         self.stop_event = asyncio.Event()
         self.playfast_display = ""
         self.user_display_target = "auto"
+        self._applied_display_target: str = "auto"
         self.max_edge = 1280
         self.jpeg_quality = 58
         self.virtual_cursor = True
         self.max_steps_per_task = 160
+        self.context_max_tokens = 131072
         self.click_hover_ms = 26
         self.click_hold_ms = 39
         self.remote_esc_stop = False
@@ -426,17 +432,24 @@ class HostBridge:
 
     def _sync_executor_display(self) -> None:
         target = self.effective_display_target()
+        target_changed = target != self._applied_display_target
+        self._applied_display_target = target
         if self.executor is not None:
-            self.executor.display_target = target
+            self.executor.display_target = (
+                self.effective_roi_display_target()
+                if (not target_changed and self.active_roi is not None)
+                else target
+            )
         if self.app is not None:
             rt = self.app.state.runtime
             rt.cfg.agent.display_target = target
             if self.session is not None:
                 self.session.runtime.cfg.agent.display_target = target
-        self._reset_roi_state()
-        self.latest_frame = None
-        self._recent_frames.clear()
-        self.latest_monitor_bounds = None
+        if target_changed:
+            self._reset_roi_state()
+            self.latest_frame = None
+            self._recent_frames.clear()
+            self.latest_monitor_bounds = None
 
     def bind_session_local_executor(self, session: Any) -> None:
         """Route `SkydiveAppSession._wire_executor._local_executor()` through Playfast's executor & ROI mapping."""
@@ -455,6 +468,11 @@ class HostBridge:
                 exec_frame = frame
                 verb = cmd.verb.lower()
                 pending_overlay_xy: tuple[float, float] | None = None
+                exec_display_target = (
+                    bridge.effective_roi_display_target()
+                    if bridge.active_roi is not None
+                    else bridge.effective_display_target()
+                )
                 if (
                     exec_frame is not None
                     and getattr(exec_frame, "display_bounds", None) is not None
@@ -467,9 +485,22 @@ class HostBridge:
                         int(exec_frame.display_bounds[2]),
                         int(exec_frame.display_bounds[3]),
                     )
-                    parent_mon = get_parent_monitor_for_roi(fb)
-                    if parent_mon is not None and parent_mon != fb:
-                        exec_frame = replace(exec_frame, display_id="")
+                    if exec_display_target.lower() == "auto" and getattr(exec_frame, "display_id", ""):
+                        if get_parent_monitor_for_roi(fb, display_id=str(exec_frame.display_id)) is not None:
+                            exec_display_target = str(exec_frame.display_id)
+                    exec_frame, precheck_err = sanitize_roi_exec_frame(
+                        exec_frame, exec_display_target, bridge.os_backend
+                    )
+                    if precheck_err is not None:
+                        from skydive_agent.types import ActionResult
+
+                        return ActionResult(
+                            command=cmd,
+                            ok=False,
+                            error=precheck_err,
+                            elapsed_ms=0.0,
+                            simulated=False,
+                        )
 
                     if verb in ("mouse_down", "mouse_up") and "x" in cmd.args and "y" in cmd.args:
                         cspace = str(session.runtime.cfg.agent.coord_space or "pixel")
@@ -484,9 +515,15 @@ class HostBridge:
                 ex = bridge.executor
                 prev_cspace = getattr(ex, "coord_space", "pixel")
                 ex.coord_space = str(session.runtime.cfg.agent.coord_space or "pixel")
-                ex.display_target = bridge.effective_display_target()
+                ex.display_target = exec_display_target
                 try:
                     res = await ex.execute(cmd, exec_frame)
+                except asyncio.CancelledError:
+                    try:
+                        bridge.os_backend.release_held_inputs(ex)
+                    except Exception:
+                        pass
+                    raise
                 finally:
                     ex.coord_space = prev_cspace
 
@@ -522,6 +559,29 @@ class HostBridge:
 
         adapter = _BridgeLocalExecutorAdapter()
         wire_ex._local_executor = lambda: adapter
+
+        rt = getattr(session, "runtime", None)
+        if rt is not None and hasattr(rt, "on_event") and not getattr(session, "_pf_wait_frame_hooked", False):
+            setattr(session, "_pf_wait_frame_hooked", True)
+
+            async def _refresh_frame_after_non_live_wait(ev: Any) -> None:
+                if getattr(ev, "type", "") != "action.result":
+                    return
+                data = getattr(ev, "data", None) or {}
+                if str(data.get("verb") or "").lower() != "wait" or not data.get("ok", True):
+                    return
+                if bridge._should_stream_screen():
+                    return
+                if (
+                    getattr(rt, "_cancel_event", None) is not None and rt._cancel_event.is_set()
+                ) or getattr(rt, "_live_stream_frames", None):
+                    return
+                cap_fresh = getattr(session, "_capture_fresh_frame", None)
+                if callable(cap_fresh):
+                    next_seq = int(getattr(session, "latest_app_seq", 0) or 0) + 1
+                    await cap_fresh(next_seq)
+
+            rt.on_event(_refresh_frame_after_non_live_wait)
 
     def _frame_norm_to_monitor(self, nx: float, ny: float, f_ref: Any = None) -> tuple[float, float]:
         ref = f_ref if f_ref is not None else self.latest_frame
@@ -632,7 +692,7 @@ class HostBridge:
                 if fb is not None:
                     fb_t = (int(fb[0]), int(fb[1]), int(fb[2]), int(fb[3]))
                     if fb_t != eff_mon_t:
-                        register_roi_bounds(fb_t, eff_mon_t)
+                        register_roi_bounds(fb_t, eff_mon_t, display_id=str(getattr(frame, "display_id", "") or ""))
             await self.ws.push_bytes(
                 MEDIA_HEADER.pack(1, time.monotonic() - self.t0, frame.seq) + frame.jpeg_bytes
             )
@@ -761,6 +821,11 @@ class HostBridge:
                     needs_coords = parsed.verb in _POINTER_VERBS and (
                         "x" in parsed.args or "x1" in parsed.args or "points" in parsed.args
                     )
+                    exec_display_target = (
+                        self.effective_roi_display_target()
+                        if self.active_roi is not None
+                        else self.effective_display_target()
+                    )
                     if needs_coords:
                         if f_ref is None or getattr(f_ref, "display_bounds", None) is None or f_ref.width <= 0 or f_ref.height <= 0:
                             precheck_err = "stale_frame"
@@ -769,8 +834,17 @@ class HostBridge:
                         elif isinstance(tgt, dict) and "display" in tgt and str(tgt["display"]) != str(f_ref.display_id):
                             precheck_err = "display_mismatch"
                         else:
+                            if exec_display_target.lower() == "auto" and getattr(f_ref, "display_id", ""):
+                                fb_key = (
+                                    int(f_ref.display_bounds[0]),
+                                    int(f_ref.display_bounds[1]),
+                                    int(f_ref.display_bounds[2]),
+                                    int(f_ref.display_bounds[3]),
+                                )
+                                if get_parent_monitor_for_roi(fb_key, display_id=str(f_ref.display_id)) is not None:
+                                    exec_display_target = str(f_ref.display_id)
                             exec_frame, precheck_err = sanitize_roi_exec_frame(
-                                f_ref, self.effective_display_target(), self.os_backend
+                                f_ref, exec_display_target, self.os_backend
                             )
                     if precheck_err is not None:
                         ok, err = False, precheck_err
@@ -786,7 +860,7 @@ class HostBridge:
                             local_nx = max(0.0, min(1.0, float(tgt.get("x", 0)) / float(f_ref.width)))
                             local_ny = max(0.0, min(1.0, float(tgt.get("y", 0)) / float(f_ref.height)))
                             ripple_xy = self._frame_norm_to_monitor(local_nx, local_ny, f_ref)
-                        self.executor.display_target = self.effective_display_target()
+                        self.executor.display_target = exec_display_target
                         res = await self.executor.execute(parsed, exec_frame)
                         ok, err = res.ok, res.error
                         if ok and ripple_xy is not None:
@@ -822,8 +896,6 @@ class HostBridge:
         if self.live_on:
             return True
         if self.plugins.should_stream_screen(self):
-            return True
-        if self.session is not None and not self.session.runtime.is_idle:
             return True
         return False
 
@@ -906,6 +978,14 @@ class HostBridge:
             if path == "/v1/config" and resp.status_code == 200:
                 if method == "POST":
                     pf_body = body.get("playfast") if (isinstance(body, dict) and isinstance(body.get("playfast"), dict)) else {}
+                    if isinstance(body, dict) and "context_max_tokens" not in pf_body:
+                        ctx_d = body.get("context")
+                        if (
+                            isinstance(ctx_d, dict)
+                            and isinstance(ctx_d.get("max_tokens"), int)
+                            and not isinstance(ctx_d.get("max_tokens"), bool)
+                        ):
+                            pf_body = {**pf_body, "context_max_tokens": ctx_d["max_tokens"]}
                     self._apply_playfast_config(pf_body)
                     if isinstance(resp_body, dict):
                         cap = resp_body.get("capture") or {}
@@ -1018,8 +1098,16 @@ class HostBridge:
         cfg = load_config(str(cfg_path) if cfg_path.is_file() else None)
         cfg.agent.device_target = self.os_backend.device_target
         cfg.agent.dry_run = False
+        try:
+            data_dir = self.os_backend.get_playfast_data_dir()
+            if hasattr(cfg, "context") and hasattr(cfg.context, "runs_dir"):
+                cfg.context.runs_dir = str(data_dir / "runs")
+        except Exception:
+            pass
         if hasattr(cfg.agent, "max_steps_per_task"):
             cfg.agent.max_steps_per_task = self.max_steps_per_task
+        if hasattr(cfg, "context") and hasattr(cfg.context, "max_tokens"):
+            cfg.context.max_tokens = self.context_max_tokens
         if self.voice_pack_dir is not None:
             models_dir = self.voice_pack_dir / "models"
             if models_dir.is_dir():
@@ -1041,6 +1129,7 @@ class HostBridge:
             click_hover_ms=self.click_hover_ms,
             click_hold_ms=self.click_hold_ms,
         )
+        self._applied_display_target = self.effective_display_target()
         self.ws = BridgeWebSocket(self._on_server_text)
         self.session = SkydiveAppSession(self.ws, self.app.state.runtime)
         self.plugins.notify_session_ready(self, self.session)

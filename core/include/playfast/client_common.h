@@ -87,6 +87,7 @@ bool normalize_server_address_and_key(std::string &address, std::string &key);
 
 std::string sanitize_host_name(std::string_view raw);
 std::string normalize_platform(std::string_view raw, std::string_view fallback = "");
+bool device_matches_query(std::string_view device_id, std::string_view host_name, std::string_view query);
 std::string normalize_codec_name(std::string_view raw);
 int codec_name_to_id(std::string_view raw);
 std::string codec_id_to_name(int codec_id);
@@ -178,53 +179,71 @@ inline constexpr int kMinJpegQuality = 30;
 inline constexpr int kMaxJpegQuality = 95;
 inline constexpr int kMinMaxStepsPerTask = 10;
 inline constexpr int kMaxMaxStepsPerTask = 1000;
+inline constexpr int kMinContextMaxTokens = 16384;      // 16K
+inline constexpr int kMaxContextMaxTokens = 1048576;    // 1024K (1M)
+inline constexpr int kDefaultContextMaxTokens = 131072; // 128K (existing default)
 inline constexpr int kMinClickMs = 0;
 inline constexpr int kMaxClickMs = 300;
 inline constexpr size_t kMaxProviderChannels = 24;
 inline constexpr size_t kMaxModelsPerChannel = 128;
 
 struct AgentProviderChannel {
-    std::string id;                   // stable ASCII identifier, e.g. "ch_default", "ch_1"
-    std::string name;                 // UTF-8 display name, e.g. "OpenRouter", "硅基流动"
-    std::string dialect = "deepseek"; // deepseek (HTTP VLM) | openai_realtime | gemini_live
-    std::string base_url;             // cleaned ASCII URL
-    std::vector<std::string> models;  // enabled model IDs under this channel
-    std::string encrypted_api_key;    // opaque local encrypted blob (DPAPI base64 / Android Keystore)
+    std::string id;                        // stable ASCII identifier, e.g. "ch_default", "ch_1"
+    std::string name;                      // UTF-8 display name, e.g. "OpenRouter", "硅基流动"
+    std::string dialect = "deepseek";      // deepseek (Chat Completions) | openai_responses | anthropic_messages | openai_realtime | gemini_live
+    std::string base_url;                  // cleaned ASCII URL
+    std::vector<std::string> models;       // enabled model IDs under this channel
+    std::string encrypted_api_key;         // opaque local encrypted blob (DPAPI base64 / Android Keystore)
     bool enabled = true;
+    std::string thinking_format = "auto";  // auto | openai | deepseek | qwen | zai | volcengine | vllm | none
 
     bool has_api_key() const { return !encrypted_api_key.empty(); }
+};
+
+struct AgentModelThinkingProfile {
+    std::string resolved_protocol = "deepseek";
+    std::string resolved_format = "openai";
+    bool supports_thinking = true;
+    bool supports_disable = true;
+    std::string min_enabled_effort = "low";
+    std::vector<std::string> supported_efforts;
 };
 
 struct AgentResolvedBrainEndpoints {
     std::string fast_provider_id;
     std::string fast_dialect = "deepseek";
+    std::string fast_thinking_format = "auto";
     std::string fast_url;
     std::string fast_model;
     std::string fast_encrypted_api_key;
+    std::string fast_reasoning_effort = "disabled"; // disabled | default | minimal | low | medium | high | max
     bool fast_is_realtime = false;
 
     bool slow_enabled = false;
     std::string slow_provider_id;
+    std::string slow_dialect = "deepseek";
+    std::string slow_thinking_format = "auto";
     std::string slow_url;
     std::string slow_model;
     std::string slow_encrypted_api_key;
     bool slow_inherit_key = true;
-    std::string slow_reasoning_effort = "low"; // low | medium | high | disabled
+    std::string slow_reasoning_effort = "low"; // disabled | default | minimal | low | medium | high | max
 };
 
 struct AgentSettingsData {
-    std::string dialect = "deepseek"; // deepseek | openai_realtime | gemini_live (mirrored from active Fast Brain)
+    std::string dialect = "deepseek"; // deepseek | openai_responses | anthropic_messages | openai_realtime | gemini_live
     std::string url;
     std::string model;
 
-    // Multi-channel provider pool & heterogeneous Fast/Slow brain role bindings (DSH paradigm)
+    // Multi-channel provider pool & symmetrical Fast/Slow two-slot bindings (DSH / pi-ai paradigm)
     std::vector<AgentProviderChannel> channels;
     std::string fast_provider_id;
     std::string fast_model;
+    std::string fast_reasoning_effort = "disabled"; // disabled | default | minimal | low | medium | high | max
     std::string slow_mode = "follow_fast"; // follow_fast | custom
     std::string slow_provider_id;
     std::string slow_model;
-    std::string slow_reasoning_effort = "low"; // low | medium | high | disabled
+    std::string slow_reasoning_effort = "low"; // disabled | default | minimal | low | medium | high | max
     bool playbook_enabled = true;
 
     std::string asr_mode = "local";              // local | http
@@ -243,16 +262,32 @@ struct AgentSettingsData {
     bool tts_enabled = false;
 
     int max_steps_per_task = 160;
+    int context_max_tokens = kDefaultContextMaxTokens;
     int click_hover_ms = 30;
     int click_hold_ms = 45;
     bool remote_esc_stop = false;
 };
 
 std::string clean_ascii_field(std::string_view raw);
+int clamp_context_max_tokens(int tokens);
 std::string normalize_dialect(std::string_view raw);
+std::string normalize_thinking_format(std::string_view raw);
 bool is_realtime_dialect(std::string_view dialect);
 std::string normalize_slow_mode(std::string_view raw);
+std::string normalize_reasoning_effort(std::string_view raw, std::string_view fallback = "low");
+std::string normalize_fast_reasoning_effort(std::string_view raw);
 std::string normalize_slow_reasoning_effort(std::string_view raw);
+AgentModelThinkingProfile infer_model_thinking_profile(std::string_view model,
+                                                       std::string_view dialect = "deepseek",
+                                                       std::string_view thinking_format = "auto",
+                                                       std::string_view base_url = "");
+std::string infer_model_thinking_profile_json(std::string_view model,
+                                              std::string_view dialect = "deepseek",
+                                              std::string_view thinking_format = "auto",
+                                              std::string_view base_url = "");
+std::string snap_effort_to_profile(std::string_view effort,
+                                   const AgentModelThinkingProfile &profile,
+                                   bool is_slow_slot = false);
 std::string sanitize_channel_id(std::string_view raw, size_t fallback_index = 1);
 std::string default_channel_name_for_dialect(std::string_view dialect);
 std::string agent_channels_to_json(const std::vector<AgentProviderChannel> &channels,
@@ -284,7 +319,8 @@ std::string build_remote_config_payload_json(const AgentSettingsData &settings, 
                                              std::string_view plain_slow_api_key, std::string_view plain_asr_api_key,
                                              bool include_secrets);
 std::string build_playfast_patch_json(int max_steps_per_task, int click_hover_ms, int click_hold_ms,
-                                      bool remote_esc_stop, bool playbook_enabled = true);
+                                      bool remote_esc_stop, bool playbook_enabled = true,
+                                      int context_max_tokens = kDefaultContextMaxTokens);
 
 std::string sanitize_model_display_text(std::string_view raw);
 std::string ink_color_hex(std::string_view name);
@@ -357,6 +393,7 @@ struct AgentUiStateData {
     int64_t caption_expiry_ms = 0;
     std::string goal_text;
     std::string goal_state; // "" | "running" | "paused" | "done"
+    int goal_round = 0;
     bool cursor_visible = false;
     float cursor_nx = 0.5f;
     float cursor_ny = 0.5f;
@@ -579,5 +616,39 @@ struct SessionFailureInfo {
 
 SessionFailureInfo classify_session_failure(const SessionFailureContext &ctx);
 std::string dump_session_failure_json(const SessionFailureInfo &info);
+
+// Shared input-block reason constants (mirroring pf_input_block_reason in core.h) & status helpers.
+inline constexpr uint32_t kInputBlockNone = 0;
+inline constexpr uint32_t kInputBlockLocalUser = 1;
+inline constexpr uint32_t kInputBlockViewOnly = 2;
+inline constexpr uint32_t kInputBlockElevated = 3;
+inline constexpr uint32_t kInputBlockDesktopInaccessible = 4;
+inline constexpr int kRelayUnavailableTimeoutMs = 5000;
+
+std::string format_input_block_message(bool blocked, uint32_t reason, uint32_t remaining_ms);
+std::string compute_relay_status(bool has_server_config, bool signaling_online, bool timed_out);
+std::string compute_connection_stage(bool has_active_session, bool authenticated, bool frame_ready);
+
+// ---------------------------------------------------------------------------
+// Item 6: Server account login/register input validation & invite bundle parser
+//         (pure C++20 stdlib, shared by Windows desktop & Android controller)
+// ---------------------------------------------------------------------------
+struct ParsedServerBundle {
+    bool ok = false;
+    bool use_tls = true;
+    std::string host;
+    uint16_t port = 443;
+    std::string normalized_address; // e.g. "pf.example.com", "pf.example.com:8443", or "http://127.0.0.1:36882"
+    std::string invite_code;        // uppercase invite code if "#inv=..." / "?inv=..." present
+    std::string error_message;
+};
+
+ParsedServerBundle parse_server_bundle_input(std::string_view raw_input, uint16_t default_port = 443);
+std::string dump_parsed_server_bundle_json(const ParsedServerBundle &bundle);
+std::string build_server_web_portal_url(std::string_view raw_input, uint16_t default_port = 443);
+bool is_valid_account_email_input(std::string_view raw, std::string &out_canonical);
+bool is_valid_account_username_input(std::string_view raw, std::string &out_canonical);
+bool is_valid_account_password_input(std::string_view raw);
+bool is_valid_email_verification_code_input(std::string_view raw, std::string &out_code6);
 
 } // namespace pf::client

@@ -318,7 +318,7 @@ void HostSignalingAgent::send_signal(SignalOp op, SignalStatus status, uint32_t 
     hdr.status = status;
     hdr.request_id = req_id;
     hdr.timestamp_ms = static_cast<uint64_t>(std::max<int64_t>(now_us / 1000, 1));
-    const std::vector<uint8_t> wire = seal_signal_frame(hdr, body.data(), body.size(), auth_keys_.client_to_server);
+    const std::vector<uint8_t> wire = seal_signal_frame_for_keys(hdr, body.data(), body.size(), auth_keys_, true);
     if (!wire.empty()) {
         socket.send_to(server_ep_, wire.data(), wire.size());
     }
@@ -368,7 +368,7 @@ void HostSignalingAgent::send_register(int64_t now_us, UdpSocket &socket)
     hdr.request_id = pending_req_id_;
     hdr.timestamp_ms = ts_ms;
     const std::vector<uint8_t> body = encode_host_register(msg);
-    const std::vector<uint8_t> wire = seal_signal_frame(hdr, body.data(), body.size(), auth_keys_.client_to_server);
+    const std::vector<uint8_t> wire = seal_signal_frame_for_keys(hdr, body.data(), body.size(), auth_keys_, true);
     if (!wire.empty()) {
         socket.send_to(server_ep_, wire.data(), wire.size());
     }
@@ -489,7 +489,7 @@ HostSignalingAgent::InboundAction HostSignalingAgent::on_datagram(const Endpoint
     if (first == kWireSignalFrame && from == server_ep_) {
         SignalHeader hdr{};
         std::vector<uint8_t> payload;
-        if (!open_signal_frame(data, size, auth_keys_.server_to_client, hdr, payload)) {
+        if (!open_signal_frame_for_keys(data, size, auth_keys_, false, hdr, payload)) {
             return InboundAction::consumed;
         }
         switch (hdr.op) {
@@ -823,7 +823,7 @@ void ClientWanConnector::send_connect_req(int64_t now_us, UdpSocket &socket)
     hdr.request_id = pending_req_id_;
     hdr.timestamp_ms = static_cast<uint64_t>(std::max<int64_t>(now_us / 1000, 1));
     const std::vector<uint8_t> body = encode_client_connect_req(req);
-    const std::vector<uint8_t> wire = seal_signal_frame(hdr, body.data(), body.size(), auth_keys_.client_to_server);
+    const std::vector<uint8_t> wire = seal_signal_frame_for_keys(hdr, body.data(), body.size(), auth_keys_, true);
     if (!wire.empty()) {
         socket.send_to(server_ep_, wire.data(), wire.size());
     }
@@ -994,7 +994,7 @@ ClientWanConnector::InboundAction ClientWanConnector::on_datagram(const Endpoint
     if (first == kWireSignalFrame && from == server_ep_) {
         SignalHeader hdr{};
         std::vector<uint8_t> payload;
-        if (!open_signal_frame(data, size, auth_keys_.server_to_client, hdr, payload)) {
+        if (!open_signal_frame_for_keys(data, size, auth_keys_, false, hdr, payload)) {
             return InboundAction::consumed;
         }
         if (hdr.op == SignalOp::connect_grant && !authenticated_ && hdr.request_id == pending_req_id_) {

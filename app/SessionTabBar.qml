@@ -2,11 +2,11 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-RowLayout {
+Item {
     id: tabBar
 
     required property bool darkMode
-    required property color accent
+    property color accent: "#3B8CFF"
     property bool windowActive: true
     property bool useWindowPopup: false
     property string activeTab: "home"
@@ -22,27 +22,23 @@ RowLayout {
     signal remoteTabClicked()
     signal closeRemoteRequested()
 
+    Theme {
+        id: theme
+        dark: tabBar.darkMode
+    }
+
     readonly property bool homeActive: !settingsOpen && activeTab === "home"
     readonly property bool remoteActive: !settingsOpen && activeTab === "remote"
-    readonly property color activeBg: darkMode ? "#1c1c20" : "#ffffff"
-    readonly property color activeBorder: darkMode ? "#303036" : "#d8dce3"
-    readonly property color hoverBg: darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.06)
-    readonly property color pressBg: darkMode ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.11)
-    readonly property color activeInk: darkMode
-        ? (windowActive ? "#f2f3f6" : "#a8a9b2")
-        : (windowActive ? "#181c22" : "#6c737f")
-    readonly property color inactiveInk: darkMode
-        ? (windowActive ? "#a7a9b4" : "#6f717c")
-        : (windowActive ? "#5a6270" : "#8b929e")
-    readonly property color dividerColor: darkMode ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.12)
-    readonly property color connectedDot: darkMode ? "#67da96" : "#167642"
-    readonly property color connectingDot: darkMode ? "#f5c542" : "#b47800"
+    readonly property color activeInk: windowActive ? theme.ink : theme.muted
+    readonly property color inactiveInk: windowActive ? theme.muted : theme.faint
+    readonly property color hoverBg: darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05)
+    readonly property color pressBg: darkMode ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(0, 0, 0, 0.09)
 
     function platformGlyph(platform) {
         const value = platform ? String(platform).trim().toLowerCase() : ""
         if (value === "windows" || value === "win" || value === "win32")
             return "windows"
-        if (value === "macos" || value === "mac" || value === "osx" || value === "darwin")
+        if (value === "macos" || value === "mac" || value === "osx" || value === "darwin" || value === "apple")
             return "macos"
         if (value === "android")
             return "android"
@@ -51,201 +47,227 @@ RowLayout {
         return "device"
     }
 
-    spacing: 4
+    implicitWidth: tabsTrack.implicitWidth + 4
+    implicitHeight: 34
 
-    AppToolTipStyle { darkMode: tabBar.darkMode }
-
-    // 品牌字标与标签页之间的柔和分隔线
+    // .tabs pill container (padding: 3px, radius: 999px, rgba(127,127,127,0.12))
     Rectangle {
-        Layout.alignment: Qt.AlignVCenter
-        Layout.leftMargin: 2
-        Layout.rightMargin: 4
-        implicitWidth: 1
-        implicitHeight: 14
-        color: tabBar.dividerColor
-    }
-
-    // Tab 1：房子图标 + 首页
-    Rectangle {
-        id: homeTab
-        objectName: "titleBarHomeTab"
-        property bool hitTestInteractive: true
-        Layout.alignment: Qt.AlignVCenter
-        implicitWidth: homeRow.implicitWidth + 20
-        implicitHeight: 28
-        radius: 7
-        color: homeArea.pressed
-            ? tabBar.pressBg
-            : (tabBar.homeActive
-                ? tabBar.activeBg
-                : (homeArea.containsMouse ? tabBar.hoverBg : "transparent"))
-        border.width: tabBar.homeActive ? 1 : 0
-        border.color: tabBar.activeBorder
-
-        Behavior on color { ColorAnimation { duration: 90 } }
+        id: tabsTrack
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.left: parent.left
+        anchors.leftMargin: 4
+        implicitWidth: tabsRow.implicitWidth + 6
+        implicitHeight: 34
+        width: implicitWidth
+        height: 34
+        radius: 999
+        color: Qt.rgba(0.5, 0.5, 0.5, 0.14)
 
         RowLayout {
-            id: homeRow
+            id: tabsRow
             anchors.centerIn: parent
-            spacing: 6
+            spacing: 4
 
-            HomeIcon {
-                objectName: "titleBarHomeTabIcon"
-                Layout.alignment: Qt.AlignVCenter
-                width: 14
-                height: 14
-                glyph: "home"
-                ink: tabBar.homeActive ? tabBar.activeInk : tabBar.inactiveInk
-            }
-
-            Text {
-                objectName: "titleBarHomeTabLabel"
-                Layout.alignment: Qt.AlignVCenter
-                text: qsTr("首页")
-                font.pixelSize: 12
-                font.weight: tabBar.homeActive ? Font.DemiBold : Font.Normal
-                color: tabBar.homeActive ? tabBar.activeInk : tabBar.inactiveInk
-            }
-        }
-
-        Rectangle {
-            visible: tabBar.homeActive
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: 1
-            width: 16
-            height: 2
-            radius: 1
-            color: tabBar.accent
-        }
-
-        MouseArea {
-            id: homeArea
-            anchors.fill: parent
-            hoverEnabled: true
-            acceptedButtons: Qt.LeftButton
-            cursorShape: Qt.PointingHandCursor
-            onClicked: tabBar.homeTabClicked()
-        }
-    }
-
-    // Tab 2：当前远程画面
-    Rectangle {
-        id: remoteTab
-        objectName: "titleBarRemoteTab"
-        property bool hitTestInteractive: true
-        Layout.alignment: Qt.AlignVCenter
-        implicitWidth: Math.min(240, Math.max(118, remoteRow.implicitWidth + 16))
-        implicitHeight: 28
-        radius: 7
-        color: remoteArea.pressed && !closeArea.containsMouse
-            ? tabBar.pressBg
-            : (tabBar.remoteActive
-                ? tabBar.activeBg
-                : ((remoteArea.containsMouse || closeArea.containsMouse) ? tabBar.hoverBg : "transparent"))
-        border.width: tabBar.remoteActive ? 1 : 0
-        border.color: tabBar.activeBorder
-
-        Behavior on color { ColorAnimation { duration: 90 } }
-
-        MouseArea {
-            id: remoteArea
-            anchors.fill: parent
-            hoverEnabled: true
-            acceptedButtons: Qt.LeftButton
-            cursorShape: Qt.PointingHandCursor
-            onClicked: tabBar.remoteTabClicked()
-        }
-
-        RowLayout {
-            id: remoteRow
-            anchors.fill: parent
-            anchors.leftMargin: 10
-            anchors.rightMargin: 6
-            spacing: 6
-
-            HomeIcon {
-                objectName: "titleBarRemoteTabIcon"
-                Layout.alignment: Qt.AlignVCenter
-                width: 14
-                height: 14
-                glyph: tabBar.platformGlyph(tabBar.remotePlatform)
-                ink: tabBar.remoteActive ? tabBar.activeInk : tabBar.inactiveInk
-            }
-
-            Text {
-                objectName: "titleBarRemoteTabLabel"
-                Layout.fillWidth: true
-                Layout.alignment: Qt.AlignVCenter
-                text: tabBar.remoteLabel.length ? tabBar.remoteLabel : qsTr("远程画面")
-                elide: Text.ElideRight
-                font.pixelSize: 12
-                font.weight: tabBar.remoteActive ? Font.DemiBold : Font.Normal
-                color: tabBar.remoteActive ? tabBar.activeInk : tabBar.inactiveInk
-            }
-
-            Rectangle {
-                id: closeTabButton
-                objectName: "closeRemoteTabButton"
+            // Tab 1: Home (.tab)
+            Item {
+                id: homeTab
+                objectName: "titleBarHomeTab"
                 property bool hitTestInteractive: true
                 Layout.alignment: Qt.AlignVCenter
-                implicitWidth: 20
-                implicitHeight: 20
-                radius: 5
-                color: closeArea.pressed
-                    ? tabBar.pressBg
-                    : (closeArea.containsMouse ? tabBar.hoverBg : "transparent")
+                implicitWidth: homeRow.implicitWidth + 22
+                implicitHeight: 28
 
-                HomeIcon {
+                PfGlass {
+                    visible: tabBar.homeActive
+                    anchors.fill: parent
+                    darkMode: tabBar.darkMode
+                    mode: "overlay"
+                    strong: true
+                    glassRadius: 999
+                    dropShadow: !tabBar.darkMode
+                    shadowStrength: 0.2
+                    hasCustomGradient: !tabBar.darkMode
+                    customColorA: "#FFFFFFFF"
+                    customColorB: "#F8FFFFFF"
+                }
+
+                Rectangle {
+                    visible: !tabBar.homeActive && (homeArea.containsMouse || homeArea.pressed)
+                    anchors.fill: parent
+                    radius: 999
+                    color: homeArea.pressed ? tabBar.pressBg : tabBar.hoverBg
+                }
+
+                RowLayout {
+                    id: homeRow
                     anchors.centerIn: parent
-                    width: 11
-                    height: 11
-                    glyph: "close"
-                    ink: closeArea.containsMouse ? tabBar.activeInk : tabBar.inactiveInk
+                    spacing: 7
+
+                    HomeIcon {
+                        objectName: "titleBarHomeTabIcon"
+                        Layout.alignment: Qt.AlignVCenter
+                        width: 14
+                        height: 14
+                        glyph: "home"
+                        ink: tabBar.homeActive ? tabBar.activeInk : tabBar.inactiveInk
+                    }
+
+                    Text {
+                        objectName: "titleBarHomeTabLabel"
+                        Layout.alignment: Qt.AlignVCenter
+                        text: qsTr("首页")
+                        font.family: theme.uiFont
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                        color: tabBar.homeActive ? tabBar.activeInk : tabBar.inactiveInk
+                    }
                 }
 
                 MouseArea {
-                    id: closeArea
+                    id: homeArea
                     anchors.fill: parent
                     hoverEnabled: true
                     acceptedButtons: Qt.LeftButton
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: tabBar.closeRemoteRequested()
+                    onClicked: {
+                        tabBar.settingsOpen = false
+                        tabBar.homeTabClicked()
+                    }
+                }
+            }
+
+            // Tab 2: Remote Session (.tab)
+            Item {
+                id: remoteTab
+                objectName: "titleBarRemoteTab"
+                property bool hitTestInteractive: true
+                Layout.alignment: Qt.AlignVCenter
+                implicitWidth: Math.min(240, Math.max(114, remoteRow.implicitWidth + 22))
+                implicitHeight: 28
+
+                PfGlass {
+                    visible: tabBar.remoteActive
+                    anchors.fill: parent
+                    darkMode: tabBar.darkMode
+                    mode: "overlay"
+                    strong: true
+                    glassRadius: 999
+                    dropShadow: !tabBar.darkMode
+                    shadowStrength: 0.2
+                    hasCustomGradient: !tabBar.darkMode
+                    customColorA: "#FFFFFFFF"
+                    customColorB: "#F8FFFFFF"
+                }
+
+                Rectangle {
+                    visible: !tabBar.remoteActive && (remoteArea.containsMouse || closeArea.containsMouse || remoteArea.pressed)
+                    anchors.fill: parent
+                    radius: 999
+                    color: (remoteArea.pressed && !closeArea.containsMouse) ? tabBar.pressBg : tabBar.hoverBg
+                }
+
+                MouseArea {
+                    id: remoteArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        tabBar.settingsOpen = false
+                        tabBar.remoteTabClicked()
+                    }
+                }
+
+                RowLayout {
+                    id: remoteRow
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 8
+                    spacing: 7
+
+                    HomeIcon {
+                        objectName: "titleBarRemoteTabIcon"
+                        Layout.alignment: Qt.AlignVCenter
+                        width: 13
+                        height: 13
+                        glyph: tabBar.platformGlyph(tabBar.remotePlatform)
+                        ink: tabBar.remoteActive ? tabBar.activeInk : tabBar.inactiveInk
+                    }
+
+                    Text {
+                        objectName: "titleBarRemoteTabLabel"
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
+                        text: tabBar.remoteLabel.length ? tabBar.remoteLabel : qsTr("远程画面")
+                        elide: Text.ElideRight
+                        font.family: theme.uiFont
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                        color: tabBar.remoteActive ? tabBar.activeInk : tabBar.inactiveInk
+                    }
+
+                    PfSpinner {
+                        visible: !tabBar.remoteFrameReady
+                        size: 13
+                        strokeWidth: 1.8
+                        spinColor: tabBar.remoteActive ? tabBar.activeInk : tabBar.inactiveInk
+                        Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    Rectangle {
+                        id: closeTabButton
+                        objectName: "closeRemoteTabButton"
+                        property bool hitTestInteractive: true
+                        Layout.alignment: Qt.AlignVCenter
+                        implicitWidth: 18
+                        implicitHeight: 18
+                        radius: 9
+                        color: closeArea.pressed
+                            ? Qt.rgba(1, 0.31, 0.24, 0.42)
+                            : (closeArea.containsMouse ? Qt.rgba(1, 0.31, 0.24, 0.28) : "transparent")
+
+                        HomeIcon {
+                            anchors.centerIn: parent
+                            width: 10
+                            height: 10
+                            glyph: "close"
+                            ink: closeArea.containsMouse ? tabBar.activeInk : tabBar.inactiveInk
+                            opacity: closeArea.containsMouse ? 1.0 : 0.72
+                        }
+
+                        MouseArea {
+                            id: closeArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            acceptedButtons: Qt.LeftButton
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: tabBar.closeRemoteRequested()
+                        }
+
+                        AppToolTip {
+                            objectName: "closeRemoteTabToolTip"
+                            darkMode: tabBar.darkMode
+                            useWindowPopup: tabBar.useWindowPopup
+                            visible: closeArea.containsMouse
+                            delay: 450
+                            text: qsTr("断开")
+                            y: parent.height + 6
+                        }
+                    }
                 }
 
                 AppToolTip {
-                    objectName: "closeRemoteTabToolTip"
+                    objectName: "remoteTabToolTip"
                     darkMode: tabBar.darkMode
                     useWindowPopup: tabBar.useWindowPopup
-                    visible: closeArea.containsMouse
-                    delay: 450
-                    text: qsTr("断开远程连接")
+                    visible: remoteArea.containsMouse && !closeArea.containsMouse
+                    delay: 500
                     y: parent.height + 6
+                    text: tabBar.remoteStats.length
+                        ? ((tabBar.remoteLabel.length ? tabBar.remoteLabel + "\n" : "") + tabBar.remoteStats)
+                        : (tabBar.remoteStatus.length ? tabBar.remoteStatus : (tabBar.remoteLabel || qsTr("远程画面")))
                 }
             }
-        }
-
-        Rectangle {
-            visible: tabBar.remoteActive
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: 1
-            width: 18
-            height: 2
-            radius: 1
-            color: tabBar.accent
-        }
-
-        AppToolTip {
-            objectName: "remoteTabToolTip"
-            darkMode: tabBar.darkMode
-            useWindowPopup: tabBar.useWindowPopup
-            visible: remoteArea.containsMouse && !closeArea.containsMouse
-            delay: 500
-            y: parent.height + 6
-            text: tabBar.remoteStats.length
-                ? ((tabBar.remoteLabel.length ? tabBar.remoteLabel + "\n" : "") + tabBar.remoteStats)
-                : (tabBar.remoteStatus.length ? tabBar.remoteStatus : (tabBar.remoteLabel || qsTr("远程画面")))
         }
     }
 }

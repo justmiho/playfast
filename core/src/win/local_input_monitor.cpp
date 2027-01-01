@@ -99,6 +99,14 @@ LocalInputKind classify_raw_input(const RAWINPUT &raw, RawMouseBaseline &baselin
         if (kb.VKey == 0xFF) {
             return LocalInputKind::none;
         }
+        const bool is_break = (kb.Flags & RI_KEY_BREAK) != 0;
+        if (kb.VKey == VK_CONTROL || kb.VKey == VK_LCONTROL || kb.VKey == VK_RCONTROL) {
+            baseline.phys_ctrl_down = !is_break;
+        } else if (kb.VKey == VK_MENU || kb.VKey == VK_LMENU || kb.VKey == VK_RMENU) {
+            baseline.phys_alt_down = !is_break;
+        } else if (kb.VKey == 'P' && !is_break && baseline.phys_ctrl_down && baseline.phys_alt_down) {
+            return LocalInputKind::privacy_escape;
+        }
         if (kb.VKey == VK_PAUSE && !(kb.Flags & RI_KEY_BREAK)) return LocalInputKind::local_pause;
         return LocalInputKind::discrete;
     }

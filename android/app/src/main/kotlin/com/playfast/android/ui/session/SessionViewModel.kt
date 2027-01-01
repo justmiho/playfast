@@ -16,6 +16,7 @@ import com.playfast.android.agent.AgentProtocolReducer
 import com.playfast.android.agent.AgentSideEffect
 import com.playfast.android.agent.AgentUiState
 import com.playfast.android.data.AgentSettings
+import com.playfast.android.data.AgentSettingsLogic
 import com.playfast.android.data.AgentSettingsRepository
 import com.playfast.android.data.AppUpdateClient
 import com.playfast.android.data.AppUpdateLogic
@@ -23,7 +24,7 @@ import com.playfast.android.data.AppUpdateUiState
 import com.playfast.android.data.DeviceHistoryRepository
 import com.playfast.android.data.ManifestCheckResult
 import com.playfast.android.data.SavedDevice
-import com.playfast.android.data.ServerAddressParser
+import com.playfast.android.data.ServerBundleParser
 import com.playfast.android.data.ServerPreferencesRepository
 import java.io.File
 import java.util.concurrent.CancellationException
@@ -34,6 +35,7 @@ import com.playfast.android.nativebridge.DisplayModeItem
 import com.playfast.android.nativebridge.HardwareCodecReport
 import com.playfast.android.nativebridge.PlayfastClientNative
 import com.playfast.android.nativebridge.PlayfastNative
+import com.playfast.android.nativebridge.ServerAccountDeviceItem
 import com.playfast.android.nativebridge.SessionStatsSnapshot
 import com.playfast.android.ui.agent.AgentSettingsSaveRequest
 import com.playfast.android.ui.home.HomeUiState
@@ -59,6 +61,8 @@ import kotlinx.coroutines.sync.withLock
 data class SessionUiState(
     val active: Boolean = false,
     val targetLabel: String = "",
+    val connectionStage: String = "idle",
+    val inputBlockText: String = "",
     val stats: SessionStatsSnapshot = SessionStatsSnapshot(),
     val touchMode: TouchMode = TouchMode.TOUCHPAD,
     val viewport: ViewportTransform = ViewportTransform(),
@@ -88,12 +92,15 @@ data class SessionUiState(
     val cursorX: Float = 960f,
     val cursorY: Float = 540f,
     val networkNotice: String = "",
+    val networkNoticeKind: String = "info",
     val agentState: AgentUiState = AgentUiState(),
     val agentSettings: AgentSettings = AgentSettings(),
+    val lastUserUtterance: String = "",
     val nowMs: Long = 0L,
     val hasWindowFocus: Boolean = true,
     val localInputCaptured: Boolean = false,
     val statusToast: String = "",
+    val statusToastKind: String = "ok",
     val isServerMode: Boolean = false,
     val activeForceRelay: Boolean = false,
     val connectionSwitching: Boolean = false,
@@ -144,13 +151,21 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                     displayTarget = agentCfg.displayTarget,
                 )
             }
-            val hasRelay = hasBuiltinServer || prefs.hasCustomServer
+            val hasRelay = prefs.isAccountLoggedIn
+            val hasServerHost = prefs.gatewayAddress.isNotBlank() || hasBuiltinServer
+            val initRelayStatus = PlayfastClientNative.computeRelayStatusStr(
+                hasServerConfig = hasServerHost,
+                signalingOnline = false,
+                timedOut = false,
+            )
             HomeUiState(
                 serverPrefs = if (!hasRelay && prefs.serverMode) prefs.copy(serverMode = false) else prefs,
                 hasBuiltinServer = hasBuiltinServer,
                 builtinServerAddress = builtinServerAddress,
                 codecReport = codecReport,
                 devices = historyRepo.load(),
+                relayStatus = if (hasRelay) initRelayStatus else if (hasServerHost) "online" else "unconfigured",
+                relayUnavailable = false,
                 agentSettings = agentCfg,
                 appVersion = appVersion,
             )
@@ -187,6 +202,13 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var autoUnlockAttemptedForLockCycle: Boolean = false
     @Volatile private var currentPeerDeviceId: String = ""
     @Volatile private var currentPeerFingerprint: String = ""
+    private val accountWatchLock = Any()
+    @Volatile private var accountWatchJob: Job? = null
+    @Volatile private var accountWatchGeneration: Long = 0L
+    @Volatile private var liveAccountDevices: List<ServerAccountDeviceItem> = emptyList()
+    @Volatile private var hostForeground: Boolean = true
+    @Volatile private var emailCodeCooldownJob: Job? = null
+    @Volatile private var agentModelFetchJob: Job? = null
     private val cursorRgbaScratch = ByteArray(256 * 256 * 4)
 
     var onSpeakTts: ((text: String, rate: Float) -> Unit)? = null
@@ -206,7 +228,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                 else -> "网络"
             }
             if (lastTransportTag.isNotEmpty() && lastTransportTag != tag && sessionHandle != 0L) {
-                _sessionState.update { it.copy(networkNotice = "网络已切换至 $tag，正在保持加密会话…") }
+                _sessionState.update { it.copy(networkNotice = "已切换到 $tag", networkNoticeKind = "info") }
                 viewModelScope.launch {
                     delay(3500)
                     _sessionState.update { s ->
@@ -219,7 +241,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onLost(network: Network) {
             if (sessionHandle != 0L) {
-                _sessionState.update { it.copy(networkNotice = "当前网络暂不可用，等待重连…") }
+                _sessionState.update { it.copy(networkNotice = "网络已断开，等待重连…", networkNoticeKind = "warn") }
             }
         }
     }
@@ -234,10 +256,118 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                 .build()
             connectivityManager.registerNetworkCallback(req, networkCallback)
         }
+        if (prefsRepo.load().isAccountLoggedIn) {
+            startAccountDeviceWatchLoop(verifyFirst = true)
+        }
     }
 
     fun clearHomeError() {
-        _homeState.update { it.copy(errorMessage = "") }
+        _homeState.update {
+            it.copy(
+                errorMessage = "",
+                lastErrorDeviceId = "",
+                lastErrorCategory = "",
+            )
+        }
+    }
+
+    fun clearLastDisconnect() {
+        _homeState.update {
+            it.copy(
+                lastDisconnectDeviceId = "",
+                lastDisconnectReason = "",
+            )
+        }
+    }
+
+    fun setSearchQuery(query: String) {
+        _homeState.update { cur ->
+            if (cur.searchQuery == query) cur else cur.copy(searchQuery = query)
+        }
+    }
+
+    fun cancelConnecting() {
+        val wasConnecting = _homeState.value.connecting
+        if (!wasConnecting) return
+        synchronized(sessionLock) {
+            ++sessionGeneration
+        }
+        _homeState.update {
+            it.copy(
+                connecting = false,
+                connectingDeviceId = "",
+                connectionStage = "idle",
+            )
+        }
+    }
+
+    private fun updateRelayStatus(hasServerConfig: Boolean, online: Boolean, timedOut: Boolean) {
+        val status = PlayfastClientNative.computeRelayStatusStr(hasServerConfig, online, timedOut)
+        _homeState.update { cur ->
+            val unavail = (status == "unavailable")
+            if (cur.relayStatus == status && cur.relayUnavailable == unavail) {
+                cur
+            } else {
+                cur.copy(relayStatus = status, relayUnavailable = unavail)
+            }
+        }
+    }
+
+    fun fetchAgentProviderModels(
+        baseUrl: String,
+        dialect: String,
+        draftApiKey: String,
+        channelId: String,
+        clearMarked: Boolean = false,
+    ) {
+        agentModelFetchJob?.cancel()
+        _homeState.update {
+            it.copy(
+                agentFetchingModels = true,
+                agentModelsFetchStatus = "正在拉取模型列表…",
+                agentModelsFetchOk = false,
+            )
+        }
+        agentModelFetchJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val keyToUse = if (!clearMarked && draftApiKey.isBlank()) {
+                    resolveSavedAgentChannelKey(channelId)
+                } else {
+                    draftApiKey
+                }
+                AgentSettingsLogic.fetchProviderModelsBlocking(baseUrl, keyToUse, dialect)
+            }
+            result.onSuccess { list ->
+                _homeState.update {
+                    it.copy(
+                        agentFetchingModels = false,
+                        agentModelsFetchOk = true,
+                        agentFetchedModels = list,
+                        agentModelsFetchStatus = "已拉取 ${list.size} 个模型，点击勾选启用",
+                    )
+                }
+            }.onFailure { err ->
+                _homeState.update {
+                    it.copy(
+                        agentFetchingModels = false,
+                        agentModelsFetchOk = false,
+                        agentModelsFetchStatus = err.message ?: "拉取模型失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearAgentModelsFetch() {
+        agentModelFetchJob?.cancel()
+        _homeState.update {
+            it.copy(
+                agentFetchingModels = false,
+                agentModelsFetchStatus = "",
+                agentModelsFetchOk = true,
+                agentFetchedModels = emptyList(),
+            )
+        }
     }
 
     fun dismissAuthRetry() {
@@ -332,75 +462,717 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         _homeState.update { it.copy(serverPrefs = next) }
     }
 
-    fun saveNetworkSettings(
-        customAddr: String,
-        customKey: String,
-        clearCustom: Boolean,
-        forceRelay: Boolean,
-    ): String {
-        val cur = prefsRepo.load()
-        val trimmedAddr = customAddr.trim()
-        val trimmedKey = customKey.trim()
+    fun clearServerAuthNotice() {
+        _homeState.update {
+            if (it.serverAuthNotice.isEmpty() && !it.serverAuthError && it.serverProbeError.isEmpty()) it
+            else it.copy(serverAuthNotice = "", serverAuthError = false, serverProbeError = "")
+        }
+    }
 
-        if (clearCustom || trimmedAddr.isEmpty()) {
-            if (!clearCustom && trimmedKey.isNotEmpty()) {
-                return "请输入服务器地址"
-            }
-            val next = prefsRepo.save(
-                serverMode = if (hasBuiltinServer) cur.serverMode else false,
-                customAddressOrBundle = "",
-                plainCustomKey = "",
-                clearCustomServer = true,
-                forceRelay = forceRelay,
-                defaultTouchpadMode = cur.defaultTouchpadMode,
-                defaultMuted = cur.defaultMuted,
-                themeMode = cur.themeMode,
+    fun openServerAuthDialog(mode: String = "login") {
+        val prefs = prefsRepo.load()
+        if (!prefs.isAccountLoggedIn && !prefs.hasConfiguredServer && !hasBuiltinServer) {
+            openSettings("network")
+            return
+        }
+        _homeState.update {
+            it.copy(
+                authDialogOpen = true,
+                authDialogMode = if (mode == "register") "register" else "login",
+                serverAuthNotice = "",
+                serverAuthError = false,
+                serverProbeError = "",
+                emailCodeNotice = "",
             )
-            _homeState.update { it.copy(serverPrefs = next, errorMessage = "") }
-            return ""
         }
+    }
 
-        val (embeddedKey, parsedAddr) = ServerAddressParser.splitKeyAndAddress(trimmedAddr)
-        if (parsedAddr.isEmpty() || parsedAddr.any { it == '@' || it.code <= 0x20 || it.code == 0x7F }) {
-            return "请检查服务器地址格式（示例：host:36881）"
-        }
-        if (embeddedKey.isNotEmpty() && trimmedKey.isNotEmpty() && embeddedKey != trimmedKey) {
-            return "地址中附带的密钥与下方填写的服务器 KEY 不一致"
-        }
-        val effectivePlainKey = embeddedKey.ifEmpty { trimmedKey }
-        if (effectivePlainKey.isNotEmpty()) {
-            if (!ServerAddressParser.isValidServerKey(effectivePlainKey)) {
-                return "请检查服务器密钥格式，pfk_ 后应为 32 位字母或数字"
+    fun saveServerConfig(rawServerInput: String) {
+        val trimmed = rawServerInput.trim()
+        if (trimmed.isEmpty()) {
+            ++serverProbeSeq
+            val oldPrefs = prefsRepo.load()
+            val oldSession = if (oldPrefs.isAccountLoggedIn) prefsRepo.decryptSessionToken(oldPrefs) else ""
+            val oldAddr = oldPrefs.gatewayAddress
+            stopAccountDeviceWatchLoop()
+            liveAccountDevices = emptyList()
+            val cleared = prefsRepo.clearAccountSession(keepHost = false)
+            val historyOnly = historyRepo.load()
+            _homeState.update {
+                it.copy(
+                    serverPrefs = cleared,
+                    devices = historyOnly,
+                    relayStatus = if (hasBuiltinServer) "online" else "unconfigured",
+                    relayUnavailable = false,
+                    accountOnlineCount = 0,
+                    accountTotalCount = 0,
+                    serverProbeBusy = false,
+                    serverProbeError = "",
+                    probedServerAddress = "",
+                    probedServerRegMode = "",
+                    probedEmailVerify = false,
+                    serverAuthBusy = false,
+                    serverAuthError = false,
+                    serverAuthNotice = "",
+                    emailCodeNotice = "",
+                )
             }
-        } else {
-            val existingPlain = if (cur.hasCustomServer) prefsRepo.decryptCustomServerKey(cur) else ""
-            if (existingPlain.isEmpty()) {
-                return if (cur.hasCustomServer) {
-                    "原保存的服务器密钥已失效，请重新输入服务器 KEY"
-                } else {
-                    "请输入服务器 KEY（pfk_ 开头）"
+            if (oldAddr.isNotBlank() && oldSession.isNotEmpty()) {
+                cleanupScope.launch {
+                    runCatching { PlayfastNative.serverAccountLogout(oldAddr, oldSession) }
                 }
             }
-            if (!ServerAddressParser.isValidServerKey(existingPlain)) {
-                return "已保存的服务器密钥格式无效，请重新输入（pfk_ 后应为 32 位字母或数字）"
-            }
+            return
         }
 
-        val next = prefsRepo.save(
-            serverMode = true,
-            customAddressOrBundle = trimmedAddr,
-            plainCustomKey = trimmedKey,
-            clearCustomServer = false,
-            forceRelay = forceRelay,
-            defaultTouchpadMode = cur.defaultTouchpadMode,
-            defaultMuted = cur.defaultMuted,
-            themeMode = cur.themeMode,
-        )
-        if (effectivePlainKey.isNotEmpty() && (!next.hasCustomServer || prefsRepo.decryptCustomServerKey(next) != effectivePlainKey)) {
-            return "本地密钥加密保存失败，请重试"
+        val bundle = ServerBundleParser.parseBundle(trimmed)
+        if (!bundle.ok) {
+            _homeState.update {
+                it.copy(
+                    serverProbeBusy = false,
+                    serverProbeError = bundle.errorMessage.ifBlank { "服务器地址格式无效" },
+                )
+            }
+            return
         }
-        _homeState.update { it.copy(serverPrefs = next, errorMessage = "") }
-        return ""
+
+        val seq = ++serverProbeSeq
+        _homeState.update { it.copy(serverProbeBusy = true, serverProbeError = "") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = PlayfastNative.serverAccountProbePublicInfo(trimmed)
+            if (seq != serverProbeSeq) return@launch
+            if (!info.ok) {
+                _homeState.update {
+                    it.copy(
+                        serverProbeBusy = false,
+                        serverProbeError = info.errorMessage.ifBlank { "无法连接该中转服务器，请检查域名与网络" },
+                    )
+                }
+                return@launch
+            }
+
+            val oldPrefs = prefsRepo.load()
+            if (oldPrefs.isAccountLoggedIn && oldPrefs.gatewayAddress != info.httpsAddress) {
+                logoutServerAccount()
+            }
+            val udpAddr = if (info.serverHost.contains(':') && !info.serverHost.startsWith('[')) {
+                "[${info.serverHost}]:${info.udpPort}"
+            } else {
+                "${info.serverHost}:${info.udpPort}"
+            }
+            val updated = prefsRepo.saveServerEndpoint(
+                serverHost = info.serverHost,
+                httpsPort = info.httpsPort,
+                udpPort = info.udpPort,
+                httpsAddress = info.httpsAddress,
+                udpServerAddress = udpAddr,
+            )
+            _homeState.update {
+                it.copy(
+                    serverPrefs = updated,
+                    relayStatus = "online",
+                    relayUnavailable = false,
+                    serverProbeBusy = false,
+                    serverProbeError = "",
+                    probedServerAddress = info.httpsAddress,
+                    probedServerRegMode = info.registrationMode,
+                    probedEmailVerify = info.emailVerificationEnabled,
+                )
+            }
+        }
+    }
+
+    fun closeServerAuthDialog() {
+        if (_homeState.value.serverAuthBusy || _homeState.value.serverProbeBusy) return
+        _homeState.update { it.copy(authDialogOpen = false) }
+    }
+
+    fun setForceRelayDefault(forceRelay: Boolean) {
+        val next = prefsRepo.saveForceRelay(forceRelay)
+        _homeState.update { it.copy(serverPrefs = next) }
+    }
+
+    private var serverProbeSeq: Long = 0L
+
+    fun probeServerPublicInfo(rawServerInput: String) {
+        val trimmed = rawServerInput.trim()
+        val bundle = ServerBundleParser.parseBundle(trimmed)
+        if (!bundle.ok) {
+            _homeState.update {
+                it.copy(
+                    serverProbeBusy = false,
+                    probedServerRegMode = "",
+                    probedServerAddress = "",
+                    probedEmailVerify = false,
+                    serverProbeError = bundle.errorMessage.ifBlank { "服务器地址格式无效" },
+                )
+            }
+            return
+        }
+        val seq = ++serverProbeSeq
+        _homeState.update { it.copy(serverProbeBusy = true, serverProbeError = "") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = PlayfastNative.serverAccountProbePublicInfo(trimmed)
+            if (seq != serverProbeSeq) return@launch
+            _homeState.update {
+                it.copy(
+                    serverProbeBusy = false,
+                    probedServerAddress = if (info.ok) info.httpsAddress else "",
+                    probedServerRegMode = if (info.ok) info.registrationMode else "",
+                    probedEmailVerify = if (info.ok) info.emailVerificationEnabled else false,
+                    serverProbeError = if (info.ok) "" else info.errorMessage.ifBlank { "无法连接该服务器，请检查域名与网络" },
+                )
+            }
+        }
+    }
+
+    private fun startEmailCodeCooldown(seconds: Int) {
+        emailCodeCooldownJob?.cancel()
+        val initial = seconds.coerceIn(1, 300)
+        _homeState.update { it.copy(emailCodeCooldown = initial) }
+        emailCodeCooldownJob = viewModelScope.launch {
+            var rem = initial
+            while (rem > 0 && isActive) {
+                delay(1000)
+                rem -= 1
+                _homeState.update { it.copy(emailCodeCooldown = rem.coerceAtLeast(0)) }
+            }
+        }
+    }
+
+    fun sendServerEmailCode(rawServerInput: String, email: String, inviteCode: String = "") {
+        val cur = _homeState.value
+        if (cur.emailCodeSending || cur.emailCodeCooldown > 0 || cur.serverAuthBusy) return
+        val effectiveServer = rawServerInput.trim().ifEmpty {
+            if (hasBuiltinServer) builtinServerAddress else ""
+        }
+        val bundle = ServerBundleParser.parseBundle(effectiveServer)
+        if (!bundle.ok) {
+            _homeState.update {
+                it.copy(
+                    serverAuthError = true,
+                    serverAuthNotice = bundle.errorMessage.ifBlank { "请输入有效的服务器地址（如 pf.example.com）" },
+                )
+            }
+            return
+        }
+        val canonicalEmail = ServerBundleParser.normalizeEmail(email)
+        if (canonicalEmail.isEmpty()) {
+            _homeState.update {
+                it.copy(
+                    serverAuthError = true,
+                    serverAuthNotice = "请输入有效的邮箱地址",
+                )
+            }
+            return
+        }
+        val effectiveInvite = inviteCode.trim().ifEmpty { bundle.inviteCode }
+        _homeState.update {
+            it.copy(
+                emailCodeSending = true,
+                serverAuthError = false,
+                serverAuthNotice = "",
+                emailCodeNotice = "",
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = PlayfastNative.serverAccountSendEmailCode(
+                rawServerInput = effectiveServer,
+                email = canonicalEmail,
+                inviteCode = effectiveInvite,
+            )
+            if (res.ok) {
+                _homeState.update {
+                    it.copy(
+                        emailCodeSending = false,
+                        serverAuthError = false,
+                        serverAuthNotice = "",
+                        emailCodeNotice = "验证码已发送至邮箱，5 分钟内有效",
+                    )
+                }
+                startEmailCodeCooldown(res.cooldownSec)
+            } else {
+                _homeState.update {
+                    it.copy(
+                        emailCodeSending = false,
+                        serverAuthError = true,
+                        serverAuthNotice = res.errorMessage.ifBlank { "发送邮箱验证码失败" },
+                    )
+                }
+                if (res.errorCode == "rate_limited" && res.cooldownSec > 0) {
+                    startEmailCodeCooldown(res.cooldownSec)
+                }
+            }
+        }
+    }
+
+    fun loginServerAccount(rawServerInput: String, username: String, password: String) {
+        submitServerAccount(
+            isRegister = false,
+            rawServerInput = rawServerInput,
+            usernameOrEmail = username,
+            password = password,
+            inviteCode = "",
+            emailCode = "",
+        )
+    }
+
+    fun registerServerAccount(
+        rawServerInput: String,
+        email: String,
+        password: String,
+        inviteCode: String,
+        emailCode: String = "",
+    ) {
+        submitServerAccount(
+            isRegister = true,
+            rawServerInput = rawServerInput,
+            usernameOrEmail = email,
+            password = password,
+            inviteCode = inviteCode,
+            emailCode = emailCode,
+        )
+    }
+
+    private fun submitServerAccount(
+        isRegister: Boolean,
+        rawServerInput: String,
+        usernameOrEmail: String,
+        password: String,
+        inviteCode: String,
+        emailCode: String,
+    ) {
+        if (_homeState.value.serverAuthBusy) return
+        val effectiveServer = rawServerInput.trim().ifEmpty {
+            if (hasBuiltinServer) builtinServerAddress else ""
+        }
+        val bundle = ServerBundleParser.parseBundle(effectiveServer)
+        if (!bundle.ok) {
+            _homeState.update {
+                it.copy(
+                    serverAuthError = true,
+                    serverAuthNotice = bundle.errorMessage.ifBlank { "请输入有效的服务器地址（如 pf.example.com）" },
+                )
+            }
+            return
+        }
+        val canonicalUser = if (isRegister) {
+            ServerBundleParser.normalizeEmail(usernameOrEmail)
+        } else {
+            ServerBundleParser.normalizeUsername(usernameOrEmail)
+        }
+        if (canonicalUser.isEmpty()) {
+            _homeState.update {
+                it.copy(
+                    serverAuthError = true,
+                    serverAuthNotice = if (isRegister) "请输入有效的邮箱地址" else "请输入有效的邮箱账号",
+                )
+            }
+            return
+        }
+        if (!ServerBundleParser.isValidPassword(password)) {
+            _homeState.update {
+                it.copy(
+                    serverAuthError = true,
+                    serverAuthNotice = "密码长度须为 8~128 位",
+                )
+            }
+            return
+        }
+
+        val effectiveInvite = inviteCode.trim().ifEmpty { bundle.inviteCode }
+        val cleanCode = if (isRegister && emailCode.isNotBlank()) {
+            ServerBundleParser.normalizeEmailCode(emailCode)
+        } else {
+            ""
+        }
+
+        _homeState.update {
+            it.copy(
+                serverAuthBusy = true,
+                serverAuthNotice = "",
+                serverAuthError = false,
+            )
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = PlayfastNative.serverAccountAuthenticate(
+                rawServerInput = effectiveServer,
+                isRegister = isRegister,
+                usernameOrEmail = canonicalUser,
+                password = password,
+                inviteCode = effectiveInvite,
+                emailCode = cleanCode,
+            )
+            if (!res.ok) {
+                _homeState.update { cur ->
+                    val normAddr = res.httpsAddress.ifBlank { cur.probedServerAddress }
+                    val forceEmailCode = res.errorCode == "email_code_required" || res.errorCode == "invalid_email_code"
+                    val nextRegMode = when (res.errorCode) {
+                        "invite_required", "invalid_invite_code" -> "invite_only"
+                        "registration_closed" -> "closed"
+                        else -> cur.probedServerRegMode
+                    }
+                    cur.copy(
+                        serverAuthBusy = false,
+                        serverAuthError = true,
+                        serverAuthNotice = res.errorMessage.ifBlank { "登录失败，请检查邮箱账号与密码" },
+                        probedServerAddress = normAddr,
+                        probedEmailVerify = if (forceEmailCode) true else cur.probedEmailVerify,
+                        probedServerRegMode = nextRegMode,
+                    )
+                }
+                return@launch
+            }
+
+            val saved = prefsRepo.saveAccountAuth(
+                serverHost = res.serverHost,
+                httpsPort = res.httpsPort,
+                udpPort = res.udpPort,
+                httpsAddress = res.httpsAddress,
+                udpServerAddress = res.udpServerAddress,
+                username = res.username,
+                role = res.role,
+                plainSessionToken = res.sessionToken,
+                plainSignalToken = res.signalToken,
+                plainAccountE2eeKeyHex = res.accountE2eeKeyHex,
+            )
+            if (saved == null) {
+                _homeState.update {
+                    it.copy(
+                        serverAuthBusy = false,
+                        serverAuthError = true,
+                        serverAuthNotice = "本地保存登录凭据失败，请重试",
+                    )
+                }
+                return@launch
+            }
+
+            _homeState.update {
+                it.copy(
+                    serverPrefs = saved,
+                    authDialogOpen = false,
+                    serverAuthBusy = false,
+                    serverAuthError = false,
+                    serverAuthNotice = "",
+                    emailCodeNotice = "",
+                    errorMessage = "",
+                )
+            }
+            startAccountDeviceWatchLoop(verifyFirst = false)
+        }
+    }
+
+    fun logoutServerAccount() {
+        val oldPrefs = prefsRepo.load()
+        val oldSession = if (oldPrefs.isAccountLoggedIn) prefsRepo.decryptSessionToken(oldPrefs) else ""
+        val oldAddr = oldPrefs.gatewayAddress
+        stopAccountDeviceWatchLoop()
+        liveAccountDevices = emptyList()
+        val cleared = prefsRepo.clearAccountSession(keepHost = true)
+        val historyOnly = historyRepo.load()
+        _homeState.update {
+            it.copy(
+                serverPrefs = cleared,
+                devices = historyOnly,
+                relayStatus = if (cleared.gatewayAddress.isNotBlank() || hasBuiltinServer) "online" else "unconfigured",
+                relayUnavailable = false,
+                accountOnlineCount = 0,
+                accountTotalCount = 0,
+                serverAuthBusy = false,
+                serverAuthError = false,
+                serverAuthNotice = "",
+                emailCodeNotice = "",
+            )
+        }
+        if (oldAddr.isNotBlank() && oldSession.isNotEmpty()) {
+            cleanupScope.launch {
+                runCatching {
+                    PlayfastNative.serverAccountLogout(
+                        serverAddress = oldAddr,
+                        sessionToken = oldSession,
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteServerAccount(currentPassword: String) {
+        val prefs = prefsRepo.load()
+        if (!prefs.isAccountLoggedIn || _homeState.value.serverAuthBusy) return
+        if (prefs.accountRole == "admin" || prefs.accountUsername == "admin") {
+            _homeState.update {
+                it.copy(
+                    serverAuthError = true,
+                    serverAuthNotice = "管理员账号不可自助注销",
+                )
+            }
+            return
+        }
+        if (currentPassword.isEmpty()) {
+            _homeState.update {
+                it.copy(
+                    serverAuthError = true,
+                    serverAuthNotice = "请输入当前密码",
+                )
+            }
+            return
+        }
+        val sessionTok = prefsRepo.decryptSessionToken(prefs)
+        val serverAddr = prefs.gatewayAddress
+        val username = prefs.accountUsername
+        if (serverAddr.isBlank() || sessionTok.isEmpty()) {
+            logoutServerAccount()
+            return
+        }
+
+        _homeState.update {
+            it.copy(
+                serverAuthBusy = true,
+                serverAuthError = false,
+                serverAuthNotice = "",
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = PlayfastNative.serverAccountDeleteSelf(
+                serverAddress = serverAddr,
+                sessionToken = sessionTok,
+                username = username,
+                currentPassword = currentPassword,
+            )
+            if (!res.ok) {
+                _homeState.update {
+                    it.copy(
+                        serverAuthBusy = false,
+                        serverAuthError = true,
+                        serverAuthNotice = res.errorMessage.ifBlank { "注销账号失败，请检查当前密码" },
+                    )
+                }
+                return@launch
+            }
+
+            stopAccountDeviceWatchLoop()
+            liveAccountDevices = emptyList()
+            val cleared = prefsRepo.clearAccountSession(keepHost = true)
+            val historyOnly = historyRepo.load()
+            _homeState.update {
+                it.copy(
+                    serverPrefs = cleared,
+                    devices = historyOnly,
+                    relayStatus = if (hasBuiltinServer) "online" else "unconfigured",
+                    relayUnavailable = false,
+                    accountOnlineCount = 0,
+                    accountTotalCount = 0,
+                    serverAuthBusy = false,
+                    serverAuthError = false,
+                    serverAuthNotice = "",
+                    emailCodeNotice = "",
+                )
+            }
+        }
+    }
+
+    fun refreshAccountDevices() {
+        if (prefsRepo.load().isAccountLoggedIn) {
+            startAccountDeviceWatchLoop(verifyFirst = false)
+        }
+    }
+
+    private fun stopAccountDeviceWatchLoop() {
+        val old = synchronized(accountWatchLock) {
+            accountWatchGeneration++
+            val j = accountWatchJob
+            accountWatchJob = null
+            j
+        }
+        old?.cancel()
+    }
+
+    private fun rebuildMergedDevices(
+        historyBase: List<SavedDevice> = historyRepo.load(),
+        accountItems: List<ServerAccountDeviceItem> = liveAccountDevices,
+    ): List<SavedDevice> {
+        if (accountItems.isEmpty()) return historyBase
+        var workingHistory = historyBase
+        for (item in accountItems) {
+            if (item.deviceId.isNotEmpty() && item.certFpHex.length == 64) {
+                workingHistory = historyRepo.ensureAccountDeviceShell(
+                    deviceId = item.deviceId,
+                    hostName = item.hostName,
+                    platform = item.osPlatform,
+                    certFingerprint = item.certFpHex,
+                )
+            }
+        }
+        val historyMap = workingHistory.associateBy { it.deviceId }
+        val sortedAccount = accountItems.sortedWith(
+            compareByDescending<ServerAccountDeviceItem> { it.online }
+                .thenBy { it.hostName.lowercase() }
+                .thenBy { it.deviceId },
+        )
+        val accountIds = HashSet<String>(sortedAccount.size)
+        val merged = ArrayList<SavedDevice>(sortedAccount.size + workingHistory.size)
+        for (item in sortedAccount) {
+            accountIds.add(item.deviceId)
+            val saved = historyMap[item.deviceId]
+            val fpMatches = saved != null &&
+                item.certFpHex.isNotEmpty() &&
+                saved.certFingerprint.equals(item.certFpHex, ignoreCase = true)
+            merged.add(
+                SavedDevice(
+                    deviceId = item.deviceId,
+                    hostName = item.hostName.ifBlank { saved?.hostName.orEmpty() },
+                    platform = item.osPlatform.ifBlank { saved?.platform ?: "windows" },
+                    certFingerprint = item.certFpHex.ifBlank { saved?.certFingerprint.orEmpty() },
+                    lastConnectedEpochMs = saved?.lastConnectedEpochMs ?: (item.lastSeenEpochSec * 1000L),
+                    encryptedAccessCode = if (fpMatches) saved!!.encryptedAccessCode else "",
+                    preferredCodec = saved?.preferredCodec ?: 0,
+                    lastDirectAddress = saved?.lastDirectAddress.orEmpty(),
+                    encryptedUnlockSecret = if (fpMatches) saved!!.encryptedUnlockSecret else "",
+                    unlockKind = saved?.unlockKind ?: "password",
+                    autoUnlock = saved?.autoUnlock ?: true,
+                    sameAccount = true,
+                    online = item.online,
+                    busy = item.busy,
+                    unsealedOwnerSecret = item.unsealedOwnerSecret,
+                ),
+            )
+        }
+        for (hist in workingHistory) {
+            if (!accountIds.contains(hist.deviceId)) {
+                merged.add(hist)
+            }
+        }
+        return merged
+    }
+
+    private fun startAccountDeviceWatchLoop(verifyFirst: Boolean) {
+        if (!hostForeground) return
+        val (gen, oldJob) = synchronized(accountWatchLock) {
+            val nextGen = ++accountWatchGeneration
+            val prev = accountWatchJob
+            nextGen to prev
+        }
+        oldJob?.cancel()
+
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            val initPrefs = prefsRepo.load()
+            if (!initPrefs.isAccountLoggedIn) return@launch
+            val sessToken = prefsRepo.decryptSessionToken(initPrefs)
+            val e2eeHex = prefsRepo.decryptAccountE2eeKeyHex(initPrefs)
+            if (sessToken.isEmpty()) return@launch
+
+            if (verifyFirst) {
+                updateRelayStatus(hasServerConfig = true, online = false, timedOut = false)
+                val verifyStartMs = System.currentTimeMillis()
+                val verify = PlayfastNative.serverAccountVerifySession(
+                    serverAddress = initPrefs.gatewayAddress,
+                    sessionToken = sessToken,
+                    savedE2eeKeyHex = e2eeHex,
+                )
+                if (accountWatchGeneration != gen) return@launch
+                if (verify.ok) {
+                    val refreshed = prefsRepo.refreshVerifiedSession(
+                        udpPort = verify.udpPort,
+                        udpServerAddress = verify.udpServerAddress,
+                        role = verify.role,
+                        plainSignalToken = verify.signalToken,
+                    )
+                    _homeState.update { it.copy(serverPrefs = refreshed) }
+                    updateRelayStatus(hasServerConfig = true, online = true, timedOut = false)
+                } else if (verify.errorCode == "unauthorized" || verify.errorCode == "user_disabled") {
+                    liveAccountDevices = emptyList()
+                    val cleared = prefsRepo.clearAccountSession(keepHost = true)
+                    _homeState.update {
+                        it.copy(
+                            serverPrefs = cleared,
+                            devices = historyRepo.load(),
+                            relayStatus = "online",
+                            relayUnavailable = false,
+                            accountOnlineCount = 0,
+                            accountTotalCount = 0,
+                            serverAuthError = true,
+                            serverAuthNotice = "登录会话已过期，请重新登录",
+                        )
+                    }
+                    return@launch
+                } else {
+                    val elapsed = System.currentTimeMillis() - verifyStartMs
+                    updateRelayStatus(hasServerConfig = true, online = false, timedOut = elapsed >= 5000L)
+                }
+            }
+
+            var rev = 0L
+            var firstPoll = true
+            var unreachableSinceMs = 0L
+            while (isActive && hostForeground && accountWatchGeneration == gen) {
+                val curPrefs = prefsRepo.load()
+                if (!curPrefs.isAccountLoggedIn) break
+                val curSess = prefsRepo.decryptSessionToken(curPrefs)
+                val curE2ee = prefsRepo.decryptAccountE2eeKeyHex(curPrefs)
+                if (curSess.isEmpty()) break
+
+                val waitMs = if (firstPoll) 0 else if (sessionHandle != 0L) 10000 else 4000
+                val poll = PlayfastNative.serverAccountPollDevices(
+                    serverAddress = curPrefs.gatewayAddress,
+                    sessionToken = curSess,
+                    accountE2eeKeyHex = curE2ee,
+                    sinceRevision = rev,
+                    waitMs = waitMs,
+                )
+                if (accountWatchGeneration != gen) break
+                firstPoll = false
+
+                if (poll.unauthorized) {
+                    liveAccountDevices = emptyList()
+                    val cleared = prefsRepo.clearAccountSession(keepHost = true)
+                    _homeState.update {
+                        it.copy(
+                            serverPrefs = cleared,
+                            devices = historyRepo.load(),
+                            relayStatus = "online",
+                            relayUnavailable = false,
+                            accountOnlineCount = 0,
+                            accountTotalCount = 0,
+                            serverAuthError = true,
+                            serverAuthNotice = "账号会话已失效，请重新登录",
+                        )
+                    }
+                    break
+                }
+                if (poll.ok) {
+                    unreachableSinceMs = 0L
+                    rev = poll.revision
+                    liveAccountDevices = poll.devices
+                    val onlineCnt = poll.devices.count { it.online }
+                    val merged = rebuildMergedDevices(historyRepo.load(), poll.devices)
+                    _homeState.update {
+                        it.copy(
+                            devices = merged,
+                            relayStatus = "online",
+                            relayUnavailable = false,
+                            accountOnlineCount = onlineCnt,
+                            accountTotalCount = poll.devices.size,
+                        )
+                    }
+                } else {
+                    val nowMs = System.currentTimeMillis()
+                    if (unreachableSinceMs == 0L) {
+                        unreachableSinceMs = nowMs
+                    }
+                    val timedOut = (nowMs - unreachableSinceMs) >= 5000L
+                    updateRelayStatus(hasServerConfig = true, online = false, timedOut = timedOut)
+                    delay(3000)
+                }
+            }
+        }
+        synchronized(accountWatchLock) {
+            if (accountWatchGeneration == gen) {
+                accountWatchJob = job
+            } else {
+                job.cancel()
+            }
+        }
     }
 
     fun setUpdateSource(sourceId: String, customUrl: String = "") {
@@ -456,7 +1228,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         _homeState.update {
                             it.copy(
                                 appUpdate = AppUpdateUiState(
-                                    statusText = "当前已是最新版本（v${result.currentVersion}）",
+                                    statusText = "已是最新版本",
                                 ),
                             )
                         }
@@ -477,11 +1249,6 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                             AppUpdateClient.computeFileSha256Hex(cachedApk)
                                 .equals(result.sha256, ignoreCase = true)
                         }.getOrDefault(false)
-                        val sizeMb = if (result.sizeBytes > 0L) {
-                            "（%.1f MB）".format(result.sizeBytes.toDouble() / (1024.0 * 1024.0))
-                        } else {
-                            ""
-                        }
                         _homeState.update {
                             it.copy(
                                 appUpdate = AppUpdateUiState(
@@ -494,9 +1261,9 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                                     sizeBytes = result.sizeBytes,
                                     downloadedApkPath = if (alreadyVerified) cachedApk.absolutePath else "",
                                     statusText = if (alreadyVerified) {
-                                        "新版本 v${result.version} 已下载并通过 SHA-256 校验，可立即安装"
+                                        "v${result.version} 已就绪"
                                     } else {
-                                        "发现新版本 v${result.version}$sizeMb"
+                                        "新版本 v${result.version}"
                                     },
                                 ),
                             )
@@ -565,7 +1332,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                                 s.copy(
                                     appUpdate = s.appUpdate.copy(
                                         progress = progress,
-                                        statusText = if (pct >= 100) "正在校验 SHA-256…" else "正在下载 v${cur.latestVersion}（$pct%）",
+                                        statusText = if (pct >= 100) "正在校验更新包…" else "正在下载 v${cur.latestVersion} · $pct%",
                                     ),
                                 )
                             } else {
@@ -653,28 +1420,11 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun saveServerSettings(
-        serverMode: Boolean,
-        customAddr: String,
-        customKey: String,
-        clearCustom: Boolean,
-        forceRelay: Boolean,
-        defaultTouchpad: Boolean,
-        defaultMuted: Boolean,
-    ) {
-        val next = prefsRepo.save(
-            serverMode = serverMode,
-            customAddressOrBundle = customAddr,
-            plainCustomKey = customKey,
-            clearCustomServer = clearCustom,
-            forceRelay = forceRelay,
-            defaultTouchpadMode = defaultTouchpad,
-            defaultMuted = defaultMuted,
-        )
-        _homeState.update { it.copy(serverPrefs = next, errorMessage = "") }
-    }
-
     fun quickConnectDevice(device: SavedDevice) {
+        if (device.sameAccount && device.unsealedOwnerSecret.isNotEmpty()) {
+            connectSavedDevice(device, device.unsealedOwnerSecret)
+            return
+        }
         val plainCode = historyRepo.decryptAccessCode(device)
         if (plainCode.isEmpty()) {
             _homeState.update { it.copy(authRetryDevice = device) }
@@ -689,7 +1439,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun connectSavedDevice(device: SavedDevice, plainCode: String) {
         val prefs = prefsRepo.load()
-        val serverAvailable = hasBuiltinServer || prefs.hasCustomServer
+        val serverAvailable = prefs.isAccountLoggedIn
         when {
             serverAvailable -> {
                 connect(
@@ -712,7 +1462,9 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             else -> {
                 _homeState.update {
                     it.copy(
-                        errorMessage = "当前未配置信令中继服务器：请点击右上角「设置」填写服务器，或在「IP 直连」输入该电脑的局域网 IP（同机模拟器可填 10.0.2.2）",
+                        errorMessage = "请先登录中转服务器账号，或使用 IP 直连",
+                        lastErrorDeviceId = device.deviceId,
+                        lastErrorCategory = "not_logged_in",
                     )
                 }
             }
@@ -721,19 +1473,45 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
 
     fun removeDevice(device: SavedDevice) {
         val next = historyRepo.remove(device.deviceId)
-        _homeState.update { it.copy(devices = next) }
+        if (device.sameAccount) {
+            liveAccountDevices = liveAccountDevices.filterNot { it.deviceId == device.deviceId }
+            val prefs = prefsRepo.load()
+            if (prefs.isAccountLoggedIn) {
+                val sess = prefsRepo.decryptSessionToken(prefs)
+                if (sess.isNotEmpty()) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        PlayfastNative.serverAccountUnbindDevice(
+                            serverAddress = prefs.gatewayAddress,
+                            sessionToken = sess,
+                            deviceId = device.deviceId,
+                        )
+                        refreshAccountDevices()
+                    }
+                }
+            }
+        }
+        val merged = rebuildMergedDevices(next, liveAccountDevices)
+        _homeState.update {
+            it.copy(
+                devices = merged,
+                accountOnlineCount = liveAccountDevices.count { d -> d.online },
+                accountTotalCount = liveAccountDevices.size,
+            )
+        }
     }
 
     fun saveDeviceUnlockCredential(deviceId: String, plainSecret: String, unlockKind: String, autoUnlock: Boolean) {
         val next = historyRepo.saveUnlockCredential(deviceId, plainSecret, unlockKind, autoUnlock)
-        _homeState.update { it.copy(devices = next) }
-        syncActiveSessionUnlockMeta(next)
+        val merged = rebuildMergedDevices(next, liveAccountDevices)
+        _homeState.update { it.copy(devices = merged) }
+        syncActiveSessionUnlockMeta(merged)
     }
 
     fun clearDeviceUnlockCredential(deviceId: String) {
         val next = historyRepo.clearUnlockCredential(deviceId)
-        _homeState.update { it.copy(devices = next) }
-        syncActiveSessionUnlockMeta(next)
+        val merged = rebuildMergedDevices(next, liveAccountDevices)
+        _homeState.update { it.copy(devices = merged) }
+        syncActiveSessionUnlockMeta(merged)
     }
 
     private fun syncActiveSessionUnlockMeta(devices: List<SavedDevice> = _homeState.value.devices) {
@@ -780,10 +1558,10 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         if (rc != PlayfastNative.PF_OK) {
             cancelUnlockTimeoutWatchdog()
             val errMsg = when (rc) {
-                PlayfastNative.PF_ERR_INVALID_ARGUMENT -> "解锁凭据无效或超过 128 字节限制，请重新输入"
-                PlayfastNative.PF_ERR_UNSUPPORTED -> "被控端不支持远程解锁，请确认系统服务运行正常"
+                PlayfastNative.PF_ERR_INVALID_ARGUMENT -> "解锁密码格式无效，请重新输入"
+                PlayfastNative.PF_ERR_UNSUPPORTED -> "被控端未启用系统服务，无法远程解锁"
                 PlayfastNative.PF_ERR_BUSY -> "远端正在处理解锁请求，请稍候重试"
-                else -> "发送解锁请求失败（错误码 $rc），请重试"
+                else -> "发送解锁请求失败，请重试"
             }
             _sessionState.update {
                 it.copy(unlockBusy = false, unlockError = true, unlockStatusText = errMsg)
@@ -806,14 +1584,14 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         val plain = historyRepo.decryptUnlockSecret(dev)
         if (plain.isEmpty()) {
             _sessionState.update {
-                it.copy(unlockError = true, unlockStatusText = "无法读取本地加密解锁凭据，请重新设置")
+                it.copy(unlockError = true, unlockStatusText = "无法读取本地解锁密码，请重新设置")
             }
             return
         }
         val baselineSerial = lastUnlockResultSerial
         val kindInt = if (dev.unlockKind == "pin") PlayfastNative.UNLOCK_KIND_PIN else PlayfastNative.UNLOCK_KIND_PASSWORD
         _sessionState.update {
-            it.copy(unlockBusy = true, unlockError = false, unlockStatusText = "正在使用本地凭据解锁远端…")
+            it.copy(unlockBusy = true, unlockError = false, unlockStatusText = "正在解锁…")
         }
         val rc = PlayfastNative.unlockRemote(h, kindInt, plain, sendSas)
         handleUnlockDispatchResult(h, baselineSerial, rc)
@@ -837,7 +1615,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         val baselineSerial = lastUnlockResultSerial
         val kindInt = if (unlockKind == "pin") PlayfastNative.UNLOCK_KIND_PIN else PlayfastNative.UNLOCK_KIND_PASSWORD
         _sessionState.update {
-            it.copy(unlockBusy = true, unlockError = false, unlockStatusText = "正在解锁远端…")
+            it.copy(unlockBusy = true, unlockError = false, unlockStatusText = "正在解锁…")
         }
         val rc = PlayfastNative.unlockRemote(h, kindInt, plainSecret, sendSas)
         handleUnlockDispatchResult(h, baselineSerial, rc)
@@ -848,9 +1626,9 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         if (h != 0L && _sessionState.value.stats.remoteCanUnlock) {
             val rc = PlayfastNative.unlockRemote(h, PlayfastNative.UNLOCK_KIND_PASSWORD, "", true)
             if (rc == PlayfastNative.PF_OK) {
-                showToast("已发送安全注意序列 (Ctrl+Alt+Del)")
+                showToast("已发送 Ctrl+Alt+Del", "ok")
             } else {
-                showToast("发送 Ctrl+Alt+Del 失败（错误码 $rc）")
+                showToast("发送 Ctrl+Alt+Del 失败", "warn")
             }
         }
     }
@@ -867,49 +1645,72 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             ++sessionGeneration
         }
         val prefs = prefsRepo.load()
-        val customKey = if (prefs.hasCustomServer) prefsRepo.decryptCustomServerKey(prefs) else ""
+        val signalToken = if (prefs.isAccountLoggedIn) prefsRepo.decryptSignalToken(prefs) else ""
+        var effectiveCode = accessCode
+        var effectiveFp = certFingerprint
         if (serverMode) {
             when {
-                prefs.hasCustomServer && customKey.isEmpty() -> {
+                !prefs.isAccountLoggedIn -> {
                     _homeState.update {
                         it.copy(
                             connecting = false,
-                            errorMessage = "本地加密保存的服务器密钥无法解密，请前往「设置 → 网络」重新输入并保存。",
+                            connectingDeviceId = "",
+                            connectionStage = "idle",
+                            errorMessage = "请先登录中转服务器账号",
+                            lastErrorDeviceId = savedDeviceId,
+                            lastErrorCategory = "not_logged_in",
                         )
                     }
                     return
                 }
-                prefs.hasCustomServer && !ServerAddressParser.isValidServerKey(customKey) -> {
+                signalToken.isEmpty() -> {
                     _homeState.update {
                         it.copy(
                             connecting = false,
-                            errorMessage = "已保存的服务器密钥格式无效（pfk_ 后应为 32 位字母或数字），请前往「设置 → 网络」重新填写。",
-                        )
-                    }
-                    return
-                }
-                !prefs.hasCustomServer && !hasBuiltinServer -> {
-                    _homeState.update {
-                        it.copy(
-                            connecting = false,
-                            errorMessage = "尚未配置信令中继服务器，请前往「设置 → 网络」填写服务器地址与 KEY。",
+                            connectingDeviceId = "",
+                            connectionStage = "idle",
+                            errorMessage = "登录凭据已失效，请重新登录",
+                            lastErrorDeviceId = savedDeviceId,
+                            lastErrorCategory = "auth_failed",
                         )
                     }
                     return
                 }
             }
+            if (effectiveCode.isEmpty()) {
+                val sameAcc = liveAccountDevices.firstOrNull {
+                    it.deviceId == target && it.unsealedOwnerSecret.isNotEmpty()
+                }
+                if (sameAcc != null) {
+                    effectiveCode = sameAcc.unsealedOwnerSecret
+                    if (effectiveFp.isEmpty()) {
+                        effectiveFp = sameAcc.certFpHex
+                    }
+                }
+            }
         }
-        _homeState.update { it.copy(connecting = true, errorMessage = "") }
+        _homeState.update {
+            it.copy(
+                connecting = true,
+                connectingDeviceId = savedDeviceId,
+                connectionStage = "connecting",
+                errorMessage = "",
+                lastErrorDeviceId = "",
+                lastErrorCategory = "",
+                lastDisconnectDeviceId = "",
+                lastDisconnectReason = "",
+            )
+        }
 
         viewModelScope.launch(Dispatchers.IO) {
             val (initViewW, initViewH) = computeEffectiveView(prefs.resolutionMode, 1f)
             val errOut = IntArray(1)
             val handle = PlayfastNative.nativeCreateSession(
                 hostOrId = target,
-                accessCode = accessCode,
-                certFingerprint = certFingerprint,
-                customServerAddress = if (prefs.hasCustomServer) prefs.customServerAddress else "",
-                customServerKey = customKey,
+                accessCode = effectiveCode,
+                certFingerprint = effectiveFp,
+                customServerAddress = if (prefs.isAccountLoggedIn) prefs.udpServerAddress else "",
+                customServerKey = signalToken,
                 useServerMode = serverMode,
                 forceRelay = prefs.forceRelay,
                 preferredCodec = 0,
@@ -930,7 +1731,16 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         authenticated = false,
                     )
                     handleAuthFailureIfNeeded(failure.shouldInvalidateSavedCode, savedDeviceId)
-                    _homeState.update { it.copy(connecting = false, errorMessage = failure.userMessage) }
+                    _homeState.update {
+                        it.copy(
+                            connecting = false,
+                            connectingDeviceId = "",
+                            connectionStage = "idle",
+                            errorMessage = failure.userMessage,
+                            lastErrorDeviceId = savedDeviceId,
+                            lastErrorCategory = failure.category,
+                        )
+                    }
                     return@launch
                 }
                 val accepted = sessionLifecycleMutex.withLock {
@@ -940,8 +1750,8 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         } else {
                             sessionHandle = handle
                             currentTarget = target
-                            currentAccessCode = accessCode
-                            currentCertFingerprint = certFingerprint
+                            currentAccessCode = effectiveCode
+                            currentCertFingerprint = effectiveFp
                             currentServerMode = serverMode
                             currentForceRelay = prefs.forceRelay
                             currentSavedDeviceId = savedDeviceId
@@ -953,7 +1763,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                             lastUnlockResultSerial = 0
                             autoUnlockAttemptedForLockCycle = false
                             currentPeerDeviceId = if (serverMode) target else ""
-                            currentPeerFingerprint = certFingerprint
+                            currentPeerFingerprint = effectiveFp
                             true
                         }
                     }
@@ -966,7 +1776,14 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         touchEngine.mode = initMode
                         PlayfastNative.nativeSetAudioMuted(handle, prefs.defaultMuted)
 
-                        _homeState.update { it.copy(connecting = false, errorMessage = "") }
+                        _homeState.update {
+                            it.copy(
+                                connecting = false,
+                                connectingDeviceId = "",
+                                connectionStage = "connecting",
+                                errorMessage = "",
+                            )
+                        }
                         val currentAgentCfg = agentSettingsRepo.load()
                         val initAgentState = synchronized(agentLock) {
                             agentReducer.updateSettingsMeta(
@@ -981,6 +1798,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         _sessionState.value = SessionUiState(
                             active = true,
                             targetLabel = target,
+                            connectionStage = "connecting",
                             touchMode = initMode,
                             muted = prefs.defaultMuted,
                             resolutionMode = prefs.resolutionMode,
@@ -1032,14 +1850,14 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         cancelUnlockTimeoutWatchdog()
 
         val prefs = prefsRepo.load()
-        val customKey = if (prefs.hasCustomServer) prefsRepo.decryptCustomServerKey(prefs) else ""
+        val signalToken = if (prefs.isAccountLoggedIn) prefsRepo.decryptSignalToken(prefs) else ""
         val target = currentTarget
         val code = currentAccessCode
         val fp = currentCertFingerprint
         val savedId = currentSavedDeviceId
         val wasMuted = snap.muted
         val targetMode = if (forceRelay) SessionStatsSnapshot.CONN_RELAY else SessionStatsSnapshot.CONN_DIRECT
-        val notice = if (forceRelay) "正在切换到 UDP 中继…" else "正在切回 P2P 直连…"
+        val notice = if (forceRelay) "正在切换到中继…" else "正在切回 P2P 直连…"
 
         _sessionState.update {
             it.copy(
@@ -1047,6 +1865,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                 connectionSwitchTarget = targetMode,
                 stats = SessionStatsSnapshot(),
                 networkNotice = notice,
+                networkNoticeKind = "info",
                 unlockBusy = false,
                 unlockError = false,
                 unlockStatusText = "",
@@ -1074,8 +1893,8 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         hostOrId = target,
                         accessCode = code,
                         certFingerprint = fp,
-                        customServerAddress = if (prefs.hasCustomServer) prefs.customServerAddress else "",
-                        customServerKey = customKey,
+                        customServerAddress = if (prefs.isAccountLoggedIn) prefs.udpServerAddress else "",
+                        customServerKey = signalToken,
                         useServerMode = true,
                         forceRelay = forceRelay,
                         preferredCodec = 0,
@@ -1106,7 +1925,14 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         switchingToRelay = forceRelay,
                     )
                     handleAuthFailureIfNeeded(failure.shouldInvalidateSavedCode, savedId)
-                    launch(Dispatchers.Main) { disconnect(failure.userMessage) }
+                    launch(Dispatchers.Main) {
+                        disconnect(
+                            toastMessage = failure.userMessage,
+                            errorCategory = failure.category,
+                            wasAuthenticated = false,
+                            deviceId = savedId,
+                        )
+                    }
                     return@launch
                 }
                 val accepted = sessionLifecycleMutex.withLock {
@@ -1143,7 +1969,8 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                                 activeForceRelay = forceRelay,
                                 localScreenWidth = lastViewW,
                                 localScreenHeight = lastViewH,
-                                networkNotice = if (forceRelay) "已切换至 UDP Relay 中继" else "已切回 P2P 直连",
+                                networkNotice = if (forceRelay) "已切换至中继" else "已切回 P2P 直连",
+                                networkNoticeKind = "ok",
                             )
                         }
                         startPollingLoop(newHandle)
@@ -1175,8 +2002,9 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     private fun handleAuthFailureIfNeeded(shouldInvalidateSavedCode: Boolean, deviceId: String) {
         if (shouldInvalidateSavedCode && deviceId.isNotEmpty()) {
             val next = historyRepo.invalidateCode(deviceId)
-            val found = next.find { it.deviceId == deviceId }
-            _homeState.update { it.copy(devices = next, authRetryDevice = found) }
+            val merged = rebuildMergedDevices(next, liveAccountDevices)
+            val found = merged.find { it.deviceId == deviceId && !it.sameAccount }
+            _homeState.update { it.copy(devices = merged, authRetryDevice = found) }
         }
     }
 
@@ -1198,16 +2026,29 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun disconnectIfCurrent(expectedHandle: Long, toastMessage: String = "") {
+    private fun disconnectIfCurrent(
+        expectedHandle: Long,
+        toastMessage: String = "",
+        errorCategory: String = "",
+        wasAuthenticated: Boolean = false,
+        deviceId: String = "",
+    ) {
         val matches = synchronized(sessionLock) {
             expectedHandle != 0L && sessionHandle == expectedHandle
         }
         if (matches) {
-            disconnect(toastMessage)
+            disconnect(toastMessage, errorCategory, wasAuthenticated, deviceId)
         }
     }
 
-    fun disconnect(toastMessage: String = "") {
+    fun disconnect(
+        toastMessage: String = "",
+        errorCategory: String = "",
+        wasAuthenticated: Boolean = false,
+        deviceId: String = "",
+    ) {
+        val lastDevId = deviceId.ifBlank { currentPeerDeviceId.ifBlank { currentSavedDeviceId } }
+        val wasConfirmed = wasAuthenticated || confirmedCurrentSession
         releaseAllStickyModifiers()
         cancelUnlockTimeoutWatchdog()
         val (jobToJoin, handleToDestroy) = detachSessionLocked()
@@ -1216,8 +2057,29 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             agentReducer.reset()
         }
         _sessionState.value = SessionUiState()
-        if (toastMessage.isNotEmpty()) {
-            _homeState.update { it.copy(errorMessage = toastMessage) }
+        _homeState.update { cur ->
+            var next = cur.copy(
+                connecting = false,
+                connectingDeviceId = "",
+                connectionStage = "idle",
+                agentSaveNotice = if (cur.agentSaveNotice == "正在同步到被控端…") "" else cur.agentSaveNotice,
+            )
+            if (toastMessage.isNotEmpty()) {
+                next = if (wasConfirmed) {
+                    next.copy(
+                        errorMessage = toastMessage,
+                        lastDisconnectDeviceId = lastDevId,
+                        lastDisconnectReason = toastMessage,
+                    )
+                } else {
+                    next.copy(
+                        errorMessage = toastMessage,
+                        lastErrorDeviceId = lastDevId,
+                        lastErrorCategory = errorCategory,
+                    )
+                }
+            }
+            next
         }
         if (jobToJoin != null || handleToDestroy != 0L) {
             cleanupScope.launch {
@@ -1264,6 +2126,21 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                 synchronized(agentLock) {
                     agentReducer.tickExpiry(now)
                 }
+                if (drained > 0) {
+                    val snapNotice = synchronized(agentLock) {
+                        agentReducer.state.saveNotice to agentReducer.state.saveNoticeOk
+                    }
+                    _homeState.update { cur ->
+                        if (
+                            (cur.agentSaveNotice == "正在同步到被控端…" || snapNotice.first.isNotEmpty()) &&
+                            (cur.agentSaveNotice != snapNotice.first || cur.agentSaveNoticeOk != snapNotice.second)
+                        ) {
+                            cur.copy(agentSaveNotice = snapNotice.first, agentSaveNoticeOk = snapNotice.second)
+                        } else {
+                            cur
+                        }
+                    }
+                }
 
                 // 每 ~200 ms 同步统计、显示器、剪贴板
                 if (tick % 12 == 0) {
@@ -1288,8 +2165,9 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                                 certFingerprint = stats.peerCertFingerprint,
                                 directAddress = if (!currentServerMode) currentTarget else "",
                             )
-                            _homeState.update { it.copy(devices = saved) }
-                            syncActiveSessionUnlockMeta(saved)
+                            val merged = rebuildMergedDevices(saved, liveAccountDevices)
+                            _homeState.update { it.copy(devices = merged) }
+                            syncActiveSessionUnlockMeta(merged)
                         }
                     }
                     if (stats.lastErrorCode < 0) {
@@ -1302,7 +2180,17 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                             switchingToRelay = currentForceRelay,
                         )
                         handleAuthFailureIfNeeded(failure.shouldInvalidateSavedCode, currentSavedDeviceId)
-                        launch(Dispatchers.Main) { disconnectIfCurrent(handle, failure.userMessage) }
+                        val devId = currentPeerDeviceId.ifBlank { currentSavedDeviceId }
+                        val wasAuth = confirmedCurrentSession
+                        launch(Dispatchers.Main) {
+                            disconnectIfCurrent(
+                                expectedHandle = handle,
+                                toastMessage = failure.userMessage,
+                                errorCategory = failure.category,
+                                wasAuthenticated = wasAuth,
+                                deviceId = devId,
+                            )
+                        }
                         return@launch
                     }
 
@@ -1341,15 +2229,15 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                             }
                             PlayfastNative.UNLOCK_STATUS_UNSUPPORTED -> {
                                 cancelUnlockTimeoutWatchdog()
-                                unlockTransition = Triple(false, true, "被控端未运行系统服务，无法解锁锁屏")
+                                unlockTransition = Triple(false, true, "被控端未启用系统服务，无法解锁锁屏")
                             }
                             PlayfastNative.UNLOCK_STATUS_BUSY -> {
-                                unlockTransition = Triple(true, false, "正在解锁远端…")
+                                unlockTransition = Triple(true, false, "正在解锁…")
                                 armUnlockTimeoutWatchdog(handle, stats.unlockResultSerial)
                             }
                             else -> {
                                 cancelUnlockTimeoutWatchdog()
-                                unlockTransition = Triple(false, true, "解锁未完成，请核对已保存密码/PIN 后重试")
+                                unlockTransition = Triple(false, true, "解锁失败，请检查密码")
                             }
                         }
                     }
@@ -1365,15 +2253,33 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
 
+                    val stage = PlayfastClientNative.computeConnectionStageStr(
+                        hasActiveSession = true,
+                        authenticated = stats.connected || confirmedCurrentSession,
+                        frameReady = stats.frameWidth > 0 && stats.frameHeight > 0,
+                    )
+                    val blockText = PlayfastClientNative.formatInputBlockMessageStr(
+                        blocked = stats.remoteInputBlocked,
+                        reason = stats.remoteInputBlockReason,
+                        remainingMs = stats.remoteInputBlockRemainingMs,
+                    )
                     var shouldAutoUnlock = false
                     _sessionState.update { cur ->
                         val nextBusy = unlockTransition?.first ?: cur.unlockBusy
                         val nextErr = unlockTransition?.second ?: cur.unlockError
                         val nextText = unlockTransition?.third ?: cur.unlockStatusText
+                        val latestAgent = synchronized(agentLock) { agentReducer.state }
+                        val nextUserUtterance = if (latestAgent.captionRole == "user" && latestAgent.captionText.isNotBlank()) {
+                            latestAgent.captionText
+                        } else {
+                            cur.lastUserUtterance
+                        }
                         shouldAutoUnlock = stats.connected && stats.remoteLocked && stats.remoteCanUnlock &&
                             !nextBusy && !autoUnlockAttemptedForLockCycle &&
                             cur.hasUnlockSecret && cur.autoUnlockEnabled
                         cur.copy(
+                            connectionStage = stage,
+                            inputBlockText = blockText,
                             stats = stats,
                             displays = displays,
                             activeDisplayIndex = activeIdx,
@@ -1384,7 +2290,8 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                             unlockBusy = nextBusy,
                             unlockError = nextErr,
                             unlockStatusText = nextText,
-                            agentState = synchronized(agentLock) { agentReducer.state },
+                            agentState = latestAgent,
+                            lastUserUtterance = nextUserUtterance,
                             nowMs = now,
                         )
                     }
@@ -1396,8 +2303,15 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 } else {
                     _sessionState.update {
+                        val latestAgent = synchronized(agentLock) { agentReducer.state }
+                        val nextUserUtterance = if (latestAgent.captionRole == "user" && latestAgent.captionText.isNotBlank()) {
+                            latestAgent.captionText
+                        } else {
+                            it.lastUserUtterance
+                        }
                         it.copy(
-                            agentState = synchronized(agentLock) { agentReducer.state },
+                            agentState = latestAgent,
+                            lastUserUtterance = nextUserUtterance,
                             nowMs = now,
                         )
                     }
@@ -1490,6 +2404,8 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onHostStop() {
+        hostForeground = false
+        stopAccountDeviceWatchLoop()
         val h = sessionHandle
         if (h != 0L) {
             PlayfastNative.nativeSetAudioActive(h, false)
@@ -1509,9 +2425,13 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onHostStart() {
+        hostForeground = true
         val h = sessionHandle
         if (h != 0L) {
             PlayfastNative.nativeSetAudioActive(h, true)
+        }
+        if (prefsRepo.load().isAccountLoggedIn && accountWatchJob?.isActive != true) {
+            startAccountDeviceWatchLoop(verifyFirst = false)
         }
     }
 
@@ -1519,7 +2439,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         val next = if (touchEngine.mode == TouchMode.TOUCHPAD) TouchMode.DIRECT else TouchMode.TOUCHPAD
         touchEngine.mode = next
         _sessionState.update { it.copy(touchMode = next) }
-        showToast(if (next == TouchMode.TOUCHPAD) "已切换：触控板模式" else "已切换：直触模式")
+        showToast(if (next == TouchMode.TOUCHPAD) "已切换至触控板模式" else "已切换至直触模式", "info")
     }
 
     fun resetZoom() {
@@ -1531,10 +2451,10 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleOneToOneZoom() {
         if (touchEngine.isNearOneToOne()) {
             touchEngine.resetZoom()
-            showToast("已恢复适应窗口缩放")
+            showToast("已恢复适应窗口", "info")
         } else {
             touchEngine.setOneToOneZoom()
-            showToast("已切换至 1:1 原始像素")
+            showToast("已切换至 1:1", "info")
         }
     }
 
@@ -1543,6 +2463,19 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         val next = !_sessionState.value.muted
         if (h != 0L) PlayfastNative.nativeSetAudioMuted(h, next)
         _sessionState.update { it.copy(muted = next) }
+    }
+
+    fun togglePrivacyScreen() {
+        val h = sessionHandle
+        val snap = _sessionState.value
+        if (h == 0L || !snap.stats.privacyScreenSupported) return
+        val next = !snap.stats.privacyScreenEnabled
+        val rc = PlayfastNative.nativeSetPrivacyScreen(h, next)
+        if (rc == PlayfastNative.PF_OK) {
+            showToast(if (next) "已开启隐私屏" else "已关闭隐私屏", "ok")
+        } else {
+            showToast("切换隐私屏失败", "warn")
+        }
     }
 
     fun selectDisplay(index: Int) {
@@ -1632,13 +2565,13 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(getApplication()).toString() else ""
         }.getOrDefault("")
         if (text.isEmpty()) {
-            if (!silent) showToast("本机剪贴板为空")
+            if (!silent) showToast("本机剪贴板为空", "warn")
             return
         }
         val now = System.currentTimeMillis()
         if (silent && !echoFilter.shouldEmitLocalChange(text, now)) return
         PlayfastNative.sendClipboardText(h, text)
-        if (!silent) showToast("已推送本机剪贴板")
+        if (!silent) showToast("已推送本机剪贴板", "ok")
     }
 
     fun pullRemoteClipboard() {
@@ -1649,9 +2582,9 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             lastClipboardSerial = clip.serial
             echoFilter.noteRemoteWrite(clip.text, System.currentTimeMillis())
             runCatching { clipboardManager.setPrimaryClip(ClipData.newPlainText("Playfast", clip.text)) }
-            showToast("已拉取远端剪贴板")
+            showToast("已拉取远端剪贴板", "ok")
         } else {
-            showToast("暂无新的远端剪贴板文本")
+            showToast("远端剪贴板为空", "warn")
         }
     }
 
@@ -1703,12 +2636,14 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             deviceTarget = req.deviceTarget,
             displayTarget = req.displayTarget,
             maxStepsPerTask = req.maxStepsPerTask,
+            contextMaxTokens = req.contextMaxTokens,
             remoteEscStop = req.remoteEscStop,
             channels = req.channels,
             channelPlainKeys = req.channelPlainKeys,
             channelClearKeys = req.channelClearKeys,
             fastProviderId = req.fastProviderId,
             fastModel = req.fastModel,
+            fastReasoningEffort = req.fastReasoningEffort,
             slowMode = req.slowMode,
             slowProviderId = req.slowProviderId,
             slowModel = req.slowModel,
@@ -1741,7 +2676,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             _homeState.update {
                 it.copy(
                     agentSettings = saved,
-                    agentSaveNotice = "已保存到本机 Keystore，连接被控端后自动生效",
+                    agentSaveNotice = "已保存",
                     agentSaveNoticeOk = true,
                 )
             }
@@ -1805,14 +2740,20 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         _sessionState.update { it.copy(agentState = synchronized(agentLock) { agentReducer.state }) }
     }
 
-    fun showSessionToast(text: String) = showToast(text)
+    fun showSessionToast(text: String, kind: String = "info") = showToast(text, kind)
 
     fun sendAgentText(text: String) {
         val h = sessionHandle
         if (h == 0L) return
         val fx = synchronized(agentLock) { agentReducer.sendText(text, System.currentTimeMillis()) }
         applyAgentEffects(h, fx)
-        _sessionState.update { it.copy(agentState = synchronized(agentLock) { agentReducer.state }) }
+        val trimmed = text.trim()
+        _sessionState.update {
+            it.copy(
+                agentState = synchronized(agentLock) { agentReducer.state },
+                lastUserUtterance = if (trimmed.isNotEmpty()) trimmed else it.lastUserUtterance,
+            )
+        }
     }
 
     fun setAgentGoal(text: String, startNow: Boolean = true) {
@@ -1867,7 +2808,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             agentReducer.clearReply()
             agentReducer.state
         }
-        _sessionState.update { it.copy(agentState = snap) }
+        _sessionState.update { it.copy(agentState = snap, lastUserUtterance = "") }
     }
 
     fun clearAgentInk() {
@@ -2051,8 +2992,8 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun showToast(text: String) {
-        _sessionState.update { it.copy(statusToast = text) }
+    private fun showToast(text: String, kind: String = "ok") {
+        _sessionState.update { it.copy(statusToast = text, statusToastKind = kind) }
         viewModelScope.launch {
             delay(2000)
             _sessionState.update { s -> if (s.statusToast == text) s.copy(statusToast = "") else s }
@@ -2061,6 +3002,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         appUpdateCancelFlag?.set(true)
+        stopAccountDeviceWatchLoop()
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
         cancelUnlockTimeoutWatchdog()
         val (jobToJoin, handleToDestroy) = detachSessionLocked()

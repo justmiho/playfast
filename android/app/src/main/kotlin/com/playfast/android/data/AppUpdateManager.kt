@@ -50,10 +50,10 @@ sealed interface ManifestCheckResult {
  */
 object AppUpdateLogic {
     val SOURCE_PRESETS: List<UpdateSourcePreset> = listOf(
-        UpdateSourcePreset("github", "GitHub 官方源", "github.com/justmiho/playfast"),
-        UpdateSourcePreset("ghfast", "国内镜像 (ghfast)", "ghfast.top 加速节点"),
-        UpdateSourcePreset("ghproxy", "国内镜像 (gh-proxy)", "gh-proxy.com 加速节点"),
-        UpdateSourcePreset("custom", "自定义源", "自建静态服或内网镜像地址"),
+        UpdateSourcePreset("github", "GitHub", "github.com/justmiho/playfast"),
+        UpdateSourcePreset("ghfast", "ghfast 镜像", "ghfast.top"),
+        UpdateSourcePreset("ghproxy", "gh-proxy 镜像", "gh-proxy.com"),
+        UpdateSourcePreset("custom", "自定义", "https://mirror.example.com"),
     )
 
     fun normalizeBaseUrl(raw: String): String =

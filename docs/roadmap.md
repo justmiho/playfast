@@ -149,7 +149,7 @@ M1 的主链路：DXGI 采集 → GPU 上 BGRA→NV12 → Intel VPL 硬编 → D
 ### 用户手测过的（2026-11-27 / 2026-12-03 / 2026-12-04）
 
 - **真实两台 Windows 机器统一单 exe + 远程键鼠控制（2026-12-03 / 2026-12-04）**：用户在两台真实局域网 Windows 机器上实测统一单入口 `playfast.exe` 与 Windows `SendInput` 远程鼠标、键盘控制，确认控制无问题。
-- **真实两台 Windows 机器局域网加密串流（2026-12-03）**：使用 `dev-release` 便携包在两台真实局域网 Windows 机器（`192.168.10.248` ↔ `192.168.10.184`）完成首次 QUIC+SPAKE2+AES-256-GCM 端到端硬件编解码串流，画面清晰度和端到端延迟均表现良好；同时踩实了“被控端若处在公用网络配置，`New-NetFirewallRule -Profile Private` 无法放行 UDP 36880”的实际坑，已修正双机指南中的防火墙配置。
+- **真实两台 Windows 机器局域网加密串流（2026-12-03）**：使用 `dev-release` 便携包在两台真实局域网 Windows 机器（`192.168.1.10` ↔ `192.168.1.20`）完成首次 QUIC+SPAKE2+AES-256-GCM 端到端硬件编解码串流，画面清晰度和端到端延迟均表现良好；同时踩实了“被控端若处在公用网络配置，`New-NetFirewallRule -Profile Private` 无法放行 UDP 36880”的实际坑，已修正双机指南中的防火墙配置。
 - **拍照量端到端延迟**：ticker 和会话窗口同框拍了 9 张，两边毫秒数的差是 0、13、0、0、0、0、0、0、0。ticker 每 16.7 ms（60 Hz）才换一次数字，所以这个办法的分辨率只有一帧：结论是"绝大多数时候两边显示的是同一帧"，量不出更细的数。要更细得换量法（比如高速摄像，或者让 ticker 画一条能读出亚帧位置的刻度）。
 - Ctrl+Alt+Enter 切全屏再切回来：正常。
 - Ctrl+Alt+G 切键盘抓取：之前未接注入时无可见变化，现接入 `SendInput` 后需在双机实测中复测（Alt+Tab、Win 键等系统热键透传）。
@@ -177,7 +177,7 @@ M1 的主链路：DXGI 采集 → GPU 上 BGRA→NV12 → Intel VPL 硬编 → D
 $vs = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
 Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
-Set-Location C:\lzy\playfast
+Set-Location C:\workspace\playfast
 cmake --preset dev
 cmake --build --preset dev
 ctest --preset dev
@@ -202,7 +202,7 @@ ctest --preset dev
 
 #### Android 正式签名与红线门禁（`packaging/android/release_android.ps1`）
 
-- **私有签名库**：Android 正式签名 Keystore（`RSA 4096-bit` PKCS12，`alias=playfast`）保存在独立私有仓库 `MrCKR/playfast-signing`，本地克隆至仓库根 `.signing/`（已加入主库 `.gitignore`，严禁入主库）。新机器克隆 `git clone https://github.com/MrCKR/playfast-signing.git .signing` 后，Gradle 自动加载 `../.signing/keystore.properties`；CI 亦支持 `PF_ANDROID_KEYSTORE_PATH / PASSWORD / KEY_ALIAS / KEY_PASSWORD` 环境变量。
+- **私有签名库**：Android 正式签名 Keystore（`RSA 4096-bit` PKCS12，`alias=playfast`）保存在独立私有仓库 `<your-account>/playfast-signing`，本地克隆至仓库根 `.signing/`（已加入主库 `.gitignore`，严禁入主库）。新机器克隆私有签名库到 `.signing` 后，Gradle 自动加载 `../.signing/keystore.properties`；CI 亦支持 `PF_ANDROID_KEYSTORE_PATH / PASSWORD / KEY_ALIAS / KEY_PASSWORD` 环境变量。
 - **版本号自动同步**：`-Version` 与可选 `-VersionCode` 会透传至 Gradle（`versionName` / `versionCode`）及 C++ `PF_VERSION_STRING`。
 - **双门禁审计**：每次打包强制运行 NDK `llvm-readelf --dynamic`（确认 `libplayfast_jni.so` 仅依赖 Android NDK 系统库，零 FFmpeg / SDL3 / Qt 依赖）以及 `apksigner verify --verbose --print-certs`；`-RequireReleaseSigning` 或 `-Publish` 模式下若仍为 Debug 签名将直接拦截。
 - **单文件清单与端内更新**：Android 正式产物在统一 `manifest.json` 中登记为 `packages["android-arm64"]`（`kind: "client-android"`、`signed_release: true`），供客户端「设置 → 关于」选源（GitHub / `ghfast` / `gh-proxy` / 自定义源）手动检查更新、SHA-256 校验下载并调起系统安装器。
@@ -278,7 +278,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 #!/bin/sh
 set -e
 ARCH=${1:-x86_64}
-SRC=/mnt/c/lzy/playfast
+SRC=/mnt/c/workspace/playfast
 BUILD=/tmp/pf-server-$ARCH
 NAME=playfast-server-linux-$ARCH
 DIST=$SRC/build/dist
@@ -446,7 +446,7 @@ pwsh .\tests\launcher.ps1        # 三个脚本均支持 -BuildDir build\dev-rel
 - **`playfast-session.exe` 丢过一次**。2026-11-26 发现 `build\dev\bin\playfast-session.exe` 不见了，同名的 `.pdb` 还在，重新构建后恢复。原因没有查清：
   - 会话记录里没有任何命令删过它。
   - Windows Defender 没有检出记录，但它在这台机器上不是生效的杀毒软件。生效的是"联想杀毒（火绒引擎）"，它的隔离记录没有查。
-  - 如果再丢，先去联想电脑管家的隔离区找，并考虑把 `C:\lzy\playfast\build` 加进信任目录。远程桌面软件要抓屏、注入键鼠，以后被杀毒软件误报的可能性会更大。
+  - 如果再丢，先去杀毒软件的隔离区找，并考虑把 `C:\workspace\playfast\build` 加进信任目录。远程桌面软件要抓屏、注入键鼠，以后被杀毒软件误报的可能性会更大。
 - **单屏连接本机的帧率**：旧版回环实测 133–143 fps，2026-12-09 经 `--id` 连本机时也出现 147.6 fps。现在会话认证后根据对端证书指纹匹配本机 host 标识，命中时把会话窗口排除在屏幕采集之外；被控端按编码器的 60 fps 节拍采集，静止桌面无需补足 60 帧。比较延迟时仍应核对实际帧率。
 - **性能数字会随机器状态漂移**（见 §1"编码耗时"）。比较两种做法时要轮流跑、多轮取中位数。
 - **Windows `SendInput` 受 UIPI（用户界面特权隔离）约束**：普通用户模式下无法向以管理员权限运行的窗口或 UAC 安全桌面注入键鼠；安装并启动 `playfast service`（`NT AUTHORITY\SYSTEM` 服务，开启安全桌面跟随）即可解除该限制（代码已收尾，待管理员权限真机实测）。
@@ -492,7 +492,7 @@ TLS 后端已定：OpenSSL 3.6.0（2026-11-27，design.md §6.5）。
    - **修了一个从 M1 就有的 bug：连上之后的第一个关键帧是一张黑图。** DXGI 的 duplication 刚建好时马上去取，先拿到的是一个 `LastPresentTime = 0`、`AccumulatedFrames = 0` 的帧，图像是空的；真正的桌面在紧跟着的下一帧里（实测，每次都是这样）。以前的代码把那个空帧当成"第一帧一定是完整桌面"收下了。有 ticker 在动时下一帧马上盖掉它，所以一直没发现；屏幕静止时对面会一直看着黑图。现在跳过空帧，`loopback_smoke` 也加了"第一帧不能是一张纯色"的检查（改之前这个检查 3 次里失败 3 次，第一帧的亮度范围是 16..16）。
    - **屏幕静止时也能拿到画面**：新的控制端连上来、或者对面要关键帧而屏幕没动时，被控端会重建 duplication 来拿一张当前的完整画面（`DxgiCapture::restart`）。
    - 实测（开发机，`tests/two_process.ps1`，被控端是单独的 `playfast-host` 进程，各跑一次）：
-     - 被控端听 `0.0.0.0`、控制端经本机的局域网地址（192.168.10.248）连：8 秒 465 帧，0 丢帧，往返 0.2 ms，"编码完 → 收到"中位数 0.18 ms。这仍然是同一台机器，包没有真的上网线。
+     - 被控端听 `0.0.0.0`、控制端经本机的局域网地址（192.168.1.10）连：8 秒 465 帧，0 丢帧，往返 0.2 ms，"编码完 → 收到"中位数 0.18 ms。这仍然是同一台机器，包没有真的上网线。
      - 控制端先起、被控端 2 秒后才起：能连上。
      - 对面没人：5 秒后报 `cannot reach the remote host`，退出码 1。
      - 会话中途被控端退出、1 秒后重新起来：控制端打印 `the host started a new stream; resynchronizing`，画面恢复，测试通过。
@@ -823,7 +823,7 @@ HEVC 4:4:4 的 D3D11VA 解码没查（它用的是厂商自定义的 profile GUI
 
 ### vcpkg
 
-- 位置 `C:\lzy\vcpkg`，checkout 在 `9c147d5304087fe85104b776b019c45745fa9c11`（2025-11-05），和工程 `vcpkg.json` 的 `builtin-baseline` 一致。
+- 位置 `C:\vcpkg`，checkout 在 `9c147d5304087fe85104b776b019c45745fa9c11`（2025-11-05），和工程 `vcpkg.json` 的 `builtin-baseline` 一致。
 - 这份 vcpkg 的 classic 模式下还装着别的包（boost、openssl、python3 等），说明别的工程也在用它。**不要随手 `git pull` 或改它的 checkout。**
 - 进了 MSVC 环境后 `VCPKG_ROOT` 会被设成 VS 自带的那份（`...\BuildTools\VC\vcpkg`）；`dev` preset 里直接写了工具链文件的路径，不受它影响。
 

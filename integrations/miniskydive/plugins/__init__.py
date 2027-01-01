@@ -267,7 +267,8 @@ class PluginManager:
                 pass
 
     def apply_config(self, bridge: Any, pf_cfg: dict[str, Any]) -> None:
-        for plugin in self.active_plugins():
+        ordered = sorted(self.active_plugins(), key=lambda p: 0 if p.name == "dual_brain" else 1)
+        for plugin in ordered:
             try:
                 plugin.on_apply_config(bridge, pf_cfg)
             except Exception as exc:

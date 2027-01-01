@@ -32,6 +32,7 @@ import contextvars
 from dataclasses import dataclass, field
 import inspect
 import io
+import re
 import time
 import weakref
 from typing import Any
@@ -336,12 +337,30 @@ class _RuntimeGuardState:
     pending_all_ok: bool = True
 
     no_effect_streak: int = 0
+    local_dead_click_streak: int = 0
     no_effect_cmds: list[str] = field(default_factory=list)
+    last_step_had_effect: bool = False
+    last_step_os_changed: bool = False
+    last_step_local_ratio: float = 0.0
+    last_step_global_ratio: float = 0.0
+    last_step_was_dynamic: bool = False
     task_stumbled: bool = False
     forced_reflect_reason: str = ""
     forced_reflect_notes: list[str] = field(default_factory=list)
     pending_fast_feedback: str = ""
     last_reflect_diff_note: str = ""
+
+
+def _extract_1step_loop_sig(loop_note: str) -> str:
+    for pat in (
+        r"entered a 1-step repeating loop \((.+)\)\.\s*Abandon\b",
+        r"entered a 1-step repeating loop \((.+)\)\.",
+        r"entered a 1-step repeating loop \(([^)]+)\)",
+    ):
+        m = re.search(pat, loop_note, re.DOTALL)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return "repeated action"
 
 
 _RUNTIME_STATES: "weakref.WeakKeyDictionary[Any, _RuntimeGuardState]" = weakref.WeakKeyDictionary()
@@ -430,7 +449,13 @@ class ActionGuardPlugin(BridgePlugin):
             st.max_no_effect_streak = max(2, max_streak)
             st.adaptive_settle_enabled = adaptive_on
             st.no_effect_streak = 0
+            st.local_dead_click_streak = 0
             st.no_effect_cmds.clear()
+            st.last_step_had_effect = False
+            st.last_step_os_changed = False
+            st.last_step_local_ratio = 0.0
+            st.last_step_global_ratio = 0.0
+            st.last_step_was_dynamic = False
             st.task_stumbled = False
             st.forced_reflect_reason = ""
             st.forced_reflect_notes.clear()
@@ -703,20 +728,80 @@ class ActionGuardPlugin(BridgePlugin):
             if label.startswith("after_step_"):
                 eligible = _is_strike_eligible_step(cmds, held_inputs_active=held_now)
                 os_changed = post_snap.state_signature() != pre_snap.state_signature()
+                st.last_step_os_changed = os_changed
+                st.last_step_local_ratio = float(diff_rep.local_ratio) if diff_rep.valid else 0.0
+                st.last_step_global_ratio = float(diff_rep.global_ratio) if diff_rep.valid else 0.0
+                st.last_step_was_dynamic = bool(was_dynamic)
 
                 if had_effect:
-                    st.no_effect_streak = 0
-                    st.no_effect_cmds.clear()
-                    st.pending_fast_feedback = ""
-                    if diff_rep.valid and (diff_rep.global_ratio >= 0.0035 or diff_rep.local_ratio >= 0.018):
-                        pct = round(max(diff_rep.global_ratio, diff_rep.local_ratio * 0.25) * 100.0, 1)
+                    is_pure_point_click = (
+                        eligible
+                        and all_ok
+                        and bool(cmds)
+                        and all(str(getattr(c, "verb", "") or "").lower() in ("click", "right_click", "double_click", "long_press") for c in cmds)
+                        and bool(impact_pts)
+                    )
+                    distant_only_diff = (
+                        is_pure_point_click
+                        and not os_changed
+                        and diff_rep.valid
+                        and diff_rep.local_ratio < 0.018
+                    )
+                    if distant_only_diff:
+                        st.last_step_had_effect = False
+                        st.no_effect_streak = 0
+                        st.local_dead_click_streak += 1
+                        cmd_desc = " + ".join(str(getattr(c, "raw", getattr(c, "verb", ""))) for c in cmds)[:80]
+                        st.no_effect_cmds.append(cmd_desc)
+                        pct = round(diff_rep.global_ratio * 100.0, 1)
                         reg = diff_rep.region_label()
                         st.last_reflect_diff_note = (
-                            f"[Screen Diff] Last step changed ~{pct}% of screen (active region: {reg})."
+                            f"[Screen Diff] Global screen changed ~{pct}% (active region: {reg}), "
+                            "but ~0.0% changed near clicked target (background animation/video likely; "
+                            "target itself did not respond)."
                         )
-                    elif os_changed:
-                        st.last_reflect_diff_note = "[Screen Diff] OS window/focus state updated with minimal pixel change."
+                        if st.local_dead_click_streak >= st.max_no_effect_streak:
+                            st.task_stumbled = True
+                            backend.release_held_inputs(executor)
+                            recent_seq = " -> ".join(st.no_effect_cmds[-st.max_no_effect_streak :])
+                            st.forced_reflect_notes.append(f"3-strike local dead-click: {recent_seq}")
+                            if len(st.forced_reflect_notes) > 4:
+                                del st.forced_reflect_notes[:-4]
+                            st.forced_reflect_reason = (
+                                f"[3-Strike No-Effect Guard] Fast executor executed {st.local_dead_click_streak} "
+                                f"consecutive clicks with ~0% change near the target and 0 OS focus/window change "
+                                f"({recent_seq}), despite distant background animation. Stop clicking the same spot: "
+                                "check target coordinates, `double_click`, `focus_window`, modal blockers, or `zoom`."
+                            )
+                            st.pending_fast_feedback = ""
+                            st.local_dead_click_streak = 0
+                            st.no_effect_cmds.clear()
+                            if st.orig_burst_cap is None:
+                                st.orig_burst_cap = int(self_rt.cfg.agent.fast_burst_max_steps)
+                            self_rt.cfg.agent.fast_burst_max_steps = 1
+                            st.burst_override_active = True
+                        else:
+                            st.pending_fast_feedback = (
+                                f"[Action Feedback] Last click (`{cmd_desc}`) produced ~0% local change near target "
+                                f"and 0 OS focus change (local dead-click streak: {st.local_dead_click_streak}/{st.max_no_effect_streak}; "
+                                "distant screen diff may be video/animation). Verify target coordinates or try `double_click` / `zoom`."
+                            )
+                    else:
+                        st.last_step_had_effect = True
+                        st.no_effect_streak = 0
+                        st.local_dead_click_streak = 0
+                        st.no_effect_cmds.clear()
+                        st.pending_fast_feedback = ""
+                        if diff_rep.valid and (diff_rep.global_ratio >= 0.0035 or diff_rep.local_ratio >= 0.018):
+                            pct = round(max(diff_rep.global_ratio, diff_rep.local_ratio * 0.25) * 100.0, 1)
+                            reg = diff_rep.region_label()
+                            st.last_reflect_diff_note = (
+                                f"[Screen Diff] Last step changed ~{pct}% of screen (active region: {reg})."
+                            )
+                        elif os_changed:
+                            st.last_reflect_diff_note = "[Screen Diff] OS window/focus state updated with minimal pixel change."
                 elif eligible and all_ok:
+                    st.last_step_had_effect = False
                     st.no_effect_streak += 1
                     cmd_desc = " + ".join(str(getattr(c, "raw", getattr(c, "verb", ""))) for c in cmds)[:80]
                     st.no_effect_cmds.append(cmd_desc)
@@ -753,6 +838,8 @@ class ActionGuardPlugin(BridgePlugin):
                             f"(no-effect streak: {st.no_effect_streak}/{st.max_no_effect_streak}). "
                             "Verify target coordinates/focus, modal blockers, or whether `double_click` / `zoom` is needed."
                         )
+                else:
+                    st.last_step_had_effect = False
 
             return post_fr, is_fresh
 
@@ -762,7 +849,7 @@ class ActionGuardPlugin(BridgePlugin):
         orig_reflect_eval = reflector_mod.PostActionReflector.evaluate
 
         async def _patched_reflect_evaluate(self_ref: Any, *r_args: Any, **r_kwargs: Any) -> Any:
-            rt = _REFLECTOR_TO_RUNTIME.get(self_ref)
+            rt = _REFLECTOR_TO_RUNTIME.get(self_ref) or _ACTIVE_RUNTIME_VAR.get()
             st = _RUNTIME_STATES.get(rt) if rt is not None else None
             if st is not None and rt is not None:
                 if st.burst_override_active and st.orig_burst_cap is not None:
@@ -776,6 +863,32 @@ class ActionGuardPlugin(BridgePlugin):
                         else st.forced_reflect_reason
                     )
                     st.forced_reflect_reason = ""
+                elif st.no_effect_streak == 0 and st.last_step_had_effect:
+                    existing_loop = str(r_kwargs.get("loop_note") or "").strip()
+                    if "entered a 1-step repeating loop" in existing_loop:
+                        repeated_sig = _extract_1step_loop_sig(existing_loop)
+                        sig_verbs = [
+                            seg.strip().split(":", 1)[0].split(None, 1)[0].lower()
+                            for seg in repeated_sig.split("|")
+                            if seg.strip()
+                        ]
+                        has_click_verb = any(
+                            v in ("click", "right_click", "double_click", "long_press") for v in sig_verbs
+                        )
+                        ambient_dead_click = (
+                            has_click_verb
+                            and not st.last_step_os_changed
+                            and st.last_step_local_ratio < 0.03
+                            and (st.last_step_was_dynamic or st.last_step_global_ratio >= 0.0035)
+                        )
+                        if not ambient_dead_click:
+                            r_kwargs["loop_note"] = (
+                                f"Fast executor repeated `{repeated_sig}` across consecutive steps and screen pixels/OS state changed after the latest step "
+                                "(note: background video or idle animations can also cause pixel diffs). "
+                                "Inspect the target control/counter in the latest screenshot: if this repeated action is genuinely advancing toward the goal "
+                                "(e.g. scrolling, paging, stepping a counter, or repeated hotkey presses), instruct the fast executor to continue; "
+                                "if the target control itself did not advance, switch strategies immediately."
+                            )
                 if st.last_reflect_diff_note:
                     existing_warn = str(r_kwargs.get("frame_warning") or "").strip()
                     r_kwargs["frame_warning"] = (

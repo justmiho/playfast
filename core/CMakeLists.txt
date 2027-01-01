@@ -9,6 +9,20 @@
 
 find_package(OpenSSL REQUIRED)
 
+# 纯标准库 JSON DOM（零外部依赖，同时供 playfast-server、wan_proto 与 client_common 共用，杜绝符号重复）。
+add_library(playfast_json_lite STATIC
+    src/client/json_lite.cpp
+    src/client/json_lite.h
+)
+add_library(playfast::json_lite ALIAS playfast_json_lite)
+target_include_directories(playfast_json_lite PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+set_target_properties(playfast_json_lite PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+
 # 纯跨平台 WAN 信令 / 打洞 / 4 字节中继协议库（仅依赖 OpenSSL::Crypto，供 playfast_core 与独立 playfast-server 共用）。
 add_library(playfast_wan_proto STATIC
     src/net/wan_protocol.cpp
@@ -17,7 +31,7 @@ add_library(playfast_wan_proto STATIC
 add_library(playfast::wan_proto ALIAS playfast_wan_proto)
 target_include_directories(playfast_wan_proto PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(playfast_wan_proto PUBLIC PF_DEFAULT_SERVER_PORT=${PF_DEFAULT_SERVER_PORT})
-target_link_libraries(playfast_wan_proto PUBLIC OpenSSL::Crypto)
+target_link_libraries(playfast_wan_proto PUBLIC OpenSSL::Crypto playfast::json_lite)
 
 if(PLAYFAST_SERVER_ONLY)
     return()
@@ -48,8 +62,7 @@ add_library(playfast_client_common STATIC
     include/playfast/server_key.h
     src/client/agent_client_core.cpp
     src/client/device_history_core.cpp
-    src/client/json_lite.cpp
-    src/client/json_lite.h
+    src/client/server_auth_core.cpp
     src/client/session_error_core.cpp
     src/client/sha256.cpp
     src/client/sha256.h
@@ -59,7 +72,28 @@ add_library(playfast_client_common STATIC
 )
 add_library(playfast::client_common ALIAS playfast_client_common)
 target_include_directories(playfast_client_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(playfast_client_common PUBLIC playfast::json_lite)
 set_target_properties(playfast_client_common PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+
+# 1.6) 跨平台 TLS 1.3 + SPKI 指纹钉扎 / 裸 IP TOFU HTTPS 客户端（供桌面 UI、Windows 服务、Android JNI 与服务端测试共用）。
+add_library(playfast_https_client STATIC
+    src/net/server_account_client.cpp
+    src/net/server_account_client.h
+    src/net/server_https_client.cpp
+    src/net/server_https_client.h
+)
+add_library(playfast::https_client ALIAS playfast_https_client)
+target_include_directories(playfast_https_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(playfast_https_client PUBLIC playfast::wan_proto playfast::client_common OpenSSL::SSL OpenSSL::Crypto)
+if(WIN32)
+    target_link_libraries(playfast_https_client PRIVATE ws2_32 crypt32)
+endif()
+set_target_properties(playfast_https_client PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
@@ -236,6 +270,8 @@ if(WIN32)
         src/win/display_mode.h
         src/win/dxgi_capture.cpp
         src/win/dxgi_capture.h
+        src/win/file_transfer_win.cpp
+        src/win/file_transfer_win.h
         src/win/hw_encoder.cpp
         src/win/hw_encoder.h
         src/win/input_injector.cpp
@@ -244,6 +280,8 @@ if(WIN32)
         src/win/local_input_monitor.h
         src/win/nvenc_encoder.cpp
         src/win/nvenc_encoder.h
+        src/win/privacy_screen.cpp
+        src/win/privacy_screen.h
         src/win/stream_host.cpp
         src/win/video_converter.cpp
         src/win/video_converter.h
@@ -258,7 +296,7 @@ if(WIN32)
     target_include_directories(playfast_host_core SYSTEM PRIVATE ${FFNVCODEC_INCLUDE_DIR} ${AMF_INCLUDE_DIR})
     # ole32：WASAPI Loopback COM 接口（CoInitializeEx / CoCreateInstance / CoTaskMemFree）；
     # user32 + advapi32 + wtsapi32：桌面切换、锁屏状态检测（WTSSessionInfoEx）、UIPI 检测与输入注入。
-    target_link_libraries(playfast_host_core PRIVATE VPL::dispatcher d3d11 dxgi ole32 user32 advapi32 wtsapi32)
+    target_link_libraries(playfast_host_core PRIVATE VPL::dispatcher d3d11 dxgi ole32 user32 gdi32 shell32 windowscodecs uuid advapi32 wtsapi32)
 
     target_sources(playfast_session_core PRIVATE
         src/win/amf_decoder.cpp

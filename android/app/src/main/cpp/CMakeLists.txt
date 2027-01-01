@@ -71,6 +71,7 @@ target_link_options(playfast_jni PRIVATE
 
 target_link_libraries(playfast_jni PRIVATE
     playfast::session_core
+    playfast::https_client
     playfast::client_common
     playfast::builtin_server
     playfast::agent

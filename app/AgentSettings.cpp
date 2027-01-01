@@ -108,6 +108,7 @@ pf::client::AgentSettingsData AgentSettings::toClientData() const
     data.channels = channels;
     data.fast_provider_id = fastProviderId.toStdString();
     data.fast_model = fastModel.toStdString();
+    data.fast_reasoning_effort = fastReasoningEffort.toStdString();
     data.slow_mode = slowMode.toStdString();
     data.slow_provider_id = slowProviderId.toStdString();
     data.slow_model = slowModel.toStdString();
@@ -125,6 +126,7 @@ pf::client::AgentSettingsData AgentSettings::toClientData() const
     data.route_replies_to_captions = routeRepliesToCaptions;
     data.tts_enabled = ttsEnabled;
     data.max_steps_per_task = maxStepsPerTask;
+    data.context_max_tokens = contextMaxTokens;
     data.click_hover_ms = clickHoverMs;
     data.click_hold_ms = clickHoldMs;
     data.remote_esc_stop = remoteEscStop;
@@ -139,11 +141,14 @@ void AgentSettings::applyClientData(const pf::client::AgentSettingsData &data)
     channels = data.channels;
     fastProviderId = QString::fromStdString(data.fast_provider_id);
     fastModel = QString::fromStdString(data.fast_model);
+    fastReasoningEffort = QString::fromStdString(data.fast_reasoning_effort);
     slowMode = QString::fromStdString(data.slow_mode);
     slowProviderId = QString::fromStdString(data.slow_provider_id);
     slowModel = QString::fromStdString(data.slow_model);
     slowReasoningEffort = QString::fromStdString(data.slow_reasoning_effort);
     playbookEnabled = data.playbook_enabled;
+    maxStepsPerTask = std::clamp(data.max_steps_per_task, pf::client::kMinMaxStepsPerTask, pf::client::kMaxMaxStepsPerTask);
+    contextMaxTokens = pf::client::clamp_context_max_tokens(data.context_max_tokens);
 }
 
 void AgentSettings::normalizeAndSync()
@@ -181,7 +186,8 @@ QVariantList AgentSettings::channelsForUi() const
 
 QString AgentSettings::upsertChannel(const QString &id, const QString &name, const QString &chDialect,
                                      const QString &baseUrl, const QStringList &modelsList,
-                                     const QString &plainApiKey, bool clearKey, bool enabled)
+                                     const QString &plainApiKey, bool clearKey, bool enabled,
+                                     const QString &thinkingFormat)
 {
     std::string targetId = id.trimmed().isEmpty()
                                ? ("ch_" + std::to_string(channels.size() + 1))
@@ -227,6 +233,11 @@ QString AgentSettings::upsertChannel(const QString &id, const QString &name, con
     pf::client::AgentProviderChannel updated;
     updated.id = targetId;
     updated.dialect = pf::client::normalize_dialect(chDialect.toStdString());
+    if (thinkingFormat.trimmed().isEmpty() && found != nullptr) {
+        updated.thinking_format = pf::client::normalize_thinking_format(found->thinking_format);
+    } else {
+        updated.thinking_format = pf::client::normalize_thinking_format(thinkingFormat.toStdString());
+    }
     updated.name = name.trimmed().toStdString();
     if (updated.name.empty()) {
         updated.name = pf::client::default_channel_name_for_dialect(updated.dialect);
@@ -305,6 +316,8 @@ void AgentSettings::load(QSettings &settings, bool localMode)
     channels = pf::client::agent_channels_from_json(channelsJson.toStdString());
     fastProviderId = settings.value(QStringLiteral("fastProviderId")).toString().trimmed();
     fastModel = cleanAsciiField(settings.value(QStringLiteral("fastModel")).toString());
+    fastReasoningEffort = QString::fromStdString(pf::client::normalize_fast_reasoning_effort(
+        settings.value(QStringLiteral("fastReasoningEffort"), QStringLiteral("disabled")).toString().toStdString()));
     slowMode = QString::fromStdString(
         pf::client::normalize_slow_mode(settings.value(QStringLiteral("slowMode"), QStringLiteral("follow_fast")).toString().toStdString()));
     slowProviderId = settings.value(QStringLiteral("slowProviderId")).toString().trimmed();
@@ -339,6 +352,8 @@ void AgentSettings::load(QSettings &settings, bool localMode)
 
     maxStepsPerTask = std::clamp(settings.value(QStringLiteral("maxStepsPerTask"), 160).toInt(),
                                  pf::client::kMinMaxStepsPerTask, pf::client::kMaxMaxStepsPerTask);
+    contextMaxTokens = pf::client::clamp_context_max_tokens(
+        settings.value(QStringLiteral("contextMaxTokens"), pf::client::kDefaultContextMaxTokens).toInt());
     clickHoverMs = std::clamp(settings.value(QStringLiteral("clickHoverMs"), 30).toInt(),
                               pf::client::kMinClickMs, pf::client::kMaxClickMs);
     clickHoldMs = std::clamp(settings.value(QStringLiteral("clickHoldMs"), 45).toInt(),
@@ -362,6 +377,7 @@ void AgentSettings::save(QSettings &settings, bool localMode) const
                       QString::fromStdString(pf::client::agent_channels_to_json(channels, false)));
     settings.setValue(QStringLiteral("fastProviderId"), fastProviderId);
     settings.setValue(QStringLiteral("fastModel"), fastModel);
+    settings.setValue(QStringLiteral("fastReasoningEffort"), fastReasoningEffort);
     settings.setValue(QStringLiteral("slowMode"), slowMode);
     settings.setValue(QStringLiteral("slowProviderId"), slowProviderId);
     settings.setValue(QStringLiteral("slowModel"), slowModel);
@@ -386,6 +402,8 @@ void AgentSettings::save(QSettings &settings, bool localMode) const
     settings.setValue(QStringLiteral("ttsEnabled"), ttsEnabled);
     settings.setValue(QStringLiteral("maxStepsPerTask"),
                       std::clamp(maxStepsPerTask, pf::client::kMinMaxStepsPerTask, pf::client::kMaxMaxStepsPerTask));
+    settings.setValue(QStringLiteral("contextMaxTokens"),
+                      pf::client::clamp_context_max_tokens(contextMaxTokens));
     settings.setValue(QStringLiteral("clickHoverMs"),
                       std::clamp(clickHoverMs, pf::client::kMinClickMs, pf::client::kMaxClickMs));
     settings.setValue(QStringLiteral("clickHoldMs"),

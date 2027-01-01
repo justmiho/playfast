@@ -53,6 +53,7 @@ public:
 
     bool as_bool(bool def = false) const { return type_ == Type::Bool ? bool_val_ : def; }
     int64_t as_int(int64_t def = 0) const;
+    int64_t as_int64(int64_t def = 0) const { return as_int(def); }
     double as_double(double def = 0.0) const;
     const std::string &as_string() const { return str_val_; }
     std::string as_string_or(std::string_view def) const
@@ -86,7 +87,40 @@ private:
     Object obj_val_;
 };
 
+using Array = Value::Array;
+
+struct Object : Value::Object {
+    using Value::Object::Object;
+
+    Value &operator[](std::string_view key)
+    {
+        for (auto &kv : *this) {
+            if (kv.first == key) {
+                return kv.second;
+            }
+        }
+        this->emplace_back(std::string(key), Value{});
+        return this->back().second;
+    }
+};
+
 std::optional<Value> parse(std::string_view input, size_t max_depth = 64);
+inline bool parse(std::string_view input, Value &out, std::string *out_error = nullptr)
+{
+    auto parsed = parse(input);
+    if (!parsed.has_value()) {
+        if (out_error != nullptr) {
+            *out_error = "invalid JSON payload";
+        }
+        return false;
+    }
+    out = std::move(*parsed);
+    return true;
+}
 std::string dump(const Value &value);
+inline std::string stringify(const Value &value, bool /*pretty*/ = false)
+{
+    return dump(value);
+}
 
 } // namespace pf::json

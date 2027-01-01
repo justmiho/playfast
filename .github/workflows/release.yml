@@ -1,0 +1,800 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发版版本号（留空则读取 CMakeLists.txt 中的版本号，例如 0.1.0）'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: '构建完成后直接发布到 GitHub Releases（不勾选则仅产出 Actions 构建包用于自检）'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: '发布为 GitHub Release 草稿（Draft）'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: '标记为预发布版本（Prerelease）'
+        required: false
+        default: false
+        type: boolean
+      skip_ai_packs:
+        description: '跳过 Windows AI Core 与离线语音大包（仅快速构建主程序、Android 与 Linux 服务端）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ===========================================================================
+  # 0. 解析并锁定全平台统一版本号与发布开关
+  # ===========================================================================
+  prepare:
+    name: Prepare Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      skip_ai_packs: ${{ steps.meta.outputs.skip_ai_packs }}
+    steps:
+      - name: Checkout CMakeLists.txt
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            CMakeLists.txt
+            vcpkg.json
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve version and release flags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_SKIP_AI: ${{ inputs.skip_ai_packs }}
+        run: |
+          set -euo pipefail
+
+          RAW_VER=""
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            RAW_VER="${INPUT_VERSION}"
+          elif [[ "${EVENT_NAME}" == "push" && "${REF_NAME}" == v* ]]; then
+            RAW_VER="${REF_NAME}"
+          else
+            RAW_VER="$(sed -nE 's/.*project\([[:space:]]*playfast[[:space:]]+VERSION[[:space:]]+([^[:space:])]+).*/\1/p' CMakeLists.txt | head -n 1)"
+          fi
+
+          VERSION="${RAW_VER#v}"
+          VERSION="${VERSION#V}"
+          VERSION="$(printf '%s' "${VERSION}" | tr -d '[:space:]')"
+
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::非法版本号格式: '${RAW_VER}'（期望如 0.1.0 或 0.2.0-rc.1）"
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+
+          SHOULD_PUBLISH="false"
+          if [[ "${EVENT_NAME}" == "push" && "${REF_NAME}" == v* ]]; then
+            SHOULD_PUBLISH="true"
+          elif [[ "${INPUT_PUBLISH}" == "true" ]]; then
+            SHOULD_PUBLISH="true"
+          fi
+
+          IS_DRAFT="false"
+          if [[ "${INPUT_DRAFT}" == "true" ]]; then
+            IS_DRAFT="true"
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${INPUT_PRERELEASE}" == "true" || "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          SKIP_AI="false"
+          if [[ "${INPUT_SKIP_AI}" == "true" ]]; then
+            SKIP_AI="true"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "should_publish=${SHOULD_PUBLISH}"
+            echo "is_draft=${IS_DRAFT}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "skip_ai_packs=${SKIP_AI}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "==> Resolved Version : ${VERSION} (${TAG})"
+          echo "==> Publish Release  : ${SHOULD_PUBLISH} (draft=${IS_DRAFT}, prerelease=${IS_PRERELEASE})"
+          echo "==> Skip AI Packs    : ${SKIP_AI}"
+
+  # ===========================================================================
+  # 1. Linux Server 双架构静态 musl 构建与原生/QEMU 冒烟验证（复用 build_linux_wsl.sh）
+  # ===========================================================================
+  linux-server:
+    name: Linux Server (x86_64 & aarch64 musl)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Build & smoke-test static musl servers in Alpine 3.21
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/dist-server"
+
+          docker run --rm \
+            -e VERSION="${VERSION}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            alpine:3.21 /bin/sh -euxc '
+              cat > /etc/apk/repositories <<EOF
+          https://dl-cdn.alpinelinux.org/alpine/v3.21/main
+          https://dl-cdn.alpinelinux.org/alpine/v3.21/community
+          EOF
+              apk update
+              apk add --no-cache \
+                alpine-keys build-base cmake samurai clang lld llvm19 \
+                linux-headers openssl-dev openssl-libs-static zlib-static \
+                file tar gzip curl ca-certificates qemu-aarch64
+
+              mkdir -p /opt/sysroot-aarch64/etc/apk
+              cp /etc/apk/repositories /opt/sysroot-aarch64/etc/apk/repositories
+              apk --root /opt/sysroot-aarch64 \
+                --keys-dir /usr/share/apk/keys/aarch64 \
+                --arch aarch64 --initdb --no-cache --no-scripts add \
+                musl-dev g++ linux-headers openssl-dev openssl-libs-static zlib-static
+
+              tr -d "\r" < /work/packaging/server/build_linux_wsl.sh \
+                | /bin/sh -s /work /work/dist-server "${VERSION}"
+
+              chown -R "${HOST_UID}:${HOST_GID}" /work/dist-server
+            '
+
+      - name: Upload Linux Server artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-server
+          path: dist-server/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ===========================================================================
+  # 2. Android 控制端（arm64-v8a）静态依赖构建、JUnit 单测、ELF 红线审计与签名审计
+  # ===========================================================================
+  android:
+    name: Android Client (arm64-v8a)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install Android NDK 27.3, CMake 3.31.6 & Build-Tools
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "${SDKMANAGER}" ]]; then
+            SDKMANAGER="$(find "${SDK_ROOT}" -name sdkmanager -type f | head -n 1)"
+          fi
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --install \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724" \
+            "cmake;3.31.6"
+
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.3.13750724" >> "${GITHUB_ENV}"
+
+      - name: Cache vcpkg arm64-android static dependencies
+        id: cache-android-deps
+        uses: actions/cache@v4
+        with:
+          path: build/android-deps/arm64-android
+          key: android-vcpkg-arm64-${{ hashFiles('android/vcpkg.json') }}
+
+      - name: Build vcpkg arm64-android static dependencies (OpenSSL / ngtcp2 / Opus)
+        if: steps.cache-android-deps.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config autoconf automake libtool
+
+          VCPKG_DIR="${VCPKG_INSTALLATION_ROOT:-${HOME}/vcpkg}"
+          if [[ ! -x "${VCPKG_DIR}/vcpkg" ]]; then
+            git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+
+          BASELINE="$(python3 -c 'import json; print(json.load(open("android/vcpkg.json"))["builtin-baseline"])')"
+          if ! git -C "${VCPKG_DIR}" cat-file -e "${BASELINE}^{commit}" 2>/dev/null; then
+            git -C "${VCPKG_DIR}" fetch --depth=1 origin "${BASELINE}" || git -C "${VCPKG_DIR}" fetch --unshallow || git -C "${VCPKG_DIR}" fetch origin
+          fi
+
+          export VCPKG_DISABLE_METRICS=1
+          "${VCPKG_DIR}/vcpkg" install \
+            --triplet arm64-android \
+            --x-manifest-root="${GITHUB_WORKSPACE}/android" \
+            --x-install-root="${GITHUB_WORKSPACE}/build/android-deps"
+
+          rm -rf "${GITHUB_WORKSPACE}/build/android-deps/vcpkg"
+
+      - name: Prepare Android release keystore
+        env:
+          SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
+          KEYSTORE_B64: ${{ secrets.PF_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PWD: ${{ secrets.PF_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PF_ANDROID_KEY_ALIAS }}
+          KEY_PWD: ${{ secrets.PF_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${KEYSTORE_B64}" && -n "${KEYSTORE_PWD}" && -n "${KEY_ALIAS}" && -n "${KEY_PWD}" ]]; then
+            KS_PATH="${RUNNER_TEMP}/playfast-release.keystore"
+            printf '%s' "${KEYSTORE_B64}" | tr -d '[:space:]' | base64 -d > "${KS_PATH}"
+            chmod 600 "${KS_PATH}"
+            echo "PF_ANDROID_KEYSTORE_PATH=${KS_PATH}" >> "${GITHUB_ENV}"
+            echo "==> Release keystore loaded from GitHub Secrets."
+          elif [[ "${SHOULD_PUBLISH}" == "true" ]]; then
+            echo "::error::正式发版要求配置 4 项 Android 签名 GitHub Secrets：PF_ANDROID_KEYSTORE_BASE64、PF_ANDROID_KEYSTORE_PASSWORD、PF_ANDROID_KEY_ALIAS、PF_ANDROID_KEY_PASSWORD。"
+            exit 1
+          else
+            echo "::warning::未配置 PF_ANDROID_KEYSTORE_* Secrets，本次仅执行 CI 构建与红线自检（使用 Debug 兜底签名，不可用于正式发布）。"
+          fi
+
+      - name: Run Gradle unit tests, assembleRelease & red-line audits
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
+          PF_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.PF_ANDROID_KEYSTORE_PASSWORD }}
+          PF_ANDROID_KEY_ALIAS: ${{ secrets.PF_ANDROID_KEY_ALIAS }}
+          PF_ANDROID_KEY_PASSWORD: ${{ secrets.PF_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          VERSION_CODE="$(python3 - "${VERSION}" <<'PY'
+          import re, sys
+          ver = sys.argv[1].split('+')[0].split('-')[0].strip()
+          if re.fullmatch(r'\d{8}', ver):
+              print(max(1, int(ver)))
+          else:
+              parts = [int(p) if p.isdigit() else 0 for p in ver.split('.')]
+              while len(parts) < 3:
+                  parts.append(0)
+              print(max(1, parts[0] * 10000 + parts[1] * 100 + parts[2]))
+          PY
+          )"
+
+          chmod +x android/gradlew
+          GRADLE_ARGS=(
+            "--no-daemon"
+            "-PPF_VERSION_NAME=${VERSION}"
+            "-PPF_VERSION_CODE=${VERSION_CODE}"
+          )
+          if [[ "${SHOULD_PUBLISH}" == "true" ]]; then
+            GRADLE_ARGS+=("-PPF_REQUIRE_RELEASE_SIGNING=true")
+          fi
+          GRADLE_ARGS+=("testDebugUnitTest" "assembleRelease")
+
+          (cd android && ./gradlew "${GRADLE_ARGS[@]}")
+
+          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "${RELEASE_APK}" ]]; then
+            echo "::error::未找到 Release APK: ${RELEASE_APK}"
+            exit 1
+          fi
+
+          # 5A) ELF NEEDED 动态库许可证红线审计（仅允许 Android NDK 系统库）
+          AUDIT_TMP="$(mktemp -d)"
+          unzip -q -j "${RELEASE_APK}" "lib/arm64-v8a/libplayfast_jni.so" -d "${AUDIT_TMP}"
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          NEEDED_LIBS="$("${READELF}" --dynamic "${AUDIT_TMP}/libplayfast_jni.so" | sed -nE 's/.*\(NEEDED\).*Shared library: \[([^]]+)\].*/\1/p')"
+          echo "==> libplayfast_jni.so NEEDED:"
+          echo "${NEEDED_LIBS}"
+
+          for lib in ${NEEDED_LIBS}; do
+            case "${lib}" in
+              libaaudio.so|libmediandk.so|libandroid.so|liblog.so|libc.so|libm.so|libdl.so) ;;
+              *)
+                echo "::error::红线审计失败：libplayfast_jni.so 引入了不允许的动态依赖 '${lib}'！"
+                rm -rf "${AUDIT_TMP}"
+                exit 1
+                ;;
+            esac
+          done
+          rm -rf "${AUDIT_TMP}"
+
+          # 5B) apksigner 签名证书审计
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          CERT_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${RELEASE_APK}")"
+          echo "${CERT_OUT}"
+
+          SIGNED_RELEASE="true"
+          if grep -q "CN=Android Debug" <<<"${CERT_OUT}"; then
+            SIGNED_RELEASE="false"
+          fi
+          if [[ "${SHOULD_PUBLISH}" == "true" && "${SIGNED_RELEASE}" != "true" ]]; then
+            echo "::error::安全拦截：Release APK 仍为 Android Debug 签名证书，禁止正式发布！"
+            exit 1
+          fi
+
+          mkdir -p dist-android
+          OUT_NAME="playfast-android-arm64-${VERSION}-release.apk"
+          cp "${RELEASE_APK}" "dist-android/${OUT_NAME}"
+
+          python3 - "${VERSION}" "${VERSION_CODE}" "${SIGNED_RELEASE}" "${OUT_NAME}" <<'PY'
+          import json, pathlib, sys
+          meta = {
+              "version": sys.argv[1],
+              "version_code": int(sys.argv[2]),
+              "signed_release": sys.argv[3] == "true",
+              "file": sys.argv[4],
+          }
+          pathlib.Path("dist-android/android-meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+          PY
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/playfast-release.keystore"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: dist-android/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ===========================================================================
+  # 3. Windows 客户端（便携包 + 原生 Direct2D 安装器 + AI Core + 离线语音包 + CTest）
+  # ===========================================================================
+  windows:
+    name: Windows Client & Installer (x64)
+    needs: prepare
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Qt 6.8.3 (win64_msvc2022_64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+          cache: true
+
+      - name: Restore cached vcpkg x64-windows dependencies
+        id: cache-win-vcpkg
+        uses: actions/cache/restore@v4
+        with:
+          path: build/pf-deps/x64-windows
+          key: win64-vcpkg-${{ hashFiles('vcpkg.json') }}
+
+      - name: Install vcpkg x64-windows dependencies
+        if: steps.cache-win-vcpkg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = (& $vswhere -latest -products * -property installationPath).Trim()
+          & "$vsPath\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+
+          $vcpkgDir = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe")) {
+              $env:VCPKG_INSTALLATION_ROOT
+          } else {
+              "C:\vcpkg"
+          }
+          if (-not (Test-Path "$vcpkgDir\vcpkg.exe")) {
+              git clone https://github.com/microsoft/vcpkg.git $vcpkgDir
+              & "$vcpkgDir\bootstrap-vcpkg.bat" -disableMetrics
+          }
+
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C $vcpkgDir cat-file -e "$baseline^{commit}" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+              git -C $vcpkgDir fetch --depth=1 origin $baseline
+              if ($LASTEXITCODE -ne 0) { git -C $vcpkgDir fetch --unshallow }
+          }
+
+          $env:VCPKG_DISABLE_METRICS = "1"
+          & "$vcpkgDir\vcpkg.exe" install --triplet x64-windows --x-install-root="$env:GITHUB_WORKSPACE\build\pf-deps"
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg x64-windows 构建失败（exit=$LASTEXITCODE）" }
+
+          Remove-Item -Recurse -Force "$env:GITHUB_WORKSPACE\build\pf-deps\vcpkg" -ErrorAction SilentlyContinue
+
+      - name: Save vcpkg x64-windows dependencies cache immediately
+        if: steps.cache-win-vcpkg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/pf-deps/x64-windows
+          key: ${{ steps.cache-win-vcpkg.outputs.cache-primary-key }}
+
+      - name: Build Windows targets & run headless CTest suite
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = (& $vswhere -latest -products * -property installationPath).Trim()
+          & "$vsPath\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+
+          $vcpkgDir = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path "$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake")) {
+              $env:VCPKG_INSTALLATION_ROOT
+          } else {
+              "C:\vcpkg"
+          }
+
+          $windeployqt = (Get-Command windeployqt.exe -ErrorAction Stop).Source
+          $qtBinDir = Split-Path -Parent $windeployqt
+          $qtPrefix = Split-Path -Parent $qtBinDir
+          Add-Content -Path $env:GITHUB_ENV -Value "PF_QT_BIN_DIR=$qtBinDir" -Encoding utf8
+
+          # 同步印刻 CMakeLists.txt 版本号，确保 playfast.exe --version 与目标发版版本严格一致
+          $cmakeText = Get-Content CMakeLists.txt -Raw -Encoding UTF8
+          $cmakeText = $cmakeText -replace 'project\(\s*playfast\s+VERSION\s+[^\s\)]+', "project(playfast VERSION $env:VERSION"
+          [System.IO.File]::WriteAllText((Join-Path $PWD "CMakeLists.txt"), $cmakeText, (New-Object System.Text.UTF8Encoding($false)))
+
+          cmake -S . -B build/release -G Ninja `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DVCPKG_MANIFEST_INSTALL=OFF `
+            "-DVCPKG_INSTALLED_DIR=$PWD/build/pf-deps" `
+            "-DCMAKE_TOOLCHAIN_FILE=$vcpkgDir/scripts/buildsystems/vcpkg.cmake" `
+            "-DCMAKE_PREFIX_PATH=$qtPrefix"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure 失败（exit=$LASTEXITCODE）" }
+
+          cmake --build build/release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build 失败（exit=$LASTEXITCODE）" }
+
+          $env:TEMP = (New-Item -ItemType Directory -Force "$PWD\build\release\temp").FullName
+          $env:TMP = $env:TEMP
+          $testRegex = '^(core_smoke|client_common_test|qml_metaobject_test|device_history_test|agent_settings_test|auto_update_test|media_packet_test|quic_control_test|media_crypto_test|wan_protocol_test|server_auth_admin_test|agent_session_test|agent_frame_test|home_page_test)$'
+          ctest --test-dir build/release -R $testRegex --output-on-failure --no-tests=error
+          if ($LASTEXITCODE -ne 0) { throw "Windows CTest 单测未通过（exit=$LASTEXITCODE）" }
+
+      - name: Set up Python 3.13 for AI Core & Voice Pack preparation
+        if: needs.prepare.outputs.skip_ai_packs != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Restore cached embedded Python 3.13 AI runtime & offline voice models
+        if: needs.prepare.outputs.skip_ai_packs != 'true'
+        id: cache-ai-runtime
+        uses: actions/cache/restore@v4
+        with:
+          path: build/ai-runtime
+          key: win64-ai-runtime-py313-${{ hashFiles('third_party/miniskydive/pyproject.toml') }}
+
+      - name: Prepare embedded Python 3.13 runtime & offline voice models
+        if: needs.prepare.outputs.skip_ai_packs != 'true' && steps.cache-ai-runtime.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $autoPyDir = Join-Path $PWD "build\ai-runtime\python"
+          $modelsDir = Join-Path $PWD "build\ai-runtime\models"
+          New-Item -ItemType Directory -Force -Path $autoPyDir, $modelsDir | Out-Null
+
+          $embedVer = "3.13.3"
+          $embedZip = Join-Path $PWD "build\ai-runtime\python-$embedVer-embed-amd64.zip"
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$embedVer/python-$embedVer-embed-amd64.zip" -OutFile $embedZip -UseBasicParsing
+          Expand-Archive -Path $embedZip -DestinationPath $autoPyDir -Force
+          Remove-Item $embedZip -Force -ErrorAction SilentlyContinue
+
+          $pthFile = Get-ChildItem $autoPyDir -Filter "python*._pth" | Select-Object -First 1
+          if ($pthFile) {
+              $pthText = (Get-Content $pthFile.FullName -Raw) -replace "#\s*import site", "import site"
+              Set-Content -Path $pthFile.FullName -Value $pthText -Encoding ASCII
+          }
+
+          $targetSite = Join-Path $autoPyDir "Lib\site-packages"
+          New-Item -ItemType Directory -Force -Path $targetSite | Out-Null
+
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade --target $targetSite ".\third_party\miniskydive" sherpa-onnx
+          if ($LASTEXITCODE -ne 0) { throw "安装 MiniSkydive / sherpa-onnx 到嵌入式 Python 失败" }
+
+          # 安装纯 ONNX 资源的 silero-vad（--no-deps 避免引入 torch）
+          python -m pip install --upgrade --no-deps --target $targetSite silero-vad
+          if ($LASTEXITCODE -ne 0) { throw "安装 silero-vad 模型包失败" }
+
+          $vadSrc = Get-ChildItem (Join-Path $targetSite "silero_vad") -Recurse -Filter "silero_vad*.onnx" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($vadSrc) {
+              Copy-Item $vadSrc.FullName (Join-Path $modelsDir "silero_vad.onnx") -Force
+          }
+
+          $svDir = Join-Path $modelsDir "sensevoice"
+          New-Item -ItemType Directory -Force -Path $svDir | Out-Null
+          $env:PYTHONPATH = "$targetSite;$PWD\third_party\miniskydive\src"
+          python -c "import pathlib; from skydive_agent.audio.asr import ensure_sensevoice_model; ensure_sensevoice_model(pathlib.Path(r'$svDir'))"
+          if ($LASTEXITCODE -ne 0) { throw "预下载 SenseVoice 离线语音模型失败" }
+
+      - name: Save embedded Python 3.13 AI runtime cache immediately
+        if: needs.prepare.outputs.skip_ai_packs != 'true' && steps.cache-ai-runtime.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/ai-runtime
+          key: ${{ steps.cache-ai-runtime.outputs.cache-primary-key }}
+
+      - name: Package Windows release artifacts
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SKIP_AI: ${{ needs.prepare.outputs.skip_ai_packs }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $PWD "dist-windows"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $params = @{
+              Version        = $env:VERSION
+              BuildDir       = (Join-Path $PWD "build\release")
+              QtBinDir       = $env:PF_QT_BIN_DIR
+              OutDir         = $outDir
+              CleanManifest  = $true
+          }
+          if ($env:SKIP_AI -eq "true") {
+              $params["SkipAiCore"] = $true
+              $params["SkipVoicePack"] = $true
+          } else {
+              $params["AiPythonDir"] = (Join-Path $PWD "build\ai-runtime\python")
+              $params["VoiceModelsDir"] = (Join-Path $PWD "build\ai-runtime\models")
+          }
+
+          & .\packaging\windows\release_windows.ps1 @params
+          if ($LASTEXITCODE -ne 0) { throw "release_windows.ps1 失败（exit=$LASTEXITCODE）" }
+
+          Remove-Item (Join-Path $outDir "manifest.json") -Force -ErrorAction SilentlyContinue
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist-windows/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ===========================================================================
+  # 4. 汇总全平台产物、生成统一 schema:1 manifest.json 并发布至 GitHub Releases
+  # ===========================================================================
+  publish:
+    name: Assemble Manifest & Publish Release
+    needs:
+      - prepare
+      - linux-server
+      - android
+      - windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux Server artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-server
+          path: raw-artifacts/server
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-android
+          path: raw-artifacts/android
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: raw-artifacts/windows
+
+      - name: Assemble unified dist directory & schema:1 manifest.json
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+          SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
+          SKIP_AI: ${{ needs.prepare.outputs.skip_ai_packs }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import shutil
+          import sys
+
+          version = os.environ["VERSION"]
+          repo = os.environ["REPO"]
+          should_publish = os.environ["SHOULD_PUBLISH"] == "true"
+          skip_ai = os.environ["SKIP_AI"] == "true"
+
+          raw_root = pathlib.Path("raw-artifacts")
+          out_dir = pathlib.Path("release-dist")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          # 严禁任何 *-debug.apk 混入构建产物
+          for apk in raw_root.rglob("*-debug.apk"):
+              sys.exit(f"[SECURITY BLOCK] 检测到 debug APK 混入构建产物: {apk}")
+
+          android_meta_path = raw_root / "android" / "android-meta.json"
+          if not android_meta_path.is_file():
+              sys.exit("缺少 raw-artifacts/android/android-meta.json")
+          android_meta = json.loads(android_meta_path.read_text(encoding="utf-8"))
+          if should_publish and not android_meta.get("signed_release", False):
+              sys.exit("[SECURITY BLOCK] android-arm64 signed_release 不为 true，拒绝正式发布！")
+
+          def stage_file(src: pathlib.Path) -> tuple[int, str]:
+              if not src.is_file() or src.stat().st_size <= 0:
+                  sys.exit(f"缺少必需发布产物或文件为空: {src}")
+              dst = out_dir / src.name
+              shutil.copy2(src, dst)
+              digest = hashlib.sha256(dst.read_bytes()).hexdigest().lower()
+              return dst.stat().st_size, digest
+
+          packages: dict[str, dict] = {}
+
+          # 1) Linux Server 5 项标准产物
+          server_specs = [
+              ("server-linux-x86_64",   f"playfast-server-{version}-linux-x86_64.tar.gz",  "server-linux",  "x86_64"),
+              ("server-linux-aarch64",  f"playfast-server-{version}-linux-aarch64.tar.gz", "server-linux",  "aarch64"),
+              ("server-install-script", "install-server.sh",                               "server-script", "any"),
+              ("server-dockerfile",     "Dockerfile",                                      "server-docker", "multi"),
+              ("server-docker-compose", "docker-compose.yml",                              "server-docker", "multi"),
+          ]
+          for key, fname, kind, arch in server_specs:
+              size, sha = stage_file(raw_root / "server" / fname)
+              packages[key] = {
+                  "kind": kind,
+                  "platform": "linux",
+                  "arch": arch,
+                  "version": version,
+                  "file": fname,
+                  "size": size,
+                  "sha256": sha,
+              }
+
+          # 2) Android 控制端产物
+          android_fname = f"playfast-android-arm64-{version}-release.apk"
+          a_size, a_sha = stage_file(raw_root / "android" / android_fname)
+          packages["android-arm64"] = {
+              "kind": "client-android",
+              "platform": "android",
+              "abi": "arm64-v8a",
+              "min_sdk": 30,
+              "version": version,
+              "version_code": int(android_meta["version_code"]),
+              "file": android_fname,
+              "size": a_size,
+              "sha256": a_sha,
+              "signed_release": bool(android_meta.get("signed_release", False)),
+          }
+
+          # 3) Windows 客户端与数据包产物
+          win_specs = [
+              ("portable",   f"playfast-win64-{version}-portable.zip",   "client-portable", True),
+              ("installer",  f"playfast-win64-{version}-setup.exe",      "client-installer", True),
+              ("ai-core",    f"playfast-ai-core-win64-{version}.zip",    "data-pack", not skip_ai),
+              ("voice-pack", f"playfast-voice-pack-win64-{version}.zip", "data-pack", not skip_ai),
+          ]
+          for key, fname, kind, required in win_specs:
+              src = raw_root / "windows" / fname
+              if not required and not src.is_file():
+                  continue
+              size, sha = stage_file(src)
+              packages[key] = {
+                  "kind": kind,
+                  "version": version,
+                  "file": fname,
+                  "size": size,
+                  "sha256": sha,
+              }
+
+          manifest = {
+              "schema": 1,
+              "version": version,
+              "repo": repo,
+              "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+              "packages": packages,
+          }
+          manifest_path = out_dir / "manifest.json"
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+          # 输出直观的 GitHub Actions 构建摘要表
+          lines = [
+              f"### Playfast v{version} Unified Release Artifacts",
+              "",
+              "| Package Key | Kind | File | Size (MB) | SHA-256 (prefix) | Signed |",
+              "| :--- | :--- | :--- | ---: | :--- | :---: |",
+          ]
+          for k, v in packages.items():
+              mb = v["size"] / (1024 * 1024)
+              signed = str(v["signed_release"]) if k == "android-arm64" else "-"
+              lines.append(f"| `{k}` | `{v['kind']}` | `{v['file']}` | {mb:.2f} | `{v['sha256'][:16]}` | {signed} |")
+          summary_md = "\n".join(lines) + "\n"
+          print(summary_md)
+          summary_env = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_env:
+              with open(summary_env, "a", encoding="utf-8") as sf:
+                  sf.write(summary_md)
+          PY
+
+      - name: Upload unified release bundle to Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: playfast-${{ needs.prepare.outputs.version }}-release-bundle
+          path: release-dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish to GitHub Releases
+        if: needs.prepare.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES="Playfast ${TAG} unified multi-platform release (Windows portable/setup/AI packs + Android arm64-v8a release APK + Linux x86_64/aarch64 static server & Docker/install script)."
+
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "==> Release ${TAG} already exists; uploading & clobbering assets..."
+            gh release upload "${TAG}" release-dist/* --repo "${REPO}" --clobber
+          else
+            echo "==> Creating GitHub Release ${TAG}..."
+            GH_ARGS=(
+              release create "${TAG}" release-dist/*
+              --repo "${REPO}"
+              --title "Playfast ${TAG}"
+              --notes "${NOTES}"
+              --generate-notes
+            )
+            if [[ "${IS_DRAFT}" == "true" ]]; then
+              GH_ARGS+=(--draft)
+            fi
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              GH_ARGS+=(--prerelease)
+            fi
+            gh "${GH_ARGS[@]}"
+          fi

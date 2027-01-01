@@ -13,15 +13,20 @@ T.Menu {
     property bool darkMode: Application.styleHints.colorScheme === Qt.ColorScheme.Dark
         || (Application.styleHints.colorScheme === Qt.ColorScheme.Unknown && palette.window.hslLightness < 0.5)
 
-    readonly property color popupBg: darkMode ? "#1b1b20" : "#ffffff"
-    readonly property color popupBorder: darkMode ? "#32323b" : "#d5dae3"
-    readonly property color ink: darkMode ? "#f2f3f6" : "#20252d"
-    readonly property color mutedInk: darkMode ? "#a7a9b4" : "#5d6572"
-    readonly property color shortcutInk: Qt.alpha(mutedInk, 0.85)
-    readonly property color disabledInk: Qt.alpha(ink, darkMode ? 0.34 : 0.38)
-    readonly property color separatorColor: darkMode ? "#2c2c35" : "#e6e9f0"
-    readonly property color hoverBg: darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.06)
-    readonly property color pressBg: darkMode ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.11)
+    Theme {
+        id: theme
+        dark: menu.darkMode
+    }
+
+    readonly property color popupBg: theme.menuBg
+    readonly property color popupBorder: theme.rimC
+    readonly property color ink: theme.ink
+    readonly property color mutedInk: theme.muted
+    readonly property color shortcutInk: theme.faint
+    readonly property color disabledInk: theme.faint
+    readonly property color separatorColor: theme.hair
+    readonly property color hoverBg: theme.g1
+    readonly property color pressBg: theme.gs1
 
     readonly property bool isPassword: targetField ? targetField.echoMode !== TextInput.Normal : false
     readonly property bool hasSelection: targetField ? targetField.selectionStart !== targetField.selectionEnd : false
@@ -59,8 +64,8 @@ T.Menu {
     }
 
     background: Rectangle {
-        implicitWidth: 186
-        radius: 10
+        implicitWidth: 196
+        radius: 16
         color: menu.popupBg
         border.width: 1
         border.color: menu.popupBorder

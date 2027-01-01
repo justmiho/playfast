@@ -35,10 +35,12 @@
 #include "desktop_util.h"
 #include "display_mode.h"
 #include "dxgi_capture.h"
+#include "file_transfer_win.h"
 #include "hw_encoder.h"
 #include "input_injector.h"
 #include "local_host_marker.h"
 #include "local_input_monitor.h"
+#include "privacy_screen.h"
 #include "video_converter.h"
 #include "wasapi_capture.h"
 
@@ -50,8 +52,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <malloc.h>
 #include <future>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -135,9 +139,22 @@ std::string read_local_host_name()
 
 class StreamHost final : public Host {
 public:
+    StreamHost()
+        : dropped_file_rx_([this](const std::vector<std::wstring> &top_paths) {
+              if (clipboard_monitor_.running()) {
+                  clipboard_monitor_.set_local_dropped_files(top_paths);
+              }
+          })
+    {
+    }
+
     ~StreamHost() override
     {
         stop_.store(true, std::memory_order_release);
+        privacy_screen_.stop();
+        if (remote_pull_coord_) {
+            remote_pull_coord_->shutdown();
+        }
         unlock_generation_.fetch_add(1, std::memory_order_acq_rel);
         wake_.notify_all();
 #if defined(PF_HAS_MINISKYDIVE_HOST)
@@ -169,6 +186,7 @@ public:
         }
         local_input_monitor_.stop();
         clipboard_monitor_.stop();
+        dropped_file_rx_.reset();
         display_mode_mgr_.restore_if_modified();
         if (local_host_marker_) {
             CloseHandle(local_host_marker_);
@@ -412,6 +430,21 @@ public:
         callbacks.on_set_bitrate = [this](const net::SetBitrateMsg &msg) { on_remote_set_bitrate(msg); };
         callbacks.on_set_display_mode = [this](const net::SetDisplayModeMsg &msg) { on_remote_set_display_mode(msg); };
         callbacks.on_unlock_request = [this](net::UnlockRequestMsg &&msg) { on_remote_unlock_request(std::move(msg)); };
+        callbacks.on_set_privacy_screen = [this](const net::SetPrivacyScreenMsg &msg) {
+            on_remote_set_privacy_screen(msg);
+        };
+        callbacks.on_file_clipboard_manifest = [this](const net::FileClipboardManifestMsg &msg) {
+            on_remote_file_clipboard_manifest(msg);
+        };
+        callbacks.on_file_pull_request = [this](const net::FilePullRequestMsg &msg) {
+            on_remote_file_pull_request(msg);
+        };
+        callbacks.on_bulk_stream_data = [this](int64_t stream_id, const uint8_t *data, size_t len, bool fin) {
+            on_remote_bulk_stream_data(stream_id, data, len, fin);
+        };
+        callbacks.on_bulk_stream_closed = [this](int64_t stream_id, bool aborted) {
+            on_remote_bulk_stream_closed(stream_id, aborted);
+        };
 #if defined(PF_HAS_MINISKYDIVE_HOST)
         callbacks.on_agent_message = [this](std::vector<uint8_t> raw) {
             uint8_t kind = 0;
@@ -508,6 +541,8 @@ public:
         out.capture_height = capture_height_atomic_.load(std::memory_order_relaxed);
         out.encode_width = encode_width_atomic_.load(std::memory_order_relaxed);
         out.encode_height = encode_height_atomic_.load(std::memory_order_relaxed);
+        out.privacy_screen_supported = (!ephemeral_mode_ && PrivacyScreen::is_supported()) ? 1u : 0u;
+        out.privacy_screen_enabled = privacy_screen_.enabled() ? 1u : 0u;
 
         const std::lock_guard<std::mutex> lock(mutex_);
         copy_cstr(out.device_id, sizeof(out.device_id), identity_.device_id);
@@ -840,6 +875,9 @@ private:
         {
             const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
             std::string().swap(pending_clipboard_tx_);
+            pending_file_manifest_tx_.reset();
+            pending_pull_requests_tx_.clear();
+            pending_bulk_streams_.clear();
             clipboard_tx_dirty_.store(false, std::memory_order_release);
         }
         {
@@ -1953,9 +1991,23 @@ private:
         pending_display_select_.store(UINT32_MAX, std::memory_order_release);
         pending_format_select_.store(0, std::memory_order_release);
         stream_caps_dirty_.store(true, std::memory_order_release);
+        privacy_screen_.stop();
+        privacy_state_dirty_.store(true, std::memory_order_release);
+        if (remote_pull_coord_) {
+            remote_pull_coord_->shutdown();
+        }
+        remote_pull_coord_ = std::make_shared<RemotePullCoordinator>(
+            [this](const net::FilePullRequestMsg &req) { return queue_file_pull_request(req); });
+        local_file_manifests_.clear();
+        dropped_file_rx_.reset();
+        inbound_bulk_demux_.clear();
+        rx_png_streams_.clear();
         {
             const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
             std::string().swap(pending_clipboard_tx_);
+            pending_file_manifest_tx_.reset();
+            pending_pull_requests_tx_.clear();
+            pending_bulk_streams_.clear();
             clipboard_tx_dirty_.store(false, std::memory_order_release);
         }
         if (inject_input_) {
@@ -2009,7 +2061,9 @@ private:
             agent_tx_.push(agent::msg_host_status, std::vector<uint8_t>(status.begin(), status.end()));
         }
 #endif
-        if (inject_input_ && local_input_hold_ms_ > 0 && !local_input_monitor_.running()) {
+        const bool need_local_input_mon =
+            !ephemeral_mode_ && ((inject_input_ && local_input_hold_ms_ > 0) || PrivacyScreen::is_supported());
+        if (need_local_input_mon && !local_input_monitor_.running()) {
             std::string mon_err;
             if (!local_input_monitor_.start(
                     [this](LocalInputKind kind, int32_t dx, int32_t dy) { on_local_physical_input(kind, dx, dy); },
@@ -2020,8 +2074,11 @@ private:
         }
         if (enable_clipboard_ && !ephemeral_mode_ && !clipboard_monitor_.running()) {
             std::string cb_err;
-            if (!clipboard_monitor_.start([this](const std::string &text) { on_local_clipboard_changed(text); },
-                                          follow_input_desktop_, cb_err)) {
+            if (!clipboard_monitor_.start_extended(
+                    [this](const std::string &text) { on_local_clipboard_changed(text); },
+                    [this](std::vector<uint8_t> png) { on_local_clipboard_png_changed(std::move(png)); },
+                    [this](const std::vector<std::wstring> &paths) { on_local_clipboard_files_changed(paths); },
+                    follow_input_desktop_, cb_err)) {
                 log(PF_LOG_WARNING, "host: clipboard monitor unavailable (%s); clipboard sync disabled",
                     cb_err.c_str());
                 enable_clipboard_ = false;
@@ -2107,8 +2164,21 @@ private:
         {
             const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
             std::string().swap(pending_clipboard_tx_);
+            pending_file_manifest_tx_.reset();
+            pending_pull_requests_tx_.clear();
+            pending_bulk_streams_.clear();
             clipboard_tx_dirty_.store(false, std::memory_order_release);
         }
+        privacy_screen_.stop();
+        privacy_state_dirty_.store(false, std::memory_order_release);
+        if (remote_pull_coord_) {
+            remote_pull_coord_->shutdown();
+            remote_pull_coord_.reset();
+        }
+        local_file_manifests_.clear();
+        dropped_file_rx_.reset();
+        inbound_bulk_demux_.clear();
+        rx_png_streams_.clear();
         if (inject_input_) {
             input_injector_.release_all();
         }
@@ -2136,6 +2206,14 @@ private:
     // Raw Input 后台线程回调：检测到被控端本机物理键鼠输入。
     void on_local_physical_input(LocalInputKind kind, int32_t dx, int32_t dy)
     {
+        if (kind == LocalInputKind::privacy_escape) {
+            if (privacy_screen_.enabled()) {
+                privacy_screen_.stop();
+                privacy_state_dirty_.store(true, std::memory_order_release);
+                log(PF_LOG_INFO, "host: privacy screen disabled by local physical shortcut (Ctrl+Alt+P)");
+            }
+            return;
+        }
         if (!client_active_.load(std::memory_order_acquire) || !inject_input_ || local_input_hold_ms_ == 0) {
             return;
         }
@@ -2180,6 +2258,218 @@ private:
         if (clipboard_monitor_.running()) {
             clipboard_monitor_.set_remote_text(msg.text);
         }
+    }
+
+    // 剪贴板后台线程回调：被控端本机复制了截图或图片，通过独立单向 QUIC 流无损发给控制端。
+    void on_local_clipboard_png_changed(std::vector<uint8_t> png_bytes)
+    {
+        if (!enable_clipboard_ || !client_active_.load(std::memory_order_acquire) || png_bytes.empty()
+            || png_bytes.size() > net::kMaxClipboardPngBytes) {
+            return;
+        }
+        std::vector<uint8_t> hdr = net::encode_bulk_clipboard_png_header(png_bytes.size());
+        if (hdr.empty()) {
+            return;
+        }
+        auto pull_fn = make_bulk_memory_pull_fn(std::move(hdr), std::move(png_bytes));
+        {
+            const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
+            if (pending_bulk_streams_.size() >= kMaxQueuedBulkStreams) {
+                return;
+            }
+            pending_bulk_streams_.push_back(std::move(pull_fn));
+        }
+        clipboard_sent_.fetch_add(1);
+    }
+
+    // 剪贴板后台线程回调：被控端本机 Ctrl+C 复制了文件/文件夹，登记安全白名单并将轻量元数据发给控制端。
+    void on_local_clipboard_files_changed(const std::vector<std::wstring> &local_paths)
+    {
+        if (!enable_clipboard_ || !client_active_.load(std::memory_order_acquire) || local_paths.empty()) {
+            return;
+        }
+        std::vector<LocalResolvedFileEntry> entries;
+        uint64_t total_bytes = 0;
+        if (!build_transfer_entries_from_wpaths(local_paths, entries, total_bytes) || entries.empty()) {
+            return;
+        }
+        net::FileClipboardManifestMsg manifest{};
+        if (local_file_manifests_.register_entries(entries, manifest) == 0) {
+            return;
+        }
+        const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
+        pending_file_manifest_tx_ = std::move(manifest);
+    }
+
+    bool queue_file_pull_request(const net::FilePullRequestMsg &req)
+    {
+        if (!enable_clipboard_ || !client_active_.load(std::memory_order_acquire) || req.request_id == 0
+            || req.manifest_id == 0) {
+            return false;
+        }
+        const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
+        if (pending_pull_requests_tx_.size() >= kMaxQueuedBulkStreams) {
+            return false;
+        }
+        pending_pull_requests_tx_.push_back(req);
+        return true;
+    }
+
+    void on_remote_set_privacy_screen(const net::SetPrivacyScreenMsg &msg)
+    {
+        if (ephemeral_mode_ || !PrivacyScreen::is_supported()) {
+            privacy_state_dirty_.store(true, std::memory_order_release);
+            return;
+        }
+        if (msg.enabled) {
+            if (privacy_screen_.set_enabled(true, follow_input_desktop_)) {
+                log(PF_LOG_INFO, "host: pure-black physical privacy screen enabled (Ctrl+Alt+P to exit locally)");
+            } else {
+                log(PF_LOG_WARNING, "host: failed to enable physical privacy screen");
+            }
+        } else {
+            privacy_screen_.stop();
+            log(PF_LOG_INFO, "host: physical privacy screen disabled");
+        }
+        privacy_state_dirty_.store(true, std::memory_order_release);
+        refine_requested_.store(true, std::memory_order_release);
+    }
+
+    void on_remote_file_clipboard_manifest(const net::FileClipboardManifestMsg &msg)
+    {
+        if (!enable_clipboard_ || ephemeral_mode_ || msg.manifest_id == 0 || msg.entries.empty()
+            || msg.entries.size() > net::kMaxFileManifestEntries) {
+            return;
+        }
+        if (clipboard_monitor_.running() && remote_pull_coord_) {
+            clipboard_monitor_.set_remote_file_manifest(msg, remote_pull_coord_);
+        }
+    }
+
+    void on_remote_file_pull_request(const net::FilePullRequestMsg &req)
+    {
+        if (req.request_id == 0 || req.manifest_id == 0) {
+            return;
+        }
+        net::BulkStreamHeader hdr{};
+        hdr.kind = net::BulkStreamKind::pulled_file;
+        hdr.request_id = req.request_id;
+        hdr.manifest_id = req.manifest_id;
+        hdr.entry_index = req.entry_index;
+
+        LocalResolvedFileEntry resolved{};
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        bool ok = enable_clipboard_ && local_file_manifests_.resolve_entry(req.manifest_id, req.entry_index, resolved);
+        if (ok && !resolved.meta.is_dir) {
+            if (!GetFileAttributesExW(resolved.local_full_path.c_str(), GetFileExInfoStandard, &fad)
+                || (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                ok = false;
+            } else {
+                resolved.meta.size_bytes =
+                    (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+            }
+        }
+
+        net::BulkChunkPullFn pull_fn;
+        if (!ok) {
+            hdr.status = 1;
+            hdr.payload_bytes = 0;
+            pull_fn = make_bulk_memory_pull_fn(net::encode_bulk_pulled_file_header(hdr), {});
+        } else {
+            hdr.status = 0;
+            hdr.payload_bytes = resolved.meta.is_dir ? 0ull : resolved.meta.size_bytes;
+            pull_fn = make_bulk_file_reader_pull_fn(net::encode_bulk_pulled_file_header(hdr), resolved.local_full_path,
+                                                    resolved.meta.is_dir, hdr.payload_bytes);
+        }
+        const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
+        if (pending_bulk_streams_.size() < kMaxQueuedBulkStreams) {
+            pending_bulk_streams_.push_back(std::move(pull_fn));
+        }
+    }
+
+    void on_remote_bulk_stream_data(int64_t stream_id, const uint8_t *data, size_t len, bool fin)
+    {
+        inbound_bulk_demux_.on_data(
+            stream_id, data, len, fin,
+            [this](int64_t sid, const net::BulkStreamHeader &hdr) -> bool {
+                if (ephemeral_mode_) {
+                    return false;
+                }
+                if (hdr.kind == net::BulkStreamKind::clipboard_png) {
+                    if (!enable_clipboard_ || hdr.payload_bytes == 0 || hdr.payload_bytes > net::kMaxClipboardPngBytes
+                        || rx_png_streams_.size() >= 4) {
+                        return false;
+                    }
+                    auto &buf = rx_png_streams_[sid];
+                    buf.clear();
+                    buf.reserve(static_cast<size_t>(std::min<uint64_t>(hdr.payload_bytes, 4u * 1024u * 1024u)));
+                    return true;
+                }
+                if (hdr.kind == net::BulkStreamKind::pulled_file) {
+                    if (!enable_clipboard_ || !remote_pull_coord_) {
+                        return false;
+                    }
+                    remote_pull_coord_->on_remote_pull_header(sid, hdr);
+                    return true;
+                }
+                if (hdr.kind == net::BulkStreamKind::dropped_file) {
+                    return dropped_file_rx_.begin_stream(sid, hdr);
+                }
+                return false;
+            },
+            [this](int64_t sid, const net::BulkStreamHeader &hdr, const uint8_t *chunk, size_t chunk_len,
+                   bool is_fin) {
+                if (hdr.kind == net::BulkStreamKind::clipboard_png) {
+                    auto it = rx_png_streams_.find(sid);
+                    if (it == rx_png_streams_.end()) {
+                        return;
+                    }
+                    if (chunk_len > 0 && chunk != nullptr) {
+                        if (it->second.size() + chunk_len > hdr.payload_bytes) {
+                            rx_png_streams_.erase(it);
+                            return;
+                        }
+                        it->second.insert(it->second.end(), chunk, chunk + chunk_len);
+                    }
+                    if (is_fin) {
+                        std::vector<uint8_t> completed = std::move(it->second);
+                        rx_png_streams_.erase(it);
+                        if (completed.size() == hdr.payload_bytes && clipboard_monitor_.running()) {
+                            clipboard_received_.fetch_add(1);
+                            clipboard_monitor_.set_remote_png(std::move(completed));
+                        }
+                    }
+                } else if (hdr.kind == net::BulkStreamKind::pulled_file) {
+                    if (remote_pull_coord_) {
+                        remote_pull_coord_->on_remote_pull_data(sid, chunk, chunk_len, is_fin);
+                    }
+                } else if (hdr.kind == net::BulkStreamKind::dropped_file) {
+                    dropped_file_rx_.write_stream_chunk(sid, chunk, chunk_len, is_fin);
+                }
+            });
+    }
+
+    void on_remote_bulk_stream_closed(int64_t stream_id, bool aborted)
+    {
+        inbound_bulk_demux_.on_closed(stream_id, aborted, [this](int64_t sid) {
+            rx_png_streams_.erase(sid);
+            if (remote_pull_coord_) {
+                remote_pull_coord_->on_remote_stream_closed(sid, true);
+            }
+            dropped_file_rx_.abort_stream(sid);
+        });
+    }
+
+    bool has_pending_host_tx(bool can_open_bulk) const
+    {
+        if (privacy_state_dirty_.load(std::memory_order_acquire)
+            || clipboard_tx_dirty_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
+        return pending_file_manifest_tx_.has_value() || !pending_pull_requests_tx_.empty()
+            || (can_open_bulk && !pending_bulk_streams_.empty());
     }
 
     // 控制线程回调：收到控制端请求切换显示器。
@@ -2533,6 +2823,15 @@ private:
             }
         }
 
+        if (privacy_state_dirty_.exchange(false, std::memory_order_acq_rel)) {
+            net::PrivacyStateMsg pmsg{};
+            pmsg.supported = !ephemeral_mode_ && PrivacyScreen::is_supported();
+            pmsg.enabled = pmsg.supported && privacy_screen_.enabled();
+            if (!quic_host_.send_privacy_state(pmsg, ts_ns, send_quic)) {
+                privacy_state_dirty_.store(true, std::memory_order_release);
+            }
+        }
+
         if (enable_clipboard_ && clipboard_tx_dirty_.exchange(false, std::memory_order_acq_rel)) {
             net::ClipboardMsg cmsg{};
             {
@@ -2543,6 +2842,53 @@ private:
                 clipboard_sent_.fetch_add(1);
             } else {
                 clipboard_tx_dirty_.store(true, std::memory_order_release);
+            }
+        }
+
+        {
+            std::optional<net::FileClipboardManifestMsg> manifest_tx;
+            std::deque<net::FilePullRequestMsg> pull_reqs_tx;
+            {
+                const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
+                if (pending_file_manifest_tx_.has_value()) {
+                    manifest_tx = std::move(pending_file_manifest_tx_);
+                    pending_file_manifest_tx_.reset();
+                }
+                pull_reqs_tx.swap(pending_pull_requests_tx_);
+            }
+            if (manifest_tx.has_value()) {
+                if (quic_host_.send_file_clipboard_manifest(*manifest_tx, ts_ns, send_quic)) {
+                    clipboard_sent_.fetch_add(1);
+                } else {
+                    const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
+                    if (!pending_file_manifest_tx_.has_value()) {
+                        pending_file_manifest_tx_ = std::move(manifest_tx);
+                    }
+                }
+            }
+            for (auto it = pull_reqs_tx.begin(); it != pull_reqs_tx.end(); ++it) {
+                if (!quic_host_.send_file_pull_request(*it, ts_ns, send_quic)) {
+                    const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
+                    for (auto rit = pull_reqs_tx.end(); rit != it;) {
+                        --rit;
+                        pending_pull_requests_tx_.push_front(*rit);
+                    }
+                    break;
+                }
+            }
+            while (quic_host_.can_open_bulk_uni_stream()) {
+                net::BulkChunkPullFn next_pull;
+                {
+                    const std::lock_guard<std::mutex> lock(clipboard_tx_mutex_);
+                    if (pending_bulk_streams_.empty()) {
+                        break;
+                    }
+                    next_pull = std::move(pending_bulk_streams_.front());
+                    pending_bulk_streams_.pop_front();
+                }
+                if (quic_host_.open_bulk_uni_stream(std::move(next_pull), ts_ns, send_quic) < 0) {
+                    break;
+                }
             }
         }
 
@@ -2712,7 +3058,8 @@ private:
 #endif
 
             // 活跃会话期间把轮询上限收到 4 ms（待发大块控制流如 256 KiB 剪贴板时压到 1 ms），无连接时维持 25 ms 低功耗待机。
-            const uint32_t max_wait_ms = quic_host_.has_pending_tx()
+            const uint32_t max_wait_ms =
+                (quic_host_.has_pending_tx() || has_pending_host_tx(quic_host_.can_open_bulk_uni_stream()))
                 ? 1u
                 : (client_active_.load(std::memory_order_acquire) ? 4u : 25u);
             uint32_t wait_ms = filtered ? 1u : max_wait_ms;
@@ -3167,6 +3514,12 @@ private:
     net::LocalInputArbiter input_arbiter_;
     LocalInputMonitor local_input_monitor_;
     ClipboardMonitor clipboard_monitor_;
+    PrivacyScreen privacy_screen_;
+    LocalFileManifestRegistry local_file_manifests_;
+    std::shared_ptr<RemotePullCoordinator> remote_pull_coord_;
+    DroppedFileReceiver dropped_file_rx_;
+    net::InboundBulkStreamDemux inbound_bulk_demux_;
+    std::map<int64_t, std::vector<uint8_t>> rx_png_streams_;
     DisplayModeManager display_mode_mgr_;
     bool ephemeral_mode_ = false;
     bool follow_input_desktop_ = false;
@@ -3181,6 +3534,7 @@ private:
     std::atomic<bool> display_list_dirty_{false};
     std::atomic<bool> display_modes_dirty_{false};
     std::atomic<bool> lock_state_dirty_{false};
+    std::atomic<bool> privacy_state_dirty_{false};
     int64_t last_lock_poll_us_ = 0;
     bool cached_session_locked_ = false;
     bool lock_state_tx_pending_ = false;
@@ -3196,8 +3550,12 @@ private:
     uint32_t initial_capture_output_ = 0;
     std::atomic<uint32_t> active_display_index_{0};
     std::atomic<uint32_t> display_count_{0};
-    std::mutex clipboard_tx_mutex_;
+    static constexpr size_t kMaxQueuedBulkStreams = 1024;
+    mutable std::mutex clipboard_tx_mutex_;
     std::string pending_clipboard_tx_;
+    std::optional<net::FileClipboardManifestMsg> pending_file_manifest_tx_;
+    std::deque<net::FilePullRequestMsg> pending_pull_requests_tx_;
+    std::deque<net::BulkChunkPullFn> pending_bulk_streams_;
     std::atomic<bool> clipboard_tx_dirty_{false};
     std::atomic<uint64_t> clipboard_sent_{0};
     std::atomic<uint64_t> clipboard_received_{0};

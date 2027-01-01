@@ -30,6 +30,7 @@ Item {
         property int fullscreenCount: 0
         property int muteToggleCount: 0
         property int sysKeysToggleCount: 0
+        property int privacyToggleCount: 0
         property int relMouseToggleCount: 0
 
         function init() {
@@ -41,6 +42,7 @@ Item {
             fullscreenCount = 0
             muteToggleCount = 0
             sysKeysToggleCount = 0
+            privacyToggleCount = 0
             relMouseToggleCount = 0
             bar = createTemporaryObject(toolbarComponent, stage, {
                 remoteWidth: 1920,
@@ -81,6 +83,7 @@ Item {
             bar.fullscreenToggleRequested.connect(() => { fullscreenCount += 1 })
             bar.audioMuteToggleRequested.connect(() => { muteToggleCount += 1 })
             bar.systemKeysGrabToggleRequested.connect(() => { sysKeysToggleCount += 1 })
+            bar.privacyToggleRequested.connect(() => { privacyToggleCount += 1 })
             bar.relativeMouseToggleRequested.connect(() => { relMouseToggleCount += 1 })
             waitForRendering(bar)
         }
@@ -458,6 +461,36 @@ Item {
             mouseClick(popRel)
             compare(relMouseToggleCount, 1)
             tryVerify(() => !scPopup.visible)
+
+            // 验证纯黑隐私屏按钮与文件传输进度胶囊
+            const privBtn = control("toolbarPrivacyButton")
+            const xferBadge = control("toolbarTransferBadge")
+            verify(!privBtn.visible)
+            verify(!xferBadge.visible)
+
+            bar.privacySupported = true
+            bar.transferActive = true
+            bar.transferProgressPermille = 550
+            bar.transferStatusText = "正在发送文件 1/2 (55%)"
+            waitForRendering(bar)
+            verify(privBtn.visible)
+            verify(xferBadge.visible)
+            compare(control("toolbarPrivacyIcon").glyph, "eye")
+            compare(control("toolbarTransferText").text, "正在发送文件 1/2 (55%)")
+
+            mouseClick(privBtn)
+            compare(privacyToggleCount, 1)
+            bar.privacyEnabled = true
+            waitForRendering(bar)
+            compare(control("toolbarPrivacyIcon").glyph, "eye-off")
+
+            mouseClick(scBtn)
+            tryVerify(() => scPopup.visible)
+            const popPriv = findChild(scPopup.contentItem, "popupTogglePrivacy")
+            verify(popPriv !== null && popPriv.visible)
+            mouseClick(popPriv)
+            compare(privacyToggleCount, 2)
+            bar.closePopups()
         }
 
         function test_resolutionAndBitratePopups() {

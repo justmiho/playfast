@@ -12,16 +12,21 @@ ApplicationWindow {
     minimumHeight: 420
     flags: Qt.Window | Qt.FramelessWindowHint
     visible: false
-    title: "playfast"
+    title: "Playfast"
 
-    readonly property bool isDarkMode: Application.styleHints.colorScheme === Qt.ColorScheme.Dark
+    readonly property bool systemDark: Application.styleHints.colorScheme === Qt.ColorScheme.Dark
         || (Application.styleHints.colorScheme === Qt.ColorScheme.Unknown && palette.window.hslLightness < 0.5)
-    readonly property color accentColor: windowChrome.windowsAccent.a > 0 ? windowChrome.windowsAccent : systemColors.accent
+    readonly property bool isDarkMode: launcher.themeMode === "dark"
+        ? true
+        : (launcher.themeMode === "light" ? false : systemDark)
 
-    Binding on color {
-        when: root.isDarkMode
-        value: "#000000"
+    Theme {
+        id: theme
+        dark: root.isDarkMode
     }
+
+    readonly property color accentColor: theme.accent
+    color: (root.isRemotePage && launcher.remoteFrameReady) ? "#000000" : theme.wall
 
     property bool settingsOpen: false
     property string settingsInitialTab: "display"
@@ -29,24 +34,65 @@ ApplicationWindow {
     property string activeTab: "home"
     property bool wasMaximizedBeforeFullscreen: false
     property bool fullscreenToolbarShown: false
+    property bool remoteDropActive: false
     property bool quitting: false
     property bool closeRemoteConfirmOpen: false
+
     readonly property bool isRemotePage: !root.settingsOpen && root.activeTab === "remote" && launcher.hasActiveSession
     readonly property bool windowMinimized: root.visibility === Window.Minimized || windowChrome.minimized
-    readonly property bool agentBarOpen: Boolean(launcher.agentSupported && launcher.agentBarEnabled)
+    readonly property bool agentBarOpen: Boolean(launcher.agentSupported && launcher.agentBarShouldShow)
     readonly property bool remoteFullscreen: root.isRemotePage
         && (root.visibility === Window.FullScreen || windowChrome.fullscreen)
-    readonly property bool remoteToolbarPopupOpen: remoteToolbarLoader.item ? remoteToolbarLoader.item.popupOpen : false
-    readonly property bool fullscreenToolbarPopupOpen: fullscreenToolbarLoader.item ? fullscreenToolbarLoader.item.toolbarPopupOpen : false
-    SystemPalette { id: systemColors; colorGroup: SystemPalette.Active }
+    readonly property real contentTopOffset: root.remoteFullscreen ? 0 : (launcher.hasActiveSession ? 42 : 0)
+    readonly property bool sessionToolbarPopupOpen: sessionToolbarOverlayLoader.item
+        ? sessionToolbarOverlayLoader.item.toolbarPopupOpen
+        : false
+
+    // Clean user-facing toast text over remote session (obeying Design System §4 copywriting rules)
+    readonly property string activeSessionToastText: {
+        if (launcher.remoteNetworkNotice && launcher.remoteNetworkNotice.length > 0)
+            return String(launcher.remoteNetworkNotice)
+        if (launcher.remoteInputBlocked) {
+            if (launcher.remoteInputBlockReason === 3)
+                return qsTr("无法操作管理员窗口，需在被控端启用系统服务")
+            if (launcher.remoteInputBlockText && launcher.remoteInputBlockText.length > 0)
+                return String(launcher.remoteInputBlockText)
+        }
+        if (launcher.remoteSessionNotice && launcher.remoteSessionNotice.length > 0) {
+            return String(launcher.remoteSessionNotice)
+                .replace("UDP Relay 中继", "中继")
+                .replace("UDP Relay", "中继")
+        }
+        return ""
+    }
+
+    readonly property string activeSessionToastIcon: {
+        if (launcher.remoteNetworkNotice && launcher.remoteNetworkNotice.length > 0)
+            return "wifi"
+        if (launcher.remoteInputBlocked)
+            return "warn"
+        if (launcher.remoteTransferActive)
+            return "file"
+        return "route"
+    }
+
+    readonly property color activeSessionToastIconColor: {
+        if (launcher.remoteNetworkNotice && launcher.remoteNetworkNotice.length > 0)
+            return theme.info
+        if (launcher.remoteInputBlocked)
+            return theme.warn
+        return theme.accent
+    }
 
     function toggleAgentBar() {
-        if (!launcher.agentSupported) return
+        if (!launcher.agentSupported || launcher.agentSuppressedByRemoteControl)
+            return
         const nextEnabled = !launcher.agentBarEnabled
         launcher.setAgentBarEnabled(nextEnabled)
         if (nextEnabled) {
             Qt.callLater(() => {
-                if (agentFloatingLoader.item) agentFloatingLoader.item.focusInput()
+                if (agentFloatingLoader.item)
+                    agentFloatingLoader.item.focusInput()
             })
         } else if (launcher.agentInRemoteMode) {
             Qt.callLater(launcher.focusRemoteSession)
@@ -55,25 +101,67 @@ ApplicationWindow {
         }
     }
 
-    function openAgentSettings() {
-        root.settingsInitialTab = "agent"
+    function openSettingsAtTab(tabId, postFn) {
+        if (accountMenu.open)
+            accountMenu.close()
+        root.settingsInitialTab = tabId || "display"
         root.settingsOpen = true
-        if (settingsPageLoader.item) settingsPageLoader.item.currentTab = "agent"
+        Qt.callLater(() => {
+            if (settingsPageLoader.item) {
+                settingsPageLoader.item.currentTab = tabId || "display"
+                if (typeof postFn === "function")
+                    postFn(settingsPageLoader.item)
+            }
+        })
     }
 
-    function closeRemoteToolbarPopups() {
-        if (remoteToolbarLoader.item)
-            remoteToolbarLoader.item.closePopups()
+    function openAgentSettings() {
+        openSettingsAtTab("agent")
     }
 
-    function closeFullscreenToolbarPopups() {
-        if (fullscreenToolbarLoader.item)
-            fullscreenToolbarLoader.item.closePopups()
+    function openNetworkSettings() {
+        openSettingsAtTab("network", (page) => {
+            if (typeof page.focusServerAddressInput === "function")
+                page.focusServerAddressInput()
+        })
     }
 
-    function hideFullscreenToolbarWindow() {
-        if (fullscreenToolbarLoader.item)
-            fullscreenToolbarLoader.item.visible = false
+    function openServiceSettings() {
+        openSettingsAtTab("service")
+    }
+
+    function openServerAuthDialog(mode) {
+        if (accountMenu.open)
+            accountMenu.close()
+        if (!launcher.serverLoggedIn && !launcher.serverAddress.trim().length) {
+            root.openNetworkSettings()
+            return
+        }
+        if (root.isRemotePage)
+            root.activeTab = "home"
+        serverAuthDialog.openWithMode(mode || "login")
+    }
+
+    function openInSessionUnlockDialog() {
+        inSessionUnlockInput.text = ""
+        inSessionUnlockWindow.errorText = ""
+        inSessionUnlockWindow.unlockKind = launcher.remoteUnlockKind || "password"
+        inSessionUnlockWindow.saveToLocal = true
+        inSessionUnlockWindow.autoUnlock = launcher.remoteHasUnlockSecret ? launcher.remoteAutoUnlockEnabled : true
+        inSessionUnlockInput.passwordRevealed = false
+        inSessionUnlockWindow.x = root.x
+        inSessionUnlockWindow.y = root.y
+        inSessionUnlockWindow.width = Math.max(1, root.width)
+        inSessionUnlockWindow.height = Math.max(1, root.height)
+        inSessionUnlockWindow.show()
+        inSessionUnlockWindow.raise()
+        inSessionUnlockWindow.requestActivate()
+        Qt.callLater(() => inSessionUnlockInput.forceInputFocus())
+    }
+
+    function closeSessionToolbarPopups() {
+        if (sessionToolbarOverlayLoader.item)
+            sessionToolbarOverlayLoader.item.closePopups()
     }
 
     Component.onCompleted: {
@@ -84,48 +172,47 @@ ApplicationWindow {
 
     onActiveChanged: {
         if (root.active && launcher.remoteViewportVisible && launcher.remoteFrameReady
-                && !root.remoteToolbarPopupOpen && !root.fullscreenToolbarPopupOpen
-                && !root.closeRemoteConfirmOpen)
+                && !root.sessionToolbarPopupOpen
+                && !root.closeRemoteConfirmOpen
+                && !inSessionUnlockWindow.visible)
             launcher.focusRemoteSession()
     }
+
     onVisibleChanged: {
         launcher.setWindowHiddenInTray(!root.visible)
         if (!root.visible) {
             root.closeRemoteConfirmOpen = false
+            root.remoteDropActive = false
             if (inSessionUnlockWindow.visible)
                 inSessionUnlockWindow.close()
-            root.closeRemoteToolbarPopups()
-            root.closeFullscreenToolbarPopups()
+            root.closeSessionToolbarPopups()
             root.fullscreenToolbarShown = false
-            root.hideFullscreenToolbarWindow()
         }
     }
+
     onWindowMinimizedChanged: launcher.setWindowMinimized(root.windowMinimized)
+
     onIsRemotePageChanged: {
         if (!root.isRemotePage) {
+            root.remoteDropActive = false
             if (inSessionUnlockWindow.visible)
                 inSessionUnlockWindow.close()
-            root.closeRemoteToolbarPopups()
-            root.closeFullscreenToolbarPopups()
+            root.closeSessionToolbarPopups()
             root.fullscreenToolbarShown = false
-            root.hideFullscreenToolbarWindow()
             if (root.visibility === Window.FullScreen || windowChrome.fullscreen)
                 root.exitRemoteFullscreen(root.wasMaximizedBeforeFullscreen)
         }
         Qt.callLater(remoteViewport.syncRect)
     }
+
     onRemoteFullscreenChanged: {
         if (!root.remoteFullscreen) {
-            root.closeFullscreenToolbarPopups()
+            root.closeSessionToolbarPopups()
             root.fullscreenToolbarShown = false
-            root.hideFullscreenToolbarWindow()
         }
         Qt.callLater(remoteViewport.syncRect)
     }
-    onFullscreenToolbarShownChanged: {
-        if (!root.fullscreenToolbarShown && fullscreenToolbarLoader.item && fullscreenToolbarLoader.item.toolbarHiddenY)
-            fullscreenToolbarLoader.item.visible = false
-    }
+
     onWidthChanged: Qt.callLater(remoteViewport.syncRect)
     onHeightChanged: Qt.callLater(remoteViewport.syncRect)
     onVisibilityChanged: Qt.callLater(remoteViewport.syncRect)
@@ -134,11 +221,9 @@ ApplicationWindow {
     function enterRemoteFullscreen() {
         if (!root.isRemotePage || root.remoteFullscreen)
             return
-        root.closeRemoteToolbarPopups()
-        root.closeFullscreenToolbarPopups()
+        root.closeSessionToolbarPopups()
         root.wasMaximizedBeforeFullscreen = windowChrome.maximized
         root.fullscreenToolbarShown = false
-        root.hideFullscreenToolbarWindow()
         windowChrome.enterFullscreen()
         Qt.callLater(remoteViewport.syncRect)
         Qt.callLater(launcher.focusRemoteSession)
@@ -147,9 +232,8 @@ ApplicationWindow {
     function exitRemoteFullscreen(restoreMaximized) {
         if (!root.remoteFullscreen && root.visibility !== Window.FullScreen && !windowChrome.fullscreen)
             return
-        root.closeFullscreenToolbarPopups()
+        root.closeSessionToolbarPopups()
         root.fullscreenToolbarShown = false
-        root.hideFullscreenToolbarWindow()
         windowChrome.exitFullscreen(restoreMaximized)
         Qt.callLater(remoteViewport.syncRect)
         if (root.isRemotePage)
@@ -166,18 +250,17 @@ ApplicationWindow {
     function requestRemoteOneToOne() {
         if (launcher.remotePhysicalWidth <= 0 || launcher.remotePhysicalHeight <= 0)
             return
-        const toolbarH = remoteToolbarLoader.item ? remoteToolbarLoader.item.barHeight : 36
-        const topChrome = titleBar.barHeight + toolbarH
+        const topChrome = 42
         if (root.remoteFullscreen || root.visibility === Window.FullScreen || windowChrome.fullscreen) {
             root.exitRemoteFullscreen(false)
             Qt.callLater(() => {
-                launcher.resizeWindowToRemoteOneToOne(topChrome, 4, 4)
+                launcher.resizeWindowToRemoteOneToOne(topChrome, 0, 0)
                 Qt.callLater(remoteViewport.syncRect)
                 Qt.callLater(launcher.focusRemoteSession)
             })
             return
         }
-        launcher.resizeWindowToRemoteOneToOne(topChrome, 4, 4)
+        launcher.resizeWindowToRemoteOneToOne(topChrome, 0, 0)
         Qt.callLater(remoteViewport.syncRect)
         Qt.callLater(launcher.focusRemoteSession)
     }
@@ -190,7 +273,6 @@ ApplicationWindow {
         }
     }
 
-    // 隐藏到托盘且无活跃远程会话满 3 秒后释放 Qt Quick SceneGraph / D3D11 RHI 渲染资源并裁剪工作集。
     Timer {
         id: trayReleaseTimer
         interval: 3000
@@ -199,7 +281,6 @@ ApplicationWindow {
         onTriggered: windowChrome.releaseResourcesForTray()
     }
 
-    // 远程会话断开或设置页关闭返回首页后（主窗口仍可见），延迟 1.5 秒回收弹窗 D3D11 上下文、QML 垃圾与堆工作集。
     Timer {
         id: postSessionReclaimTimer
         interval: 1500
@@ -226,8 +307,7 @@ ApplicationWindow {
     function requestCloseRemoteSession() {
         if (!launcher.hasActiveSession)
             return
-        root.closeRemoteToolbarPopups()
-        root.closeFullscreenToolbarPopups()
+        root.closeSessionToolbarPopups()
         root.closeRemoteConfirmOpen = true
         Qt.callLater(() => {
             if (closeRemoteConfirmLoader.item) {
@@ -267,7 +347,7 @@ ApplicationWindow {
         titleBarColor: titleBar.color
         serviceManaged: launcher.serviceManaged
         trackFullscreenTopEdge: root.remoteFullscreen && !launcher.remoteMouseLocked
-        fullscreenOverlayWindow: fullscreenToolbarLoader.item
+        fullscreenOverlayWindow: sessionToolbarOverlayLoader.item
         onMaximizedChanged: Qt.callLater(remoteViewport.syncRect)
         onMinimizedChanged: Qt.callLater(remoteViewport.syncRect)
         onFullscreenChanged: Qt.callLater(remoteViewport.syncRect)
@@ -282,12 +362,12 @@ ApplicationWindow {
         }
         onRemoteSessionClosed: {
             root.closeRemoteConfirmOpen = false
+            root.remoteDropActive = false
             if (inSessionUnlockWindow.visible)
                 inSessionUnlockWindow.close()
             if (root.visibility === Window.FullScreen || windowChrome.fullscreen)
                 root.exitRemoteFullscreen(root.wasMaximizedBeforeFullscreen)
-            root.closeRemoteToolbarPopups()
-            root.closeFullscreenToolbarPopups()
+            root.closeSessionToolbarPopups()
             root.activeTab = "home"
             if (!root.settingsOpen)
                 homePage.forceActiveFocus()
@@ -299,269 +379,496 @@ ApplicationWindow {
         }
         onToggleFullscreenRequested: root.toggleRemoteFullscreen()
         onOpenAgentRequested: root.toggleAgentBar()
+        onActiveAgentChanged: {
+            if (launcher.agentSuppressedByRemoteControl && root.agentHistoryOpen)
+                root.agentHistoryOpen = false
+        }
         onQuitRequested: {
             root.quitting = true
             root.closeRemoteConfirmOpen = false
-            root.closeRemoteToolbarPopups()
-            root.closeFullscreenToolbarPopups()
-            root.hideFullscreenToolbarWindow()
+            root.closeSessionToolbarPopups()
             Qt.quit()
         }
         onRemoteSessionChanged: {
             if (launcher.remoteMouseLocked && root.fullscreenToolbarShown) {
-                root.closeFullscreenToolbarPopups()
+                root.closeSessionToolbarPopups()
                 root.fullscreenToolbarShown = false
             }
+            Qt.callLater(remoteViewport.syncRect)
         }
     }
 
-    // 全屏模式下，鼠标停留在屏幕最上方满 500ms 时下滑展示工具栏
+    // Fullscreen top-edge dwell reveal timer (320ms)
     Timer {
         id: fullscreenTopEdgeTimer
         objectName: "fullscreenTopEdgeTimer"
-        interval: 500
+        interval: 320
         repeat: false
         running: root.remoteFullscreen && !root.fullscreenToolbarShown && windowChrome.cursorAtTopEdge
         onTriggered: {
-            if (root.remoteFullscreen && windowChrome.cursorAtTopEdge && fullscreenToolbarLoader.item) {
-                fullscreenToolbarLoader.item.visible = true
-                Qt.callLater(() => {
-                    if (root.remoteFullscreen)
-                        root.fullscreenToolbarShown = true
-                })
-            }
+            if (root.remoteFullscreen && windowChrome.cursorAtTopEdge)
+                root.fullscreenToolbarShown = true
         }
     }
 
-    // 鼠标离开下滑工具栏且无下拉菜单打开时，短暂缓冲后上滑收起
+    // Fullscreen auto-hide timer when cursor leaves top pill & no popup open
     Timer {
         id: fullscreenToolbarHideTimer
         objectName: "fullscreenToolbarHideTimer"
-        interval: 260
+        interval: 280
         repeat: false
         running: root.remoteFullscreen
             && root.fullscreenToolbarShown
             && !windowChrome.cursorAtTopEdge
             && !windowChrome.cursorOverFullscreenOverlay
-            && !(fullscreenToolbarLoader.item && fullscreenToolbarLoader.item.toolbarHovered)
-            && !root.fullscreenToolbarPopupOpen
-        onTriggered: {
-            root.fullscreenToolbarShown = false
-        }
+            && !(sessionToolbarOverlayLoader.item && sessionToolbarOverlayLoader.item.toolbarHovered)
+            && !root.sessionToolbarPopupOpen
+        onTriggered: root.fullscreenToolbarShown = false
     }
 
-    // 全屏悬浮工具栏窗口：按需懒加载，仅在远程全屏模式激活时创建顶层工具窗与第二套 RemoteToolbar。
+    // ═════════════════════════════════════════════════════════════
+    // Top-Level Session Overlays Above Native Win32 WS_CHILD Video
+    //   1) Centered Pill Toolbar / Edge-Hint (strictly overlay mode — NO blur)
+    //   2) Lockbar (strictly overlay mode — NO blur)
+    //   3) File Dropzone Overlay (click-through)
+    //   4) Session Toast Notice (click-through)
+    // ═════════════════════════════════════════════════════════════
     Loader {
-        id: fullscreenToolbarLoader
-        active: root.remoteFullscreen
+        id: sessionToolbarOverlayLoader
+        active: root.visible
+            && !root.windowMinimized
+            && root.isRemotePage
+            && launcher.remoteFrameReady
         sourceComponent: Component {
             Window {
-                id: fullscreenToolbarWindow
-                objectName: "fullscreenToolbarOverlayWindow"
+                id: tbOverlayWin
+                objectName: "sessionToolbarOverlayWindow"
                 transientParent: root
                 flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
                 color: "transparent"
-                visible: false
-                x: root.x
-                y: root.y
-                width: Math.max(1, root.width)
-                height: fullscreenToolbar.barHeight
+                visible: true
 
-                readonly property bool toolbarHovered: fullscreenToolbar.hovered
-                readonly property bool toolbarPopupOpen: fullscreenToolbar.popupOpen
-                readonly property bool toolbarHiddenY: fullscreenToolbar.y <= -fullscreenToolbar.height + 0.5
-                function closePopups() { fullscreenToolbar.closePopups() }
+                readonly property bool showExpandedPill: !launcher.remoteMouseLocked
+                    && (!root.remoteFullscreen || root.fullscreenToolbarShown || overlayToolbar.popupOpen)
+                readonly property bool toolbarHovered: overlayToolbar.hovered || edgeHintHover.hovered
+                readonly property bool toolbarPopupOpen: overlayToolbar.popupOpen
+                function closePopups() { overlayToolbar.closePopups() }
 
-                Item {
-                    anchors.fill: parent
-                    clip: true
-                    AppToolTipStyle {
-                        darkMode: root.isDarkMode
-                        useWindowPopup: Qt.platform.pluginName !== "offscreen"
+                readonly property int maxBarW: Math.max(200, root.width - 16)
+                width: showExpandedPill ? Math.min(maxBarW, Math.ceil(overlayToolbar.pillWidth + 12)) : 148
+                height: showExpandedPill ? overlayToolbar.barHeight : 10
+                x: root.x + Math.round((root.width - width) * 0.5)
+                y: root.y + Math.round(root.contentTopOffset) + (showExpandedPill ? 6 : 0)
+
+                AppToolTipStyle {
+                    darkMode: root.isDarkMode
+                    useWindowPopup: Qt.platform.pluginName !== "offscreen"
+                }
+
+                // .edge-hint when toolbar is tucked away in fullscreen or relative mouse lock
+                Rectangle {
+                    visible: !tbOverlayWin.showExpandedPill
+                    anchors.top: parent.top
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: 140
+                    height: 5
+                    radius: 3
+                    color: Qt.rgba(1, 1, 1, 0.36)
+
+                    HoverHandler {
+                        id: edgeHintHover
+                        onHoveredChanged: {
+                            if (hovered && root.remoteFullscreen && !launcher.remoteMouseLocked)
+                                root.fullscreenToolbarShown = true
+                        }
                     }
 
-                    RemoteToolbar {
-                        id: fullscreenToolbar
-                        objectName: "fullscreenRemoteToolbar"
-                        width: parent.width
-                        height: barHeight
-                        y: root.fullscreenToolbarShown ? 0 : -height
-                        floatingOverlay: true
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (root.remoteFullscreen)
+                                root.fullscreenToolbarShown = true
+                        }
+                    }
+                }
+
+                RemoteToolbar {
+                    id: overlayToolbar
+                    objectName: "remoteSessionToolbar"
+                    visible: tbOverlayWin.showExpandedPill
+                    width: tbOverlayWin.maxBarW
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    floatingOverlay: true
+                    darkMode: root.isDarkMode
+                    accent: root.accentColor
+                    remoteWidth: launcher.remoteVideoWidth
+                    remoteHeight: launcher.remoteVideoHeight
+                    remotePhysicalWidth: launcher.remotePhysicalWidth
+                    remotePhysicalHeight: launcher.remotePhysicalHeight
+                    resolutionText: launcher.remoteResolutionText
+                    resolutionMode: launcher.remoteResolutionMode
+                    bitrateMode: launcher.remoteBitrateMode
+                    bitrateKbps: launcher.remoteBitrateKbps
+                    targetBitrateKbps: launcher.remoteTargetBitrateKbps
+                    rxBitrateKbps: launcher.remoteRxBitrateKbps
+                    displayModes: launcher.remoteDisplayModes
+                    displayModeModified: launcher.remoteDisplayModeModified
+                    originalPhysicalWidth: launcher.remoteOriginalPhysicalWidth
+                    originalPhysicalHeight: launcher.remoteOriginalPhysicalHeight
+                    localScreenWidth: launcher.localScreenPhysicalWidth
+                    localScreenHeight: launcher.localScreenPhysicalHeight
+                    latencyMs: launcher.remoteLatencyMs
+                    rttMs: launcher.remoteRttMs
+                    latencyText: launcher.remoteLatencyText
+                    remoteStats: launcher.remoteSessionStats
+                    displays: launcher.remoteDisplays
+                    activeDisplayIndex: launcher.remoteActiveDisplayIndex
+                    displayCount: launcher.remoteDisplayCount
+                    activeDisplayLabel: launcher.remoteActiveDisplayLabel
+                    activeCodec: launcher.remoteActiveCodec
+                    activeChroma444: launcher.remoteActiveChroma444
+                    currentCodecSupports444: launcher.remoteCurrentCodecSupports444
+                    currentCodecSupports420: launcher.remoteCurrentCodecSupports420
+                    activeFormatLabel: launcher.remoteActiveFormatLabel
+                    availableFormats: launcher.remoteAvailableFormats
+                    connectionMode: launcher.remoteConnectionMode
+                    connectionDirectIp: launcher.remoteConnectionDirectIp
+                    canForceRelay: launcher.remoteCanForceRelay
+                    canRestoreDirect: launcher.remoteCanRestoreDirect
+                    connectionSwitching: launcher.remoteConnectionSwitching
+                    connectionSwitchTarget: launcher.remoteConnectionSwitchTarget
+                    audioActive: launcher.remoteAudioActive
+                    audioMuted: launcher.remoteAudioMuted
+                    systemKeysGrabbed: launcher.remoteSystemKeysGrabbed
+                    mouseLocked: launcher.remoteMouseLocked
+                    privacySupported: launcher.remotePrivacySupported
+                    privacyEnabled: launcher.remotePrivacyEnabled
+                    transferActive: launcher.remoteTransferActive
+                    transferProgressPermille: launcher.remoteTransferProgressPermille
+                    transferStatusText: launcher.remoteTransferStatusText
+                    agentReady: launcher.agentSupported && launcher.remoteFrameReady && Boolean(launcher.agent && launcher.agent.hostAvailable)
+                    agentActive: root.agentBarOpen
+                    fullscreen: root.remoteFullscreen
+
+                    onPopupOpenChanged: {
+                        if (!popupOpen && root.isRemotePage) {
+                            root.requestActivate()
+                            Qt.callLater(launcher.focusRemoteSession)
+                        }
+                    }
+                    onDisplaySelected: (displayIndex) => {
+                        launcher.selectRemoteDisplay(displayIndex)
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onFormatSelected: (codec, chroma444) => {
+                        launcher.selectRemoteFormat(codec, chroma444)
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onResolutionModeSelected: (mode) => {
+                        launcher.setRemoteResolutionMode(mode)
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onDisplayModeSelected: (width, height, refreshHz) => {
+                        launcher.setRemoteDisplayMode(width, height, refreshHz)
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onRestoreDisplayModeRequested: {
+                        launcher.restoreRemoteDisplayMode()
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onBitrateChanged: (bitrateKbps, fixedMode) => launcher.setRemoteBitrate(bitrateKbps, fixedMode)
+                    onForceRelayRequested: launcher.forceRemoteRelay()
+                    onRestoreDirectRequested: launcher.restoreRemoteDirect()
+                    onAudioMuteToggleRequested: {
+                        launcher.toggleRemoteAudioMute()
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onSystemKeysGrabToggleRequested: {
+                        launcher.toggleRemoteSystemKeysGrab()
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onPrivacyToggleRequested: {
+                        launcher.toggleRemotePrivacyScreen()
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onRelativeMouseToggleRequested: {
+                        launcher.toggleRemoteRelativeMouse()
+                        root.requestActivate()
+                        Qt.callLater(launcher.focusRemoteSession)
+                    }
+                    onOneToOneRequested: root.requestRemoteOneToOne()
+                    onFullscreenToggleRequested: root.toggleRemoteFullscreen()
+                    onAgentRequested: root.toggleAgentBar()
+                }
+            }
+        }
+    }
+
+    // 2) Floating Lockbar Window (.glass.lockbar: top 56px over remote video)
+    Loader {
+        id: sessionLockbarOverlayLoader
+        active: root.visible
+            && !root.windowMinimized
+            && root.isRemotePage
+            && launcher.remoteFrameReady
+            && launcher.remoteLocked
+        sourceComponent: Component {
+            Window {
+                id: lockbarWin
+                objectName: "remoteLockBannerWindow"
+                transientParent: root
+                flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+                color: "transparent"
+                visible: true
+                width: Math.min(root.width - 24, Math.ceil(lockRow.implicitWidth + 24))
+                height: 42
+                x: root.x + Math.round((root.width - width) * 0.5)
+                y: root.y + Math.round(root.contentTopOffset) + 56
+
+                PfGlass {
+                    objectName: "remoteLockBanner"
+                    anchors.fill: parent
+                    darkMode: root.isDarkMode
+                    mode: "overlay"
+                    lockbarSurface: true
+                    glassRadius: 999
+                }
+
+                RowLayout {
+                    id: lockRow
+                    anchors.centerIn: parent
+                    spacing: 8
+
+                    HomeIcon {
+                        width: 15; height: 15
+                        glyph: "lock"
+                        ink: launcher.remoteUnlockError ? theme.err : theme.lockbarInk
+                    }
+
+                    Text {
+                        text: {
+                            if (!launcher.remoteCanUnlock)
+                                return qsTr("远端已锁屏，需在被控端启用系统服务")
+                            if (launcher.remoteUnlockStatusText.length > 0)
+                                return launcher.remoteUnlockStatusText
+                            return qsTr("远端已锁屏")
+                        }
+                        color: launcher.remoteUnlockError ? theme.err : theme.lockbarInk
+                        font.family: theme.uiFont
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
+
+                    PfButton {
+                        visible: launcher.remoteCanUnlock && launcher.remoteHasUnlockSecret
                         darkMode: root.isDarkMode
-                        accent: root.accentColor
-                        remoteWidth: launcher.remoteVideoWidth
-                        remoteHeight: launcher.remoteVideoHeight
-                        remotePhysicalWidth: launcher.remotePhysicalWidth
-                        remotePhysicalHeight: launcher.remotePhysicalHeight
-                        resolutionText: launcher.remoteResolutionText
-                        resolutionMode: launcher.remoteResolutionMode
-                        bitrateMode: launcher.remoteBitrateMode
-                        bitrateKbps: launcher.remoteBitrateKbps
-                        targetBitrateKbps: launcher.remoteTargetBitrateKbps
-                        rxBitrateKbps: launcher.remoteRxBitrateKbps
-                        displayModes: launcher.remoteDisplayModes
-                        displayModeModified: launcher.remoteDisplayModeModified
-                        originalPhysicalWidth: launcher.remoteOriginalPhysicalWidth
-                        originalPhysicalHeight: launcher.remoteOriginalPhysicalHeight
-                        localScreenWidth: launcher.localScreenPhysicalWidth
-                        localScreenHeight: launcher.localScreenPhysicalHeight
-                        latencyMs: launcher.remoteLatencyMs
-                        rttMs: launcher.remoteRttMs
-                        latencyText: launcher.remoteLatencyText
-                        remoteStats: launcher.remoteSessionStats
-                        displays: launcher.remoteDisplays
-                        activeDisplayIndex: launcher.remoteActiveDisplayIndex
-                        displayCount: launcher.remoteDisplayCount
-                        activeDisplayLabel: launcher.remoteActiveDisplayLabel
-                        activeCodec: launcher.remoteActiveCodec
-                        activeChroma444: launcher.remoteActiveChroma444
-                        currentCodecSupports444: launcher.remoteCurrentCodecSupports444
-                        currentCodecSupports420: launcher.remoteCurrentCodecSupports420
-                        activeFormatLabel: launcher.remoteActiveFormatLabel
-                        availableFormats: launcher.remoteAvailableFormats
-                        connectionMode: launcher.remoteConnectionMode
-                        connectionDirectIp: launcher.remoteConnectionDirectIp
-                        canForceRelay: launcher.remoteCanForceRelay
-                        canRestoreDirect: launcher.remoteCanRestoreDirect
-                        connectionSwitching: launcher.remoteConnectionSwitching
-                        connectionSwitchTarget: launcher.remoteConnectionSwitchTarget
-                        audioActive: launcher.remoteAudioActive
-                        audioMuted: launcher.remoteAudioMuted
-                        systemKeysGrabbed: launcher.remoteSystemKeysGrabbed
-                        mouseLocked: launcher.remoteMouseLocked
-                        agentReady: launcher.agentSupported && launcher.remoteFrameReady && Boolean(launcher.agent && launcher.agent.hostAvailable)
-                        fullscreen: true
+                        kind: "cta"
+                        size: "mini"
+                        enabled: !launcher.remoteUnlockBusy
+                        busy: launcher.remoteUnlockBusy
+                        text: launcher.remoteUnlockBusy ? qsTr("解锁中…") : qsTr("解锁")
+                        onClicked: {
+                            launcher.unlockRemoteNow(false)
+                            root.requestActivate()
+                            Qt.callLater(launcher.focusRemoteSession)
+                        }
+                    }
 
-                        Behavior on y {
-                            NumberAnimation {
-                                duration: root.fullscreenToolbarShown ? 200 : 170
-                                easing.type: root.fullscreenToolbarShown ? Easing.OutCubic : Easing.InCubic
-                            }
-                        }
+                    PfButton {
+                        visible: launcher.remoteCanUnlock
+                        darkMode: root.isDarkMode
+                        kind: "glass"
+                        size: "mini"
+                        enabled: !launcher.remoteUnlockBusy
+                        text: launcher.remoteHasUnlockSecret ? qsTr("修改密码") : qsTr("解锁")
+                        onClicked: root.openInSessionUnlockDialog()
+                    }
 
-                        onYChanged: {
-                            if (!root.fullscreenToolbarShown && y <= -height + 0.5 && fullscreenToolbarWindow.visible) {
-                                fullscreenToolbar.closePopups()
-                                fullscreenToolbarWindow.visible = false
-                                if (root.active && root.isRemotePage)
-                                    launcher.focusRemoteSession()
-                            }
-                        }
-
-                        onPopupOpenChanged: {
-                            if (!popupOpen && root.isRemotePage) {
-                                root.requestActivate()
-                                Qt.callLater(launcher.focusRemoteSession)
-                            }
-                        }
-
-                        onDisplaySelected: (displayIndex) => {
-                            launcher.selectRemoteDisplay(displayIndex)
-                            root.requestActivate()
-                            launcher.focusRemoteSession()
-                            Qt.callLater(launcher.focusRemoteSession)
-                        }
-                        onFormatSelected: (codec, chroma444) => {
-                            launcher.selectRemoteFormat(codec, chroma444)
-                            root.requestActivate()
-                            launcher.focusRemoteSession()
-                            Qt.callLater(launcher.focusRemoteSession)
-                        }
-                        onResolutionModeSelected: (mode) => {
-                            launcher.setRemoteResolutionMode(mode)
-                            root.requestActivate()
-                            launcher.focusRemoteSession()
-                            Qt.callLater(launcher.focusRemoteSession)
-                        }
-                        onDisplayModeSelected: (width, height, refreshHz) => {
-                            launcher.setRemoteDisplayMode(width, height, refreshHz)
-                            root.requestActivate()
-                            launcher.focusRemoteSession()
-                            Qt.callLater(launcher.focusRemoteSession)
-                        }
-                        onRestoreDisplayModeRequested: {
-                            launcher.restoreRemoteDisplayMode()
-                            root.requestActivate()
-                            launcher.focusRemoteSession()
-                            Qt.callLater(launcher.focusRemoteSession)
-                        }
-                        onBitrateChanged: (bitrateKbps, fixedMode) => {
-                            launcher.setRemoteBitrate(bitrateKbps, fixedMode)
-                        }
-                        onForceRelayRequested: launcher.forceRemoteRelay()
-                        onRestoreDirectRequested: launcher.restoreRemoteDirect()
-                        onAudioMuteToggleRequested: {
-                            launcher.toggleRemoteAudioMute()
+                    PfButton {
+                        visible: launcher.remoteCanUnlock
+                        darkMode: root.isDarkMode
+                        kind: "glass"
+                        size: "mini"
+                        enabled: !launcher.remoteUnlockBusy
+                        text: "Ctrl+Alt+Del"
+                        onClicked: {
+                            launcher.sendRemoteCtrlAltDel()
                             root.requestActivate()
                             Qt.callLater(launcher.focusRemoteSession)
                         }
-                        onSystemKeysGrabToggleRequested: {
-                            launcher.toggleRemoteSystemKeysGrab()
-                            root.requestActivate()
-                            Qt.callLater(launcher.focusRemoteSession)
-                        }
-                        onRelativeMouseToggleRequested: {
-                            launcher.toggleRemoteRelativeMouse()
-                            root.requestActivate()
-                            Qt.callLater(launcher.focusRemoteSession)
-                        }
-                        onOneToOneRequested: root.requestRemoteOneToOne()
-                        onFullscreenToggleRequested: root.toggleRemoteFullscreen()
-                        onAgentRequested: root.toggleAgentBar()
                     }
                 }
             }
         }
     }
 
-    // MiniSkydive 同源透明叠加层（仅绘制屏幕标注、虚拟光标与点击波纹，绑定目标屏/远控画面）
+    // 3) Click-through File Drag-Drop Overlay (.dropzone + .dropcard)
+    Loader {
+        id: sessionDropOverlayLoader
+        active: root.visible
+            && !root.windowMinimized
+            && root.isRemotePage
+            && launcher.remoteSessionConnected
+            && root.remoteDropActive
+        sourceComponent: Component {
+            Window {
+                transientParent: root
+                flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+                color: "transparent"
+                visible: true
+                x: root.x + 14
+                y: root.y + Math.round(root.contentTopOffset) + 14
+                width: Math.max(80, root.width - 28)
+                height: Math.max(80, root.height - Math.round(root.contentTopOffset) - 28)
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 20
+                    color: theme.dropBg
+                    border.width: 2
+                    border.color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.78)
+                }
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: dropCardCol.implicitWidth + 56
+                    height: dropCardCol.implicitHeight + 40
+                    radius: 20
+                    color: theme.dropCardBg
+                    border.width: 1
+                    border.color: theme.rimC
+
+                    ColumnLayout {
+                        id: dropCardCol
+                        anchors.centerIn: parent
+                        spacing: 10
+
+                        HomeIcon {
+                            width: 26; height: 26
+                            glyph: "file"
+                            ink: theme.ink
+                            Layout.alignment: Qt.AlignHCenter
+                        }
+
+                        Text {
+                            text: qsTr("松开以发送至远端")
+                            color: theme.ink
+                            font.family: theme.uiFont
+                            font.pixelSize: 15
+                            font.weight: Font.Bold
+                            Layout.alignment: Qt.AlignHCenter
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4) Click-through Session Toast Notice (.glass.toast.rtoast: bottom 52px)
+    Loader {
+        id: sessionToastOverlayLoader
+        active: root.visible
+            && !root.windowMinimized
+            && root.isRemotePage
+            && launcher.remoteFrameReady
+            && root.activeSessionToastText.length > 0
+        sourceComponent: Component {
+            Window {
+                transientParent: root
+                flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+                color: "transparent"
+                visible: true
+                width: Math.min(root.width - 32, Math.ceil(toastInnerRow.implicitWidth + 30))
+                height: 40
+                x: root.x + Math.round((root.width - width) * 0.5)
+                y: root.y + root.height - height - 52
+
+                PfGlass {
+                    anchors.fill: parent
+                    darkMode: root.isDarkMode
+                    mode: "overlay"
+                    menuSurface: true
+                    glassRadius: 999
+                }
+
+                RowLayout {
+                    id: toastInnerRow
+                    anchors.centerIn: parent
+                    spacing: 9
+
+                    HomeIcon {
+                        width: 16; height: 16
+                        glyph: root.activeSessionToastIcon
+                        ink: root.activeSessionToastIconColor
+                    }
+
+                    Text {
+                        text: root.activeSessionToastText
+                        color: theme.ink
+                        font.family: theme.uiFont
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                        Layout.maximumWidth: root.width - 96
+                    }
+                }
+            }
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // AI Assistant Independent Topmost Windows
+    // ═════════════════════════════════════════════════════════════
     Loader {
         id: agentOverlayLoader
         active: launcher.agentSupported
-            && ((!launcher.agentInRemoteMode && launcher.agentBarEnabled)
-                || (launcher.agentInRemoteMode && root.isRemotePage && launcher.remoteViewportVisible))
+            && launcher.agentBarShouldShow
+            && (!launcher.agentInRemoteMode || (root.isRemotePage && launcher.remoteViewportVisible))
             && Boolean(launcher.agent && (launcher.agent.inkItems.length > 0 || launcher.agent.cursorVisible
                                           || launcher.agent.ripples.length > 0))
         sourceComponent: Component {
             AgentOverlayWindow {
                 id: agentOverlayWin
                 localDesktopMode: !launcher.agentInRemoteMode
-                transientParent: localDesktopMode ? null : root
+                transientParent: null
                 agent: launcher.agent
                 darkMode: root.isDarkMode
                 visible: true
                 onCaptureExclusionSyncRequested: (winObj, excluded) => launcher.setWindowCaptureExcluded(winObj, excluded)
 
-                readonly property int viewportInset: (windowChrome.maximized || root.remoteFullscreen || root.visibility === Window.FullScreen) ? 0 : 4
                 readonly property point viewportOrigin: remoteViewport.mapToItem(root.contentItem, 0, 0)
-                readonly property real hostW: Math.max(1, remoteViewport.width - viewportInset * 2)
-                readonly property real hostH: Math.max(1, remoteViewport.height - viewportInset)
+                readonly property real hostW: Math.max(1, remoteViewport.width)
+                readonly property real hostH: Math.max(1, remoteViewport.height)
                 readonly property rect fittedVideoRect: {
                     const fw = launcher.remoteVideoWidth
                     const fh = launcher.remoteVideoHeight
-                    if (fw <= 0 || fh <= 0) {
+                    if (fw <= 0 || fh <= 0)
                         return Qt.rect(0, 0, hostW, hostH)
-                    }
                     const scale = Math.min(hostW / fw, hostH / fh)
                     let vw = fw * scale
                     let vh = fh * scale
                     if (fw <= hostW && fh <= hostH && Math.abs(vw - fw) <= 2 && Math.abs(vh - fh) <= 2) {
-                        vw = fw
-                        vh = fh
+                        vw = fw; vh = fh
                     } else {
-                        vw = Math.round(vw)
-                        vh = Math.round(vh)
+                        vw = Math.round(vw); vh = Math.round(vh)
                     }
                     vw = Math.max(1, vw)
                     vh = Math.max(1, vh)
-                    const ox = Math.floor((hostW - vw) * 0.5)
-                    const oy = Math.floor((hostH - vh) * 0.5)
-                    return Qt.rect(ox, oy, vw, vh)
+                    return Qt.rect(Math.floor((hostW - vw) * 0.5), Math.floor((hostH - vh) * 0.5), vw, vh)
                 }
 
                 x: localDesktopMode
                     ? launcher.localAgentOverlayRect.x
-                    : (root.x + Math.round(viewportOrigin.x + viewportInset + fittedVideoRect.x))
+                    : (root.x + Math.round(viewportOrigin.x + fittedVideoRect.x))
                 y: localDesktopMode
                     ? launcher.localAgentOverlayRect.y
                     : (root.y + Math.round(viewportOrigin.y + fittedVideoRect.y))
@@ -575,18 +882,16 @@ ApplicationWindow {
         }
     }
 
-    // 独立点击穿透毛玻璃字幕窗口：始终锚定在悬浮条/悬浮球当前所在的显示器（彻底解决多屏拖动后字幕错位）
     Loader {
         id: agentCaptionLoader
         active: launcher.agentSupported
-            && ((!launcher.agentInRemoteMode && launcher.agentBarEnabled)
-                || (launcher.agentInRemoteMode && root.isRemotePage && launcher.remoteViewportVisible))
+            && launcher.agentBarShouldShow
+            && (!launcher.agentInRemoteMode || (root.isRemotePage && launcher.remoteViewportVisible))
             && Boolean(launcher.agent && launcher.agent.captionText.length > 0)
         sourceComponent: Component {
             AgentCaptionWindow {
-                id: agentCaptionWin
                 localDesktopMode: !launcher.agentInRemoteMode
-                transientParent: localDesktopMode ? null : root
+                transientParent: null
                 agent: launcher.agent
                 darkMode: root.isDarkMode
                 floatingBarVisible: Boolean(agentFloatingLoader.item && agentFloatingLoader.item.visible)
@@ -603,18 +908,17 @@ ApplicationWindow {
         }
     }
 
-    // MiniSkydive 统一悬浮条 / 悬浮球（未连远端或最小化时控本机，连上远端即原地切换为远端 AI 状态）
     Loader {
         id: agentFloatingLoader
-        active: launcher.agentSupported && launcher.agentBarEnabled
-            && (!launcher.agentInRemoteMode || (root.isRemotePage && launcher.remoteViewportVisible))
+        active: launcher.agentSupported && launcher.agentBarShouldShow
         sourceComponent: Component {
             AgentFloatingWindow {
                 localDesktopMode: !launcher.agentInRemoteMode
-                transientParent: localDesktopMode ? null : root
+                transientParent: null
                 agent: launcher.agent
                 targetLabel: launcher.activeAgentTargetLabel
                 targetBounds: launcher.localAgentOverlayRect
+                remoteWindowBounds: Qt.rect(root.x, root.y, Math.max(1, root.width), Math.max(1, root.height))
                 hasSavedPos: launcher.agentBarHasCustomPos
                 savedPillX: launcher.agentBarPosX
                 savedPillY: launcher.agentBarPosY
@@ -627,6 +931,10 @@ ApplicationWindow {
                 visible: true
                 onCaptureExclusionSyncRequested: (winObj, excluded) => launcher.setWindowCaptureExcluded(winObj, excluded)
                 onRestorePreviousForegroundRequested: launcher.restorePreviousForegroundWindow()
+                onRestoreRemoteSessionFocusRequested: {
+                    root.requestActivate()
+                    launcher.focusRemoteSession()
+                }
                 onPositionCommitted: (px, py) => launcher.saveAgentBarPosition(px, py)
                 onPositionResetRequested: launcher.resetAgentBarPosition()
                 onCompactOrbCommitted: compact => launcher.setAgentBarCompactOrb(compact)
@@ -646,25 +954,24 @@ ApplicationWindow {
         }
     }
 
-    // MiniSkydive 完整任务历史窗口
     Loader {
         id: agentHistoryLoader
-        active: launcher.agentSupported && root.agentHistoryOpen
+        active: launcher.agentSupported && !launcher.agentSuppressedByRemoteControl && root.agentHistoryOpen
         sourceComponent: Component {
             AgentHistoryWindow {
                 id: historyWin
-                transientParent: launcher.agentInRemoteMode ? root : null
+                transientParent: null
                 agent: launcher.agent
                 darkMode: root.isDarkMode
-                visible: launcher.agentInRemoteMode ? (root.visible && !root.windowMinimized) : true
-                Component.onCompleted: Qt.callLater(() => launcher.setWindowCaptureExcluded(historyWin, !launcher.agentInRemoteMode))
-                onVisibleChanged: if (visible) Qt.callLater(() => launcher.setWindowCaptureExcluded(historyWin, !launcher.agentInRemoteMode))
+                visible: true
+                Component.onCompleted: Qt.callLater(() => launcher.setWindowCaptureExcluded(historyWin, true))
+                onVisibleChanged: if (visible) Qt.callLater(() => launcher.setWindowCaptureExcluded(historyWin, true))
                 onClosing: root.agentHistoryOpen = false
             }
         }
     }
 
-    // 断开远程连接二次确认弹窗：按需懒加载，关闭即销毁全窗口透明 SwapChain。
+    // Close Remote Confirmation Window (hosted in top-level Window so it floats cleanly above WS_CHILD video)
     Loader {
         id: closeRemoteConfirmLoader
         active: root.closeRemoteConfirmOpen
@@ -721,7 +1028,6 @@ ApplicationWindow {
 
     TrayController {
         id: tray
-
         hostState: launcher.hostState
         hostPeer: launcher.hostPeer
         primaryAddress: root.formattedPrimaryAddress()
@@ -743,554 +1049,602 @@ ApplicationWindow {
         onQuitRequested: {
             root.quitting = true
             root.closeRemoteConfirmOpen = false
-            root.closeRemoteToolbarPopups()
-            root.closeFullscreenToolbarPopups()
-            root.hideFullscreenToolbarWindow()
+            root.closeSessionToolbarPopups()
             Qt.quit()
         }
     }
 
-    ColumnLayout {
-        id: mainLayout
+    AppToolTipStyle {
+        darkMode: root.isDarkMode
+        useWindowPopup: root.isRemotePage && Qt.platform.pluginName !== "offscreen"
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // Main Window Canvas: Full-Bleed Wallpaper + Pages + Floating Chrome
+    // ═════════════════════════════════════════════════════════════
+    PfWallpaper {
+        id: rootWallpaper
         anchors.fill: parent
-        spacing: 0
-        AppToolTipStyle {
+        visible: !(root.isRemotePage && launcher.remoteFrameReady)
+        darkMode: root.isDarkMode
+        z: 0
+    }
+
+    Item {
+        id: pageStage
+        anchors.fill: parent
+        z: 1
+
+        HomePage {
+            id: homePage
+            anchors.fill: parent
+            visible: !root.settingsOpen && !(root.activeTab === "remote" && launcher.hasActiveSession)
+            backend: launcher
             darkMode: root.isDarkMode
-            useWindowPopup: root.isRemotePage && Qt.platform.pluginName !== "offscreen"
+            accent: root.accentColor
+            showWallpaper: false
+            externalBackdrop: rootWallpaper
+            topBarOffset: root.contentTopOffset
+            onRequestServerAuth: mode => root.openServerAuthDialog(mode)
+            onRequestNetworkSettings: root.openNetworkSettings()
+            onRequestServiceSettings: root.openServiceSettings()
         }
 
-        CustomTitleBar {
-            id: titleBar
-            visible: !root.remoteFullscreen
-            Layout.fillWidth: true
-            Layout.preferredHeight: barHeight
-            chrome: windowChrome
-            targetWindow: root
-            titleText: root.title
-            showBrandWordmark: !launcher.hasActiveSession || root.width >= 580
-            darkMode: root.isDarkMode
-            onVisibleChanged: Qt.callLater(remoteViewport.syncRect)
-
-            leftContent: [
-                SessionTabBar {
-                    id: sessionTabs
-                    objectName: "titleBarSessionTabs"
-                    visible: launcher.hasActiveSession
-                    Layout.fillHeight: true
+        Loader {
+            id: settingsPageLoader
+            active: root.settingsOpen
+            visible: root.settingsOpen
+            anchors.fill: parent
+            onLoaded: {
+                if (item && item.backButtonItem)
+                    windowChrome.registerInteractiveItem(item.backButtonItem)
+            }
+            sourceComponent: Component {
+                SettingsPage {
+                    backend: launcher
                     darkMode: root.isDarkMode
                     accent: root.accentColor
-                    windowActive: titleBar.windowActive
-                    useWindowPopup: root.isRemotePage && Qt.platform.pluginName !== "offscreen"
-                    activeTab: root.activeTab
-                    settingsOpen: root.settingsOpen
-                    remoteLabel: launcher.remoteSessionLabel
-                    remotePlatform: launcher.remoteSessionPlatform
-                    remoteConnected: launcher.remoteSessionConnected
-                    remoteFrameReady: launcher.remoteFrameReady
-                    remoteStatus: launcher.remoteSessionStatus
-                    remoteStats: launcher.remoteSessionStats
-
-                    onHomeTabClicked: {
+                    currentTab: root.settingsInitialTab
+                    showWallpaper: false
+                    externalBackdrop: rootWallpaper
+                    topBarOffset: root.contentTopOffset
+                    onRequestServerAuth: mode => root.openServerAuthDialog(mode)
+                    onBackRequested: {
                         root.settingsOpen = false
-                        root.activeTab = "home"
-                        homePage.forceActiveFocus()
+                        root.settingsInitialTab = "display"
+                        if (root.activeTab === "remote" && launcher.hasActiveSession) {
+                            Qt.callLater(remoteViewport.syncRect)
+                            launcher.focusRemoteSession()
+                        } else {
+                            homePage.forceActiveFocus()
+                        }
                     }
-                    onRemoteTabClicked: {
-                        if (!launcher.hasActiveSession)
-                            return
-                        root.settingsOpen = false
-                        root.activeTab = "remote"
-                        Qt.callLater(remoteViewport.syncRect)
-                        launcher.focusRemoteSession()
-                    }
-                    onCloseRemoteRequested: root.requestCloseRemoteSession()
                 }
-            ]
+            }
+        }
 
-            rightContent: [
-                Rectangle {
-                    id: settingsButton
-                    objectName: "titleBarSettingsButton"
-                    property bool hitTestInteractive: true
-                    Layout.alignment: Qt.AlignVCenter
-                    implicitWidth: 34
-                    implicitHeight: 28
-                    radius: 6
-                    color: settingsArea.pressed
-                        ? titleBar.pressBg
-                        : (settingsArea.containsMouse || root.settingsOpen ? titleBar.hoverBg : "transparent")
+        // Remote Session Viewport (.rview + .cover)
+        Item {
+            id: remoteViewport
+            objectName: "remoteSessionViewport"
+            visible: !root.settingsOpen && root.activeTab === "remote" && launcher.hasActiveSession
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.topMargin: root.contentTopOffset
+            anchors.bottom: parent.bottom
 
-                    Behavior on color { ColorAnimation { duration: 90 } }
+            Rectangle {
+                anchors.fill: parent
+                visible: launcher.remoteFrameReady
+                color: "#000000"
+            }
+
+            function syncRect() {
+                if (!root.contentItem || width < 1 || height < 1)
+                    return
+                const pos = mapToItem(root.contentItem, 0, 0)
+                launcher.updateRemoteViewportRect(pos.x, pos.y, Math.max(1, width), Math.max(1, height))
+            }
+
+            onXChanged: syncRect()
+            onYChanged: syncRect()
+            onWidthChanged: syncRect()
+            onHeightChanged: syncRect()
+            Component.onCompleted: Qt.callLater(syncRect)
+
+            DropArea {
+                objectName: "remoteViewportDropArea"
+                anchors.fill: parent
+                enabled: launcher.remoteSessionConnected
+                onEntered: (drag) => {
+                    const ok = drag.hasUrls && launcher.remoteSessionConnected
+                    drag.accepted = ok
+                    root.remoteDropActive = ok
+                }
+                onExited: root.remoteDropActive = false
+                onDropped: (drop) => {
+                    root.remoteDropActive = false
+                    if (drop.hasUrls && launcher.remoteSessionConnected) {
+                        launcher.sendRemoteDroppedUrls(drop.urls)
+                        drop.acceptProposedAction()
+                    }
+                }
+            }
+
+            // Connecting Cover (.cover: 108x108 glass platform icon + rotating .conn-ring + cancel)
+            ColumnLayout {
+                anchors.centerIn: parent
+                visible: !launcher.remoteFrameReady
+                spacing: 0
+
+                Item {
+                    width: 108
+                    height: 108
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.bottomMargin: 22
+
+                    Rectangle {
+                        x: 10; y: 22; width: 88; height: 88; radius: 30
+                        color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, root.isDarkMode ? 0.24 : 0.16)
+                    }
+
+                    PfGlass {
+                        anchors.fill: parent
+                        darkMode: root.isDarkMode
+                        mode: "backdrop"
+                        backdropSource: rootWallpaper
+                        glassRadius: theme.rBig
+                    }
 
                     HomeIcon {
                         anchors.centerIn: parent
-                        width: 15
-                        height: 15
-                        glyph: "settings"
-                        ink: root.settingsOpen ? root.accentColor : titleBar.fgColor
+                        width: 44
+                        height: 44
+                        glyph: launcher.remoteSessionPlatform.length ? launcher.remoteSessionPlatform : "win"
+                        ink: theme.ink
                     }
 
-                    MouseArea {
-                        id: settingsArea
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton
-                        onClicked: {
-                            root.settingsOpen = !root.settingsOpen
-                            if (root.settingsOpen) {
-                                Qt.callLater(() => {
-                                    if (settingsPageLoader.item)
-                                        settingsPageLoader.item.forceActiveFocus()
-                                })
-                            } else if (root.activeTab === "remote" && launcher.hasActiveSession) {
-                                Qt.callLater(remoteViewport.syncRect)
-                                launcher.focusRemoteSession()
-                            } else {
-                                homePage.forceActiveFocus()
-                            }
-                        }
+                    PfSpinner {
+                        anchors.centerIn: parent
+                        size: 128
+                        strokeWidth: 2.2
+                        spinColor: theme.accent
                     }
-
-                    AppToolTip {
-                        objectName: "titleBarSettingsToolTip"
-                        darkMode: root.isDarkMode
-                        useWindowPopup: root.isRemotePage && Qt.platform.pluginName !== "offscreen"
-                        visible: settingsArea.containsMouse
-                        delay: 450
-                        text: root.settingsOpen ? qsTr("返回") : qsTr("设置")
-                        y: parent.height + 6
-                    }
-                }
-            ]
-        }
-
-        // 当前页面为远程画面（非全屏）时显示在标题栏下方的工具栏（无活跃远程会话时完全卸载）
-        Loader {
-            id: remoteToolbarLoader
-            active: launcher.hasActiveSession
-            visible: root.isRemotePage && !root.remoteFullscreen
-            Layout.fillWidth: true
-            Layout.preferredHeight: visible && item ? item.barHeight : 0
-            onVisibleChanged: Qt.callLater(remoteViewport.syncRect)
-            onHeightChanged: Qt.callLater(remoteViewport.syncRect)
-            sourceComponent: Component {
-                RemoteToolbar {
-                    id: remoteToolbar
-                    objectName: "remoteSessionToolbar"
-                    darkMode: root.isDarkMode
-                    accent: root.accentColor
-                    remoteWidth: launcher.remoteVideoWidth
-                    remoteHeight: launcher.remoteVideoHeight
-                    remotePhysicalWidth: launcher.remotePhysicalWidth
-                    remotePhysicalHeight: launcher.remotePhysicalHeight
-                    resolutionText: launcher.remoteResolutionText
-                    resolutionMode: launcher.remoteResolutionMode
-                    bitrateMode: launcher.remoteBitrateMode
-                    bitrateKbps: launcher.remoteBitrateKbps
-                    targetBitrateKbps: launcher.remoteTargetBitrateKbps
-                    rxBitrateKbps: launcher.remoteRxBitrateKbps
-                    displayModes: launcher.remoteDisplayModes
-                    displayModeModified: launcher.remoteDisplayModeModified
-                    originalPhysicalWidth: launcher.remoteOriginalPhysicalWidth
-                    originalPhysicalHeight: launcher.remoteOriginalPhysicalHeight
-                    localScreenWidth: launcher.localScreenPhysicalWidth
-                    localScreenHeight: launcher.localScreenPhysicalHeight
-                    latencyMs: launcher.remoteLatencyMs
-                    rttMs: launcher.remoteRttMs
-                    latencyText: launcher.remoteLatencyText
-                    remoteStats: launcher.remoteSessionStats
-                    displays: launcher.remoteDisplays
-                    activeDisplayIndex: launcher.remoteActiveDisplayIndex
-                    displayCount: launcher.remoteDisplayCount
-                    activeDisplayLabel: launcher.remoteActiveDisplayLabel
-                    activeCodec: launcher.remoteActiveCodec
-                    activeChroma444: launcher.remoteActiveChroma444
-                    currentCodecSupports444: launcher.remoteCurrentCodecSupports444
-                    currentCodecSupports420: launcher.remoteCurrentCodecSupports420
-                    activeFormatLabel: launcher.remoteActiveFormatLabel
-                    availableFormats: launcher.remoteAvailableFormats
-                    connectionMode: launcher.remoteConnectionMode
-                    connectionDirectIp: launcher.remoteConnectionDirectIp
-                    canForceRelay: launcher.remoteCanForceRelay
-                    canRestoreDirect: launcher.remoteCanRestoreDirect
-                    connectionSwitching: launcher.remoteConnectionSwitching
-                    connectionSwitchTarget: launcher.remoteConnectionSwitchTarget
-                    audioActive: launcher.remoteAudioActive
-                    audioMuted: launcher.remoteAudioMuted
-                    systemKeysGrabbed: launcher.remoteSystemKeysGrabbed
-                    mouseLocked: launcher.remoteMouseLocked
-                    agentReady: launcher.agentSupported && launcher.remoteFrameReady && Boolean(launcher.agent && launcher.agent.hostAvailable)
-                    fullscreen: root.remoteFullscreen
-
-                    onPopupOpenChanged: {
-                        if (!popupOpen && root.isRemotePage) {
-                            root.requestActivate()
-                            Qt.callLater(launcher.focusRemoteSession)
-                        }
-                    }
-                    onDisplaySelected: (displayIndex) => {
-                        launcher.selectRemoteDisplay(displayIndex)
-                        root.requestActivate()
-                        launcher.focusRemoteSession()
-                        Qt.callLater(launcher.focusRemoteSession)
-                    }
-                    onFormatSelected: (codec, chroma444) => {
-                        launcher.selectRemoteFormat(codec, chroma444)
-                        root.requestActivate()
-                        launcher.focusRemoteSession()
-                        Qt.callLater(launcher.focusRemoteSession)
-                    }
-                    onResolutionModeSelected: (mode) => {
-                        launcher.setRemoteResolutionMode(mode)
-                        root.requestActivate()
-                        launcher.focusRemoteSession()
-                        Qt.callLater(launcher.focusRemoteSession)
-                    }
-                    onDisplayModeSelected: (width, height, refreshHz) => {
-                        launcher.setRemoteDisplayMode(width, height, refreshHz)
-                        root.requestActivate()
-                        launcher.focusRemoteSession()
-                        Qt.callLater(launcher.focusRemoteSession)
-                    }
-                    onRestoreDisplayModeRequested: {
-                        launcher.restoreRemoteDisplayMode()
-                        root.requestActivate()
-                        launcher.focusRemoteSession()
-                        Qt.callLater(launcher.focusRemoteSession)
-                    }
-                    onBitrateChanged: (bitrateKbps, fixedMode) => {
-                        launcher.setRemoteBitrate(bitrateKbps, fixedMode)
-                    }
-                    onForceRelayRequested: launcher.forceRemoteRelay()
-                    onRestoreDirectRequested: launcher.restoreRemoteDirect()
-                    onAudioMuteToggleRequested: {
-                        launcher.toggleRemoteAudioMute()
-                        root.requestActivate()
-                        Qt.callLater(launcher.focusRemoteSession)
-                    }
-                    onSystemKeysGrabToggleRequested: {
-                        launcher.toggleRemoteSystemKeysGrab()
-                        root.requestActivate()
-                        Qt.callLater(launcher.focusRemoteSession)
-                    }
-                    onRelativeMouseToggleRequested: {
-                        launcher.toggleRemoteRelativeMouse()
-                        root.requestActivate()
-                        Qt.callLater(launcher.focusRemoteSession)
-                    }
-                    onOneToOneRequested: root.requestRemoteOneToOne()
-                    onFullscreenToggleRequested: root.toggleRemoteFullscreen()
-                    onAgentRequested: root.toggleAgentBar()
-                }
-            }
-        }
-
-        // 远端锁屏自动/一键解锁提示条（停靠于工具栏下方；全屏锁屏时同样显示，避免全屏无法解锁）
-        Rectangle {
-            id: remoteLockBanner
-            objectName: "remoteLockBanner"
-            visible: root.isRemotePage && launcher.hasActiveSession && launcher.remoteLocked
-            Layout.fillWidth: true
-            Layout.preferredHeight: visible ? 36 : 0
-            color: root.isDarkMode ? "#1b1d24" : "#eef4ff"
-            onVisibleChanged: Qt.callLater(remoteViewport.syncRect)
-            onHeightChanged: Qt.callLater(remoteViewport.syncRect)
-
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: 1
-                color: root.isDarkMode ? "#2c3140" : "#cddcf5"
-            }
-
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 12
-                anchors.rightMargin: 12
-                spacing: 8
-
-                HomeIcon {
-                    width: 14
-                    height: 14
-                    glyph: "lock"
-                    ink: launcher.remoteUnlockError
-                        ? (root.isDarkMode ? "#ff7b72" : "#c6372c")
-                        : root.accentColor
                 }
 
                 Text {
-                    Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    font.pixelSize: 12
-                    color: launcher.remoteUnlockError
-                        ? (root.isDarkMode ? "#ff9e96" : "#b82e25")
-                        : (root.isDarkMode ? "#eef0f4" : "#1c2028")
-                    text: {
-                        if (!launcher.remoteCanUnlock)
-                            return qsTr("远端处于锁屏状态，需在被控端启用 SYSTEM 系统服务才能操作锁屏")
-                        if (launcher.remoteUnlockStatusText.length)
-                            return launcher.remoteUnlockStatusText
-                        if (launcher.remoteHasUnlockSecret)
-                            return qsTr("远端已锁定 · 已保存本机加密解锁凭据")
-                        return qsTr("远端已锁定 · 可设置本机加密解锁密码以便下次自动解锁")
-                    }
+                    text: launcher.remoteSessionLabel.length ? launcher.remoteSessionLabel : qsTr("远程设备")
+                    color: theme.ink
+                    font.family: theme.uiFont
+                    font.pixelSize: theme.sizeSessionCover
+                    font.weight: Font.Bold
+                    Layout.alignment: Qt.AlignHCenter
                 }
 
-                Button {
-                    visible: launcher.remoteCanUnlock && launcher.remoteHasUnlockSecret
-                    enabled: !launcher.remoteUnlockBusy
-                    implicitHeight: 24
-                    leftPadding: 10
-                    rightPadding: 10
-                    text: launcher.remoteUnlockBusy ? qsTr("解锁中…") : qsTr("一键解锁")
-                    contentItem: Text {
-                        text: parent.text
-                        color: "#ffffff"
-                        font.pixelSize: 11
-                        font.weight: Font.DemiBold
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 6
-                        color: parent.enabled ? root.accentColor : Qt.alpha(root.accentColor, 0.45)
-                    }
-                    onClicked: launcher.unlockRemoteNow(false)
+                Text {
+                    objectName: "remoteConnectingStatus"
+                    text: launcher.remoteSessionStatus.length ? launcher.remoteSessionStatus : qsTr("正在连接…")
+                    color: theme.muted
+                    font.family: theme.uiFont
+                    font.pixelSize: 14
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    Layout.maximumWidth: 460
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: 8
                 }
 
-                Button {
-                    visible: launcher.remoteCanUnlock
-                    enabled: !launcher.remoteUnlockBusy
-                    implicitHeight: 24
-                    leftPadding: 9
-                    rightPadding: 9
-                    text: launcher.remoteHasUnlockSecret ? qsTr("修改密码") : qsTr("输入并保存解锁密码")
-                    contentItem: Text {
-                        text: parent.text
-                        color: root.isDarkMode ? "#eef0f4" : "#1c2028"
-                        font.pixelSize: 11
-                        font.weight: Font.Medium
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 6
-                        color: root.isDarkMode ? "#262a35" : "#ffffff"
-                        border.color: root.isDarkMode ? "#383d4c" : "#c8d4e6"
-                    }
-                    onClicked: {
-                        inSessionUnlockInput.text = ""
-                        inSessionUnlockWindow.errorText = ""
-                        inSessionUnlockWindow.unlockKind = launcher.remoteUnlockKind || "password"
-                        inSessionUnlockWindow.saveToLocal = true
-                        inSessionUnlockWindow.autoUnlock = launcher.remoteHasUnlockSecret ? launcher.remoteAutoUnlockEnabled : true
-                        inSessionUnlockWindow.showSecret = false
-                        inSessionUnlockWindow.x = root.x + Math.round((root.width - inSessionUnlockWindow.width) / 2)
-                        inSessionUnlockWindow.y = root.y + Math.round((root.height - inSessionUnlockWindow.height) / 2)
-                        inSessionUnlockWindow.show()
-                        inSessionUnlockWindow.requestActivate()
-                        Qt.callLater(() => inSessionUnlockInput.forceActiveFocus())
-                    }
-                }
-
-                Button {
-                    visible: launcher.remoteCanUnlock
-                    enabled: !launcher.remoteUnlockBusy
-                    implicitHeight: 24
-                    leftPadding: 8
-                    rightPadding: 8
-                    text: "Ctrl+Alt+Del"
-                    contentItem: Text {
-                        text: parent.text
-                        color: root.isDarkMode ? "#a7a9b4" : "#5d6572"
-                        font.family: "Cascadia Mono, Consolas, monospace"
-                        font.pixelSize: 11
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 6
-                        color: "transparent"
-                        border.color: root.isDarkMode ? "#383d4c" : "#c8d4e6"
-                    }
-                    onClicked: launcher.sendRemoteCtrlAltDel()
-                }
-            }
-        }
-
-        StackLayout {
-            id: mainStack
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            currentIndex: root.settingsOpen
-                ? 1
-                : ((root.activeTab === "remote" && launcher.hasActiveSession) ? 2 : 0)
-            onXChanged: remoteViewport.syncRect()
-            onYChanged: remoteViewport.syncRect()
-            onWidthChanged: remoteViewport.syncRect()
-            onHeightChanged: remoteViewport.syncRect()
-
-            HomePage {
-                id: homePage
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                backend: launcher
-                darkMode: root.isDarkMode
-                accent: root.accentColor
-            }
-
-            // 设置页按需懒加载：主页待机时释放全部设置控件、图标曲线网格与图标纹理。
-            Loader {
-                id: settingsPageLoader
-                active: root.settingsOpen
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                sourceComponent: Component {
-                    SettingsPage {
-                        id: settingsPage
-                        backend: launcher
-                        darkMode: root.isDarkMode
-                        accent: root.accentColor
-                        currentTab: root.settingsInitialTab
-                        onBackRequested: {
-                            root.settingsOpen = false
-                            root.settingsInitialTab = "display"
-                            if (root.activeTab === "remote" && launcher.hasActiveSession) {
-                                Qt.callLater(remoteViewport.syncRect)
-                                launcher.focusRemoteSession()
-                            } else {
-                                homePage.forceActiveFocus()
-                            }
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                id: remoteViewport
-                objectName: "remoteSessionViewport"
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                color: "#000000"
-
-                function syncRect() {
-                    if (!root.contentItem || width < 1 || height < 1)
-                        return
-                    const inset = (windowChrome.maximized || root.remoteFullscreen || root.visibility === Window.FullScreen) ? 0 : 4
-                    const pos = mapToItem(root.contentItem, 0, 0)
-                    const vw = Math.max(1, width - inset * 2)
-                    const vh = Math.max(1, height - inset)
-                    launcher.updateRemoteViewportRect(pos.x + inset, pos.y, vw, vh)
-                }
-
-                onXChanged: syncRect()
-                onYChanged: syncRect()
-                onWidthChanged: syncRect()
-                onHeightChanged: syncRect()
-                Component.onCompleted: Qt.callLater(syncRect)
-
-                // 首帧画面尚未就绪前显示简洁的深色连接等待界面，避免黑屏闪烁
-                ColumnLayout {
-                    anchors.centerIn: parent
-                    visible: !launcher.remoteFrameReady
-                    spacing: 14
-
-                    Rectangle {
-                        Layout.alignment: Qt.AlignHCenter
-                        implicitWidth: 56
-                        implicitHeight: 56
-                        radius: 16
-                        color: "#19191c"
-                        border.width: 1
-                        border.color: "#303036"
-
-                        HomeIcon {
-                            anchors.centerIn: parent
-                            width: 26
-                            height: 26
-                            glyph: launcher.remoteSessionPlatform.length ? launcher.remoteSessionPlatform : "device"
-                            ink: "#f2f3f6"
-                        }
-                    }
-
-                    Text {
-                        Layout.alignment: Qt.AlignHCenter
-                        text: launcher.remoteSessionLabel.length ? launcher.remoteSessionLabel : qsTr("远程设备")
-                        color: "#f2f3f6"
-                        font.pixelSize: 18
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        objectName: "remoteConnectingStatus"
-                        Layout.alignment: Qt.AlignHCenter
-                        Layout.maximumWidth: 460
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.WordWrap
-                        lineHeight: 1.35
-                        text: launcher.remoteSessionStatus.length ? launcher.remoteSessionStatus : qsTr("正在连接…")
-                        color: "#a7a9b4"
-                        font.pixelSize: 13
-                    }
-
-                    Button {
-                        id: cancelConnectButton
-                        objectName: "cancelRemoteConnectButton"
-                        Layout.alignment: Qt.AlignHCenter
-                        Layout.topMargin: 6
-                        implicitWidth: 112
-                        implicitHeight: 36
-                        hoverEnabled: true
-                        text: qsTr("取消连接")
-                        contentItem: Text {
-                            text: cancelConnectButton.text
-                            color: "#e6e7ec"
-                            font.pixelSize: 13
-                            font.weight: Font.Medium
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        background: Rectangle {
-                            radius: 9
-                            color: cancelConnectButton.down
-                                ? "#2c2c34"
-                                : (cancelConnectButton.hovered ? "#232329" : "#19191c")
-                            border.width: 1
-                            border.color: "#303036"
-                        }
-                        onClicked: launcher.closeRemoteSession()
-                    }
+                PfButton {
+                    objectName: "cancelRemoteConnectButton"
+                    darkMode: root.isDarkMode
+                    kind: "glass"
+                    size: "sm"
+                    text: qsTr("取消")
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: 26
+                    onClicked: launcher.closeRemoteSession()
                 }
             }
         }
     }
 
-    // 会话内锁屏解锁录入浮窗（独立 Window 浮于原生 Win32 视频子窗口之上）
+    // ═════════════════════════════════════════════════════════════
+    // Top Chrome: Transparent Floating .tr (Home/Settings) OR 42px .sbar (Session)
+    // ═════════════════════════════════════════════════════════════
+    CustomTitleBar {
+        id: titleBar
+        visible: !root.remoteFullscreen
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        z: 20
+        chrome: windowChrome
+        targetWindow: root
+        titleText: root.title
+        sessionBarMode: launcher.hasActiveSession
+        darkMode: root.isDarkMode
+        onVisibleChanged: Qt.callLater(remoteViewport.syncRect)
+
+        leftContent: [
+            SessionTabBar {
+                id: sessionTabs
+                objectName: "titleBarSessionTabs"
+                visible: launcher.hasActiveSession
+                Layout.alignment: Qt.AlignVCenter
+                darkMode: root.isDarkMode
+                accent: root.accentColor
+                windowActive: titleBar.windowActive
+                useWindowPopup: root.isRemotePage && Qt.platform.pluginName !== "offscreen"
+                activeTab: root.activeTab
+                settingsOpen: root.settingsOpen
+                remoteLabel: launcher.remoteSessionLabel
+                remotePlatform: launcher.remoteSessionPlatform
+                remoteConnected: launcher.remoteSessionConnected
+                remoteFrameReady: launcher.remoteFrameReady
+                remoteStatus: launcher.remoteSessionStatus
+                remoteStats: launcher.remoteSessionStats
+
+                onHomeTabClicked: {
+                    root.settingsOpen = false
+                    root.activeTab = "home"
+                    homePage.forceActiveFocus()
+                }
+                onRemoteTabClicked: {
+                    if (!launcher.hasActiveSession)
+                        return
+                    root.settingsOpen = false
+                    root.activeTab = "remote"
+                    Qt.callLater(remoteViewport.syncRect)
+                    launcher.focusRemoteSession()
+                }
+                onCloseRemoteRequested: root.requestCloseRemoteSession()
+            }
+        ]
+
+        rightContent: [
+            // 3-state Account Pill (.acct / .acct.login / .acct.srv)
+            Item {
+                id: accountButton
+                objectName: "titleBarAccountButton"
+                property bool hitTestInteractive: true
+                readonly property bool hasServerAddr: launcher.serverAddress.trim().length > 0
+                readonly property bool isLoginCta: !launcher.serverLoggedIn && hasServerAddr
+                readonly property bool isSrvWarn: !launcher.serverLoggedIn && !hasServerAddr
+                readonly property bool compactInSession: launcher.hasActiveSession
+
+                Layout.alignment: Qt.AlignVCenter
+                implicitHeight: compactInSession ? 28 : 34
+                implicitWidth: acctRow.implicitWidth + (launcher.serverLoggedIn ? 20 : 24)
+
+                // Accent CTA background when server configured & logged out (.acct.login)
+                Rectangle {
+                    visible: accountButton.isLoginCta
+                    anchors.fill: parent
+                    radius: 999
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: theme.accentTop }
+                        GradientStop { position: 1.0; color: theme.accent }
+                    }
+                    border.width: 1
+                    border.color: Qt.rgba(1, 1, 1, 0.36)
+                }
+
+                // Glass pill background when logged in or unconfigured (.acct / .acct.srv)
+                PfGlass {
+                    visible: !accountButton.isLoginCta && !accountButton.compactInSession
+                    anchors.fill: parent
+                    darkMode: root.isDarkMode
+                    mode: "overlay"
+                    strong: accountArea.containsMouse || accountMenu.open
+                    glassRadius: 999
+                    shadowStrength: 0.24
+                }
+
+                Rectangle {
+                    visible: !accountButton.isLoginCta && accountButton.compactInSession && (accountArea.containsMouse || accountMenu.open)
+                    anchors.fill: parent
+                    radius: 999
+                    color: theme.g1
+                }
+
+                RowLayout {
+                    id: acctRow
+                    anchors.centerIn: parent
+                    spacing: 8
+
+                    // Logged-in avatar + dot (.pill-av)
+                    Item {
+                        visible: launcher.serverLoggedIn
+                        width: 22
+                        height: 22
+                        Layout.leftMargin: -4
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: 11
+                            gradient: Gradient {
+                                GradientStop { position: 0.0; color: "#7AA8FF" }
+                                GradientStop { position: 1.0; color: "#6A5CFF" }
+                            }
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: launcher.serverUsername.length > 0
+                                    ? launcher.serverUsername.charAt(0).toUpperCase()
+                                    : "U"
+                                color: "#FFFFFF"
+                                font.family: theme.uiFont
+                                font.pixelSize: 11
+                                font.weight: Font.Bold
+                            }
+                        }
+
+                        PfDot {
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.rightMargin: -2
+                            anchors.bottomMargin: -2
+                            darkMode: root.isDarkMode
+                            status: launcher.signalingOnline ? "ok" : "warn"
+                            dotSize: 8
+                            halo: false
+                            outlineWidth: 2
+                            outlineColor: theme.wall
+                        }
+                    }
+
+                    HomeIcon {
+                        visible: accountButton.isSrvWarn
+                        width: 15; height: 15
+                        glyph: "globe"
+                        ink: theme.warn
+                    }
+
+                    HomeIcon {
+                        visible: accountButton.isLoginCta
+                        width: 15; height: 15
+                        glyph: "user"
+                        ink: theme.onAccent
+                    }
+
+                    Text {
+                        objectName: "titleBarAccountLabel"
+                        text: launcher.serverLoggedIn
+                            ? launcher.serverUsername
+                            : (accountButton.hasServerAddr ? qsTr("登录") : qsTr("填写中转服务器"))
+                        color: accountButton.isLoginCta
+                            ? theme.onAccent
+                            : (accountButton.isSrvWarn ? theme.warn : theme.ink)
+                        font.family: theme.uiFont
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                        Layout.maximumWidth: 148
+                    }
+
+                    HomeIcon {
+                        visible: launcher.serverLoggedIn && !accountButton.compactInSession
+                        width: 13; height: 13
+                        glyph: "chevd"
+                        ink: theme.muted
+                    }
+                }
+
+                MouseArea {
+                    id: accountArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    acceptedButtons: Qt.LeftButton
+                    onClicked: {
+                        if (!launcher.serverLoggedIn) {
+                            if (!accountButton.hasServerAddr)
+                                root.openNetworkSettings()
+                            else
+                                root.openServerAuthDialog("login")
+                        } else if (accountMenu.open) {
+                            accountMenu.close()
+                        } else {
+                            if (root.isRemotePage)
+                                root.activeTab = "home"
+                            const pt = accountButton.mapToItem(root.contentItem, accountButton.width - 240, accountButton.height + 8)
+                            accountMenu.popupAt(pt.x, pt.y)
+                        }
+                    }
+                }
+            },
+
+            // Settings Gear (.ib.glassy)
+            PfIconButton {
+                id: settingsButton
+                objectName: "titleBarSettingsButton"
+                property bool hitTestInteractive: true
+                Layout.alignment: Qt.AlignVCenter
+                darkMode: root.isDarkMode
+                size: launcher.hasActiveSession ? "sm" : "md"
+                glassy: !launcher.hasActiveSession
+                active: root.settingsOpen
+                glyph: "gear"
+                iconSize: launcher.hasActiveSession ? 16 : 17
+                tooltipText: root.settingsOpen ? qsTr("返回") : qsTr("设置")
+                onClicked: {
+                    root.settingsOpen = !root.settingsOpen
+                    if (root.settingsOpen) {
+                        Qt.callLater(() => {
+                            if (settingsPageLoader.item)
+                                settingsPageLoader.item.forceActiveFocus()
+                        })
+                    } else if (root.activeTab === "remote" && launcher.hasActiveSession) {
+                        Qt.callLater(remoteViewport.syncRect)
+                        launcher.focusRemoteSession()
+                    } else {
+                        homePage.forceActiveFocus()
+                    }
+                }
+            }
+        ]
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // Top-Right Account Dropdown Menu (D.account: 240px)
+    // ═════════════════════════════════════════════════════════════
+    PfMenu {
+        id: accountMenu
+        objectName: "titleBarAccountMenu"
+        darkMode: root.isDarkMode
+        menuWidth: 240
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.topMargin: 10
+            Layout.bottomMargin: 10
+            Layout.leftMargin: 10
+            Layout.rightMargin: 10
+            spacing: 10
+
+            Item {
+                width: 34; height: 34
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 17
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: "#7AA8FF" }
+                        GradientStop { position: 1.0; color: "#6A5CFF" }
+                    }
+                    Text {
+                        anchors.centerIn: parent
+                        text: launcher.serverUsername.length > 0
+                            ? launcher.serverUsername.charAt(0).toUpperCase()
+                            : "U"
+                        color: "#FFFFFF"
+                        font.family: theme.uiFont
+                        font.pixelSize: 14
+                        font.weight: Font.Bold
+                    }
+                }
+                PfDot {
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.rightMargin: -1
+                    anchors.bottomMargin: -1
+                    darkMode: root.isDarkMode
+                    status: launcher.signalingOnline ? "ok" : "warn"
+                    dotSize: 8
+                    halo: false
+                    outlineWidth: 2
+                    outlineColor: theme.wall
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+                Text {
+                    text: launcher.serverUsername
+                    color: theme.ink
+                    font.family: theme.uiFont
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+                Text {
+                    text: launcher.serverAddress
+                    color: theme.muted
+                    font.family: theme.uiFont
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.leftMargin: 8; Layout.rightMargin: 8
+            Layout.topMargin: 4; Layout.bottomMargin: 4
+            height: 1; color: theme.hair
+        }
+
+        PfMenuItem {
+            objectName: "accountMenuOpenWebButton"
+            darkMode: root.isDarkMode
+            iconGlyph: "ext"
+            text: qsTr("打开网页")
+            onTriggered: {
+                accountMenu.close()
+                launcher.openServerWebPortal()
+            }
+        }
+
+        PfMenuItem {
+            objectName: "accountMenuNetworkButton"
+            darkMode: root.isDarkMode
+            iconGlyph: "globe"
+            text: qsTr("网络与账号设置")
+            onTriggered: {
+                accountMenu.close()
+                root.openNetworkSettings()
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.leftMargin: 8; Layout.rightMargin: 8
+            Layout.topMargin: 4; Layout.bottomMargin: 4
+            height: 1; color: theme.hair
+        }
+
+        PfMenuItem {
+            objectName: "accountMenuLogoutButton"
+            darkMode: root.isDarkMode
+            iconGlyph: "logout"
+            danger: true
+            text: qsTr("退出登录")
+            onTriggered: {
+                accountMenu.close()
+                launcher.logoutServerAccount()
+            }
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // Server Login / Register Modal Dialog (D.login)
+    // ═════════════════════════════════════════════════════════════
+    ServerAuthDialog {
+        id: serverAuthDialog
+        backend: launcher
+        darkMode: root.isDarkMode
+        accent: root.accentColor
+        backdropSource: pageStage
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // In-Session Remote Lock Unlock Modal Window (D.rUnlock: 400px)
+    // ═════════════════════════════════════════════════════════════
     Window {
         id: inSessionUnlockWindow
         transientParent: root
         modality: Qt.WindowModal
-        flags: Qt.Dialog | Qt.WindowTitleHint | Qt.WindowCloseButtonHint
-        title: qsTr("远程锁屏解锁")
-        width: 400
-        height: 316
-        minimumWidth: 360
-        minimumHeight: 292
-        color: root.isDarkMode ? "#19191c" : "#ffffff"
+        flags: Qt.Tool | Qt.FramelessWindowHint
+        color: "transparent"
         visible: false
+        x: root.x
+        y: root.y
+        width: Math.max(1, root.width)
+        height: Math.max(1, root.height)
 
         property string unlockKind: "password"
         property bool saveToLocal: true
         property bool autoUnlock: true
-        property bool showSecret: false
         property string errorText: ""
 
         onVisibleChanged: {
             if (!visible) {
                 inSessionUnlockInput.text = ""
                 errorText = ""
-                showSecret = false
+                inSessionUnlockInput.passwordRevealed = false
                 if (root.isRemotePage) {
                     root.requestActivate()
                     Qt.callLater(launcher.focusRemoteSession)
@@ -1298,157 +1652,105 @@ ApplicationWindow {
             }
         }
 
-        ColumnLayout {
+        PfDialog {
             anchors.fill: parent
-            anchors.margins: 18
-            spacing: 11
+            darkMode: root.isDarkMode
+            surfaceMode: "overlay"
+            open: inSessionUnlockWindow.visible
+            dialogWidth: 400
+            title: qsTr("解锁远端")
+            onClosed: inSessionUnlockWindow.close()
 
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("输入远端 Windows 解锁密码或 PIN 码（仅在本机 DPAPI 加密保存，绝不留在被控端）")
-                color: root.isDarkMode ? "#a7a9b4" : "#5d6572"
-                font.pixelSize: 12
-                lineHeight: 1.35
-                wrapMode: Text.Wrap
+            PfSegmented {
+                Layout.topMargin: 16
+                Layout.bottomMargin: 12
+                darkMode: root.isDarkMode
+                currentValue: inSessionUnlockWindow.unlockKind
+                options: [
+                    { value: "password", label: qsTr("密码") },
+                    { value: "pin",      label: "PIN" }
+                ]
+                onActivated: val => { inSessionUnlockWindow.unlockKind = String(val) }
             }
 
-            RowLayout {
+            PfTextField {
+                id: inSessionUnlockInput
                 Layout.fillWidth: true
-                spacing: 8
-                Repeater {
-                    model: [
-                        { id: "password", label: qsTr("系统密码（回车）") },
-                        { id: "pin", label: qsTr("Windows PIN 码") }
-                    ]
-                    delegate: AbstractButton {
-                        id: sessKindBtn
-                        required property var modelData
-                        readonly property bool selected: inSessionUnlockWindow.unlockKind === modelData.id
-                        Layout.fillWidth: true
-                        implicitHeight: 32
-                        background: Rectangle {
-                            radius: 8
-                            color: sessKindBtn.selected
-                                ? Qt.alpha(root.accentColor, root.isDarkMode ? 0.24 : 0.14)
-                                : (root.isDarkMode ? "#131315" : "#f1f3f7")
-                            border.width: sessKindBtn.selected ? 1.5 : 1
-                            border.color: sessKindBtn.selected ? root.accentColor : (root.isDarkMode ? "#303036" : "#dce0e6")
-                        }
-                        contentItem: Text {
-                            text: sessKindBtn.modelData.label
-                            color: sessKindBtn.selected ? root.accentColor : (root.isDarkMode ? "#f2f3f6" : "#20252d")
-                            font.pixelSize: 12
-                            font.weight: sessKindBtn.selected ? Font.DemiBold : Font.Normal
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        onClicked: inSessionUnlockWindow.unlockKind = sessKindBtn.modelData.id
-                    }
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 6
-                TextField {
-                    id: inSessionUnlockInput
-                    Layout.fillWidth: true
-                    implicitHeight: 38
-                    font.pixelSize: 14
-                    maximumLength: 128
-                    color: root.isDarkMode ? "#f2f3f6" : "#20252d"
-                    placeholderText: inSessionUnlockWindow.unlockKind === "pin" ? qsTr("输入 PIN 码") : qsTr("输入登录密码")
-                    echoMode: inSessionUnlockWindow.showSecret ? TextInput.Normal : TextInput.Password
-                    passwordMaskDelay: 0
-                    inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
-                    background: Rectangle {
-                        radius: 8
-                        color: root.isDarkMode ? "#131315" : "#f6f7fa"
-                        border.color: parent.activeFocus ? root.accentColor : (root.isDarkMode ? "#303036" : "#dce0e6")
-                    }
-                    onTextEdited: inSessionUnlockWindow.errorText = ""
-                    onAccepted: if (inSessionUnlockConfirm.enabled) inSessionUnlockConfirm.clicked()
-                }
-                Button {
-                    implicitWidth: 36
-                    implicitHeight: 38
-                    contentItem: Item {
-                        HomeIcon {
-                            anchors.centerIn: parent
-                            width: 16
-                            height: 16
-                            glyph: inSessionUnlockWindow.showSecret ? "eye" : "eye-off"
-                            ink: root.isDarkMode ? "#a7a9b4" : "#5d6572"
-                        }
-                    }
-                    background: Rectangle {
-                        radius: 8
-                        color: root.isDarkMode ? "#202024" : "#f1f3f7"
-                        border.color: root.isDarkMode ? "#303036" : "#dce0e6"
-                    }
-                    onClicked: inSessionUnlockWindow.showSecret = !inSessionUnlockWindow.showSecret
-                }
+                darkMode: root.isDarkMode
+                iconGlyph: "lock"
+                passwordField: true
+                maximumLength: 128
+                error: inSessionUnlockWindow.errorText.length > 0
+                placeholderText: inSessionUnlockWindow.unlockKind === "pin"
+                    ? qsTr("远端电脑的 PIN")
+                    : qsTr("远端电脑的登录密码")
+                onTextEdited: inSessionUnlockWindow.errorText = ""
+                onAccepted: if (inSessionUnlockConfirm.enabled) inSessionUnlockConfirm.clicked()
             }
 
             RowLayout {
                 visible: launcher.remoteSessionDeviceId.length > 0
                 Layout.fillWidth: true
-                spacing: 12
+                Layout.topMargin: 14
+                spacing: 10
 
-                CheckBox {
+                PfSwitch {
+                    darkMode: root.isDarkMode
                     checked: inSessionUnlockWindow.saveToLocal
-                    text: qsTr("加密保存在本机")
-                    onToggled: inSessionUnlockWindow.saveToLocal = checked
+                    onToggled: val => { inSessionUnlockWindow.saveToLocal = val }
+                }
+                Text {
+                    text: qsTr("记住密码")
+                    color: theme.ink
+                    font.family: theme.uiFont
+                    font.pixelSize: 13
                 }
 
-                CheckBox {
+                Item { width: 12 }
+
+                PfSwitch {
+                    darkMode: root.isDarkMode
                     enabled: inSessionUnlockWindow.saveToLocal
                     checked: inSessionUnlockWindow.saveToLocal && inSessionUnlockWindow.autoUnlock
-                    text: qsTr("下次自动解锁")
-                    onToggled: inSessionUnlockWindow.autoUnlock = checked
+                    onToggled: val => { inSessionUnlockWindow.autoUnlock = val }
+                }
+                Text {
+                    text: qsTr("自动解锁")
+                    color: theme.ink
+                    opacity: inSessionUnlockWindow.saveToLocal ? 1.0 : 0.45
+                    font.family: theme.uiFont
+                    font.pixelSize: 13
                 }
             }
 
             Text {
                 objectName: "inSessionUnlockErrorText"
                 visible: inSessionUnlockWindow.errorText.length > 0
-                Layout.fillWidth: true
                 text: inSessionUnlockWindow.errorText
-                color: root.isDarkMode ? "#ff9e96" : "#b82e25"
+                color: theme.err
+                font.family: theme.uiFont
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                Layout.topMargin: 12
             }
 
-            Item { Layout.fillHeight: true }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                Item { Layout.fillWidth: true }
-                Button {
-                    implicitWidth: 74
-                    implicitHeight: 34
+            actionsData: [
+                Item { Layout.fillWidth: true },
+                PfButton {
+                    darkMode: root.isDarkMode
+                    kind: "glass"
+                    size: "sm"
                     text: qsTr("取消")
                     onClicked: inSessionUnlockWindow.close()
-                }
-                Button {
+                },
+                PfButton {
                     id: inSessionUnlockConfirm
-                    implicitWidth: 96
-                    implicitHeight: 34
+                    darkMode: root.isDarkMode
+                    kind: "cta"
+                    size: "sm"
                     enabled: inSessionUnlockInput.text.length > 0 && !launcher.remoteUnlockBusy
-                    text: qsTr("立即解锁")
-                    contentItem: Text {
-                        text: parent.text
-                        color: "#ffffff"
-                        font.pixelSize: 13
-                        font.weight: Font.DemiBold
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 8
-                        color: parent.enabled ? root.accentColor : Qt.alpha(root.accentColor, 0.45)
-                    }
+                    text: qsTr("解锁")
                     onClicked: {
                         const sec = inSessionUnlockInput.text
                         inSessionUnlockWindow.errorText = ""
@@ -1464,15 +1766,17 @@ ApplicationWindow {
                         } else {
                             inSessionUnlockWindow.errorText = launcher.remoteUnlockStatusText.length
                                 ? launcher.remoteUnlockStatusText
-                                : qsTr("解锁密码格式无效或当前无法解锁，请检查后重试")
+                                : qsTr("解锁失败，请检查密码")
                         }
                     }
                 }
-            }
+            ]
         }
     }
 
-    // 绿色便携版首次启动权限引导（安装版已默认注册 SYSTEM 服务，不会弹出；选择后持久化不再重复打扰）
+    // ═════════════════════════════════════════════════════════════
+    // Portable First-Run System Service Onboarding Dialog (D.service)
+    // ═════════════════════════════════════════════════════════════
     Loader {
         id: serviceGuideLoader
         objectName: "serviceGuideLoader"
@@ -1484,7 +1788,6 @@ ApplicationWindow {
             && !root.isRemotePage
         sourceComponent: Component {
             ServiceGuideDialog {
-                id: serviceGuideDialog
                 objectName: "serviceGuideDialog"
                 anchors.fill: parent
                 darkMode: root.isDarkMode

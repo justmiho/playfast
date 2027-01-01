@@ -31,12 +31,33 @@ qt_add_qml_module(playfast_ui
     NO_PLUGIN
     OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/Playfast
     QML_FILES
+        Theme.qml
+        PfWallpaper.qml
+        PfGlass.qml
+        PfBrandMark.qml
+        PfDot.qml
+        PfSpinner.qml
+        PfChip.qml
+        PfButton.qml
+        PfIconButton.qml
+        PfTextField.qml
+        PfSwitch.qml
+        PfSegmented.qml
+        PfOptionGroup.qml
+        PfSlider.qml
+        PfProgressBar.qml
+        PfKbd.qml
+        PfBanner.qml
+        PfDialog.qml
+        PfMenu.qml
+        PfMenuItem.qml
         Main.qml
         CustomTitleBar.qml
         RemoteToolbar.qml
         SessionTabBar.qml
         HomePage.qml
         SettingsPage.qml
+        ServerAuthDialog.qml
         AgentSettingsPanel.qml
         AgentFloatingWindow.qml
         AgentCaptionWindow.qml
@@ -68,7 +89,7 @@ qt_add_qml_module(playfast_ui
 )
 
 target_include_directories(playfast_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(playfast_ui PRIVATE Qt6::Quick Qt6::QuickControls2 playfast::identity playfast::client_common playfast::builtin_server)
+target_link_libraries(playfast_ui PRIVATE Qt6::Quick Qt6::QuickControls2 playfast::identity playfast::https_client playfast::client_common playfast::builtin_server)
 if(WIN32)
     if(PLAYFAST_BUILD_AGENT)
         target_compile_definitions(playfast_ui PRIVATE PF_AGENT_UI=1)

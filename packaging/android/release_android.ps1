@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Playfast Android 控制端依赖构建、单元测试、签名审计、APK 打包与统一 manifest 合并脚本。
 .DESCRIPTION
@@ -14,7 +14,6 @@ param(
     [int]$VersionCode = 0,
     [string]$OutDir = "",
     [string]$DefaultServerAddress = "",
-    [string]$DefaultServerKey = "",
     [string]$AndroidHome = "D:\Android\Sdk",
     [string]$NdkVersion = "27.3.13750724",
     [string]$KeystorePath = "",
@@ -155,9 +154,6 @@ $gradleArgs = @(
 )
 if (-not [string]::IsNullOrWhiteSpace($DefaultServerAddress)) {
     $gradleArgs += "-PPF_DEFAULT_SERVER_ADDRESS=$DefaultServerAddress"
-}
-if (-not [string]::IsNullOrWhiteSpace($DefaultServerKey)) {
-    $gradleArgs += "-PPF_DEFAULT_SERVER_KEY=$DefaultServerKey"
 }
 if (-not [string]::IsNullOrWhiteSpace($KeystorePath)) {
     $gradleArgs += "-PPF_ANDROID_KEYSTORE_PATH=$KeystorePath"

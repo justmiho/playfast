@@ -42,6 +42,7 @@ class AgentController : public QObject {
     // Persistent Goal Mode (continuous goal execution bar)
     Q_PROPERTY(QString goalText READ goalText NOTIFY goalChanged)
     Q_PROPERTY(QString goalState READ goalState NOTIFY goalChanged)
+    Q_PROPERTY(int goalRound READ goalRound NOTIFY goalChanged)
     Q_PROPERTY(bool hasGoal READ hasGoal NOTIFY goalChanged)
     Q_PROPERTY(bool goalRunning READ goalRunning NOTIFY goalChanged)
     Q_PROPERTY(bool goalBarShown READ goalBarShown WRITE setGoalBarShown NOTIFY goalChanged)
@@ -68,11 +69,20 @@ class AgentController : public QObject {
     Q_PROPERTY(QVariantList slowModelPool READ slowModelPool NOTIFY settingsChanged)
     Q_PROPERTY(QString fastProviderId READ fastProviderId NOTIFY settingsChanged)
     Q_PROPERTY(QString fastModel READ fastModel NOTIFY settingsChanged)
+    Q_PROPERTY(QString fastReasoningEffort READ fastReasoningEffort NOTIFY settingsChanged)
+    Q_PROPERTY(QStringList fastSupportedEfforts READ fastSupportedEfforts NOTIFY settingsChanged)
+    Q_PROPERTY(QString fastMinEnabledEffort READ fastMinEnabledEffort NOTIFY settingsChanged)
+    Q_PROPERTY(bool fastSupportsThinking READ fastSupportsThinking NOTIFY settingsChanged)
+    Q_PROPERTY(bool fastSupportsDisable READ fastSupportsDisable NOTIFY settingsChanged)
     Q_PROPERTY(bool fastIsRealtime READ fastIsRealtime NOTIFY settingsChanged)
     Q_PROPERTY(QString slowMode READ slowMode NOTIFY settingsChanged)
     Q_PROPERTY(QString slowProviderId READ slowProviderId NOTIFY settingsChanged)
     Q_PROPERTY(QString slowModel READ slowModel NOTIFY settingsChanged)
     Q_PROPERTY(QString slowReasoningEffort READ slowReasoningEffort NOTIFY settingsChanged)
+    Q_PROPERTY(QStringList slowSupportedEfforts READ slowSupportedEfforts NOTIFY settingsChanged)
+    Q_PROPERTY(QString slowMinEnabledEffort READ slowMinEnabledEffort NOTIFY settingsChanged)
+    Q_PROPERTY(bool slowSupportsThinking READ slowSupportsThinking NOTIFY settingsChanged)
+    Q_PROPERTY(bool slowSupportsDisable READ slowSupportsDisable NOTIFY settingsChanged)
     Q_PROPERTY(bool playbookEnabled READ playbookEnabled NOTIFY settingsChanged)
     Q_PROPERTY(int playbookCount READ playbookCount NOTIFY stateChanged)
     Q_PROPERTY(bool hasPlaybookToast READ hasPlaybookToast NOTIFY replyChanged)
@@ -97,6 +107,7 @@ class AgentController : public QObject {
     Q_PROPERTY(bool routeRepliesToCaptions READ routeRepliesToCaptions NOTIFY settingsChanged)
     Q_PROPERTY(bool ttsEnabled READ ttsEnabled NOTIFY settingsChanged)
     Q_PROPERTY(int maxStepsPerTask READ maxStepsPerTask NOTIFY settingsChanged)
+    Q_PROPERTY(int contextMaxTokens READ contextMaxTokens NOTIFY settingsChanged)
     Q_PROPERTY(int clickHoverMs READ clickHoverMs NOTIFY settingsChanged)
     Q_PROPERTY(int clickHoldMs READ clickHoldMs NOTIFY settingsChanged)
     Q_PROPERTY(bool gameClickMode READ gameClickMode NOTIFY settingsChanged)
@@ -114,6 +125,7 @@ public:
     bool isLocalMode() const { return m_localMode; }
     void setSendCallback(SendLineFn fn);
     void reloadSettingsFromDisk();
+    Q_INVOKABLE void refreshLocalPlaybookCountFromDisk();
 
     // Lifecycle hooks called by SessionLauncher
     void onRemoteConnected();
@@ -144,6 +156,7 @@ public:
 
     QString goalText() const { return QString::fromStdString(m_reducer.state().goal_text); }
     QString goalState() const { return QString::fromStdString(m_reducer.state().goal_state); }
+    int goalRound() const { return m_reducer.state().goal_round; }
     bool hasGoal() const { return m_reducer.state().has_goal(); }
     bool goalRunning() const { return m_reducer.state().goal_running(); }
     bool goalBarShown() const { return m_reducer.state().goal_bar_shown || m_reducer.state().has_goal(); }
@@ -168,13 +181,28 @@ public:
     QVariantList slowModelPool() const;
     QString fastProviderId() const { return m_settings.fastProviderId; }
     QString fastModel() const { return m_settings.fastModel; }
+    QString fastReasoningEffort() const { return m_settings.fastReasoningEffort; }
+    QStringList fastSupportedEfforts() const;
+    QString fastMinEnabledEffort() const;
+    bool fastSupportsThinking() const;
+    bool fastSupportsDisable() const;
     bool fastIsRealtime() const;
     QString slowMode() const { return m_settings.slowMode; }
     QString slowProviderId() const { return m_settings.slowProviderId; }
     QString slowModel() const { return m_settings.slowModel; }
     QString slowReasoningEffort() const { return m_settings.slowReasoningEffort; }
+    QStringList slowSupportedEfforts() const;
+    QString slowMinEnabledEffort() const;
+    bool slowSupportsThinking() const;
+    bool slowSupportsDisable() const;
     bool playbookEnabled() const { return m_settings.playbookEnabled; }
-    int playbookCount() const { return m_reducer.state().playbook_count; }
+    int playbookCount() const
+    {
+        if (m_localMode && (!m_reducer.state().session_connected || !m_reducer.state().host_available)) {
+            return m_offlineLocalPlaybookCount;
+        }
+        return m_reducer.state().playbook_count;
+    }
     bool hasPlaybookToast() const { return m_reducer.state().has_playbook_toast(); }
     QString playbookToastId() const { return QString::fromStdString(m_reducer.state().playbook_toast_id); }
     QString playbookToastLabel() const { return QString::fromStdString(m_reducer.state().playbook_toast_label); }
@@ -197,6 +225,7 @@ public:
     bool routeRepliesToCaptions() const { return m_settings.routeRepliesToCaptions; }
     bool ttsEnabled() const { return m_settings.ttsEnabled; }
     int maxStepsPerTask() const { return m_settings.maxStepsPerTask; }
+    int contextMaxTokens() const { return m_settings.contextMaxTokens; }
     int clickHoverMs() const { return m_settings.clickHoverMs; }
     int clickHoldMs() const { return m_settings.clickHoldMs; }
     bool gameClickMode() const { return m_settings.clickHoldMs >= 20; }
@@ -227,6 +256,10 @@ public:
     Q_INVOKABLE void setRouteRepliesToCaptions(bool on);
     Q_INVOKABLE void setTtsEnabled(bool on);
     Q_INVOKABLE void setMaxStepsPerTask(int steps);
+    Q_INVOKABLE void setContextMaxTokens(int tokens);
+    Q_INVOKABLE void stageTaskLimits(int contextMaxTokens, int maxStepsPerTask);
+    Q_INVOKABLE QString snapEffort(const QString &effort, const QStringList &supportedEfforts,
+                                   const QString &minEnabledEffort, bool isSlowSlot) const;
     Q_INVOKABLE void setClickTiming(int hoverMs, int holdMs);
     Q_INVOKABLE void setGameClickMode(bool gameCompatible);
     Q_INVOKABLE void setRemoteEscStop(bool on);
@@ -243,14 +276,19 @@ public:
     Q_INVOKABLE QString saveProviderChannel(const QString &id, const QString &name, const QString &dialect,
                                             const QString &baseUrl, const QStringList &models,
                                             const QString &plainApiKey, bool clearApiKey, bool enabled = true,
-                                            bool deferCommit = false);
+                                            bool deferCommit = false, const QString &thinkingFormat = QString());
     Q_INVOKABLE void removeProviderChannel(const QString &id);
     Q_INVOKABLE void fetchProviderModels(const QString &channelId, const QString &draftBaseUrl,
-                                         const QString &draftPlainApiKey, bool skipSavedFallback = false);
+                                         const QString &draftPlainApiKey, bool skipSavedFallback = false,
+                                         const QString &draftDialect = QString());
     Q_INVOKABLE void selectFastBrain(const QString &providerId, const QString &model);
+    Q_INVOKABLE void setFastReasoningEffort(const QString &effort);
     Q_INVOKABLE void selectSlowBrain(const QString &mode, const QString &providerId, const QString &model,
                                      const QString &reasoningEffort);
     Q_INVOKABLE void setSlowReasoningEffort(const QString &effort);
+    Q_INVOKABLE QVariantMap inferModelThinkingProfile(const QString &model, const QString &dialect,
+                                                      const QString &thinkingFormat = QStringLiteral("auto"),
+                                                      const QString &baseUrl = QString()) const;
     Q_INVOKABLE void setPlaybookEnabled(bool on);
     Q_INVOKABLE void clearPlaybook();
     Q_INVOKABLE void undoPlaybookToast();
@@ -280,6 +318,7 @@ private:
     void stopNativeTts();
 
     bool m_localMode = false;
+    int m_offlineLocalPlaybookCount = 0;
     SendLineFn m_sendLine;
     AgentSettings m_settings;
     pf::client::AgentProtocolReducer m_reducer;

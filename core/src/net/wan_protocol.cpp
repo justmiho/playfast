@@ -9,6 +9,7 @@
 #include <openssl/param_build.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <openssl/x509.h>
 
 #include <algorithm>
@@ -413,20 +414,106 @@ std::string mask_server_key(std::string_view server_key)
     return "****(id=" + keys.key_id_hex + ")";
 }
 
+bool parse_signal_credential_token(std::string_view token, uint64_t &out_cred_id, std::string &out_secret32)
+{
+    token = trim_ws(token);
+    if (!pf::valid_signal_credential_token(token)) {
+        return false;
+    }
+    uint64_t id = 0;
+    for (size_t i = 4; i < 20; ++i) {
+        const char c = token[i];
+        uint8_t nib = 0;
+        if (c >= '0' && c <= '9') {
+            nib = static_cast<uint8_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            nib = static_cast<uint8_t>(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            nib = static_cast<uint8_t>(c - 'A' + 10);
+        } else {
+            return false;
+        }
+        id = (id << 4) | nib;
+    }
+    if (id == 0) {
+        return false;
+    }
+    out_cred_id = id;
+    out_secret32.assign(token.substr(21, 32));
+    return true;
+}
+
+std::string format_signal_credential_token(uint64_t cred_id, std::string_view secret32)
+{
+    if (cred_id == 0 || secret32.size() != 32) {
+        return {};
+    }
+    char id_hex[17]{};
+    std::snprintf(id_hex, sizeof(id_hex), "%016llx", static_cast<unsigned long long>(cred_id));
+    std::string out = "pfc_";
+    out.reserve(53);
+    out += id_hex;
+    out += '_';
+    out.append(secret32.data(), secret32.size());
+    return pf::valid_signal_credential_token(out) ? out : std::string{};
+}
+
+bool generate_signal_credential_secret(std::string &out_secret32)
+{
+    static constexpr char kAlphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    static constexpr size_t kAlphaLen = 62;
+    static constexpr uint8_t kRejectLimit = 248;
+    std::string sec;
+    sec.reserve(32);
+    uint8_t pool[64]{};
+    while (sec.size() < 32) {
+        if (!random_bytes_csprng(pool, sizeof(pool))) {
+            return false;
+        }
+        for (uint8_t b : pool) {
+            if (b < kRejectLimit) {
+                sec.push_back(kAlphabet[b % kAlphaLen]);
+                if (sec.size() == 32) {
+                    break;
+                }
+            }
+        }
+    }
+    out_secret32 = std::move(sec);
+    return true;
+}
+
 bool derive_server_auth_keys(std::string_view server_key, ServerAuthKeys &out)
 {
+    out = {};
     server_key = trim_ws(server_key);
     if (server_key.empty()) {
         return false;
     }
+    uint64_t parsed_cred_id = 0;
+    std::string parsed_secret;
+    std::string canonical_token;
+    std::string_view kdf_input = server_key;
+    if (parse_signal_credential_token(server_key, parsed_cred_id, parsed_secret)) {
+        out.cred_id = parsed_cred_id;
+        canonical_token = format_signal_credential_token(parsed_cred_id, parsed_secret);
+        OPENSSL_cleanse(parsed_secret.data(), parsed_secret.size());
+        kdf_input = canonical_token;
+    }
     static constexpr uint8_t kSalt[] = "playfast-server-key-salt-v1";
     uint8_t prk[32] = {};
     unsigned int prk_len = 0;
-    if (HMAC(EVP_sha256(), kSalt, sizeof(kSalt) - 1, reinterpret_cast<const uint8_t *>(server_key.data()),
-             server_key.size(), prk, &prk_len)
+    if (HMAC(EVP_sha256(), kSalt, sizeof(kSalt) - 1, reinterpret_cast<const uint8_t *>(kdf_input.data()),
+             kdf_input.size(), prk, &prk_len)
             == nullptr
         || prk_len != 32) {
+        if (!canonical_token.empty()) {
+            OPENSSL_cleanse(canonical_token.data(), canonical_token.size());
+        }
         return false;
+    }
+    if (!canonical_token.empty()) {
+        OPENSSL_cleanse(canonical_token.data(), canonical_token.size());
     }
 
     static constexpr uint8_t kC2SInfo[] = "pf-srv-aead-c2s-v2\x01";
@@ -735,6 +822,169 @@ bool open_signal_frame(const uint8_t *datagram, size_t size, const std::array<ui
         std::memcpy(out_nonce->data(), nonce_ptr, kSignalNonceSize);
     }
     return true;
+}
+
+bool peek_signal_v3_cred_id(const uint8_t *datagram, size_t size, uint64_t &out_cred_id)
+{
+    out_cred_id = 0;
+    if (datagram == nullptr || size < kSignalV3FrameOverhead || size > 1200 || datagram[0] != kWireSignalFrame) {
+        return false;
+    }
+    out_cred_id = get_u64(datagram + 1);
+    return out_cred_id != 0;
+}
+
+std::vector<uint8_t> seal_signal_frame_v3(uint64_t cred_id, const SignalHeader &hdr, const uint8_t *payload,
+                                          size_t payload_len, const std::array<uint8_t, 32> &auth_key)
+{
+    if (cred_id == 0 || (payload_len > 0 && payload == nullptr) || payload_len > 1200 - kSignalV3FrameOverhead) {
+        return {};
+    }
+    std::vector<uint8_t> out(kSignalV3FrameOverhead + payload_len, 0);
+    out[0] = kWireSignalFrame;
+    put_u64(out.data() + 1, cred_id);
+    uint8_t *nonce_ptr = out.data() + 1 + kSignalCredIdSize;
+    if (!random_bytes_csprng(nonce_ptr, kSignalNonceSize)) {
+        return {};
+    }
+
+    static constexpr uint8_t kPktKeyDomain[] = "pf-sig-pkt-v3\x01";
+    uint8_t kdf_info[sizeof(kPktKeyDomain) - 1 + kSignalCredIdSize + kSignalNonceSize];
+    std::memcpy(kdf_info, kPktKeyDomain, sizeof(kPktKeyDomain) - 1);
+    std::memcpy(kdf_info + sizeof(kPktKeyDomain) - 1, out.data() + 1, kSignalCredIdSize + kSignalNonceSize);
+    uint8_t pkt_key[32] = {};
+    unsigned int pkt_key_len = 0;
+    const bool key_ok = HMAC(EVP_sha256(), auth_key.data(), static_cast<int>(auth_key.size()), kdf_info,
+                             sizeof(kdf_info), pkt_key, &pkt_key_len)
+            != nullptr
+        && pkt_key_len == sizeof(pkt_key);
+    OPENSSL_cleanse(kdf_info, sizeof(kdf_info));
+    if (!key_ok) {
+        OPENSSL_cleanse(pkt_key, sizeof(pkt_key));
+        return {};
+    }
+
+    const size_t pt_len = kSignalInnerHeaderSize + payload_len;
+    std::vector<uint8_t> pt(pt_len, 0);
+    pt[0] = kSignalProtocolVersionV3;
+    pt[1] = static_cast<uint8_t>(hdr.op);
+    pt[2] = static_cast<uint8_t>(hdr.status);
+    put_u32(pt.data() + 3, hdr.request_id);
+    put_u64(pt.data() + 7, hdr.timestamp_ms);
+    if (payload_len > 0) {
+        std::memcpy(pt.data() + kSignalInnerHeaderSize, payload, payload_len);
+    }
+
+    UniqueCipherCtx ctx(EVP_CIPHER_CTX_new());
+    int aad_len = 0;
+    int ct_len = 0;
+    int final_len = 0;
+    uint8_t *ct_ptr = out.data() + kSignalV3OuterAadSize;
+    uint8_t *tag_ptr = ct_ptr + pt_len;
+    const bool enc_ok = ctx != nullptr
+        && EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kSignalNonceSize), nullptr) == 1
+        && EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, pkt_key, nonce_ptr) == 1
+        && EVP_EncryptUpdate(ctx.get(), nullptr, &aad_len, out.data(), static_cast<int>(kSignalV3OuterAadSize)) == 1
+        && EVP_EncryptUpdate(ctx.get(), ct_ptr, &ct_len, pt.data(), static_cast<int>(pt_len)) == 1
+        && EVP_EncryptFinal_ex(ctx.get(), ct_ptr + ct_len, &final_len) == 1
+        && static_cast<size_t>(ct_len + final_len) == pt_len
+        && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, static_cast<int>(kSignalTagSize), tag_ptr) == 1;
+
+    OPENSSL_cleanse(pkt_key, sizeof(pkt_key));
+    OPENSSL_cleanse(pt.data(), pt.size());
+    return enc_ok ? out : std::vector<uint8_t>{};
+}
+
+bool open_signal_frame_v3(const uint8_t *datagram, size_t size, uint64_t expected_cred_id,
+                          const std::array<uint8_t, 32> &auth_key, SignalHeader &out_hdr,
+                          std::vector<uint8_t> &out_payload,
+                          std::array<uint8_t, kSignalNonceSize> *out_nonce)
+{
+    uint64_t wire_cred_id = 0;
+    if (expected_cred_id == 0 || !peek_signal_v3_cred_id(datagram, size, wire_cred_id)
+        || wire_cred_id != expected_cred_id) {
+        return false;
+    }
+    const uint8_t *nonce_ptr = datagram + 1 + kSignalCredIdSize;
+    static constexpr uint8_t kPktKeyDomain[] = "pf-sig-pkt-v3\x01";
+    uint8_t kdf_info[sizeof(kPktKeyDomain) - 1 + kSignalCredIdSize + kSignalNonceSize];
+    std::memcpy(kdf_info, kPktKeyDomain, sizeof(kPktKeyDomain) - 1);
+    std::memcpy(kdf_info + sizeof(kPktKeyDomain) - 1, datagram + 1, kSignalCredIdSize + kSignalNonceSize);
+    uint8_t pkt_key[32] = {};
+    unsigned int pkt_key_len = 0;
+    const bool key_ok = HMAC(EVP_sha256(), auth_key.data(), static_cast<int>(auth_key.size()), kdf_info,
+                             sizeof(kdf_info), pkt_key, &pkt_key_len)
+            != nullptr
+        && pkt_key_len == sizeof(pkt_key);
+    OPENSSL_cleanse(kdf_info, sizeof(kdf_info));
+    if (!key_ok) {
+        OPENSSL_cleanse(pkt_key, sizeof(pkt_key));
+        return false;
+    }
+
+    const size_t ct_len = size - kSignalV3OuterAadSize - kSignalTagSize;
+    const uint8_t *ct_ptr = datagram + kSignalV3OuterAadSize;
+    uint8_t tag[kSignalTagSize];
+    std::memcpy(tag, ct_ptr + ct_len, kSignalTagSize);
+
+    std::vector<uint8_t> pt(ct_len, 0);
+    UniqueCipherCtx ctx(EVP_CIPHER_CTX_new());
+    int aad_len = 0;
+    int pt_out1 = 0;
+    int pt_out2 = 0;
+    const bool dec_ok = ctx != nullptr
+        && EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kSignalNonceSize), nullptr) == 1
+        && EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, pkt_key, nonce_ptr) == 1
+        && EVP_DecryptUpdate(ctx.get(), nullptr, &aad_len, datagram, static_cast<int>(kSignalV3OuterAadSize)) == 1
+        && EVP_DecryptUpdate(ctx.get(), pt.data(), &pt_out1, ct_ptr, static_cast<int>(ct_len)) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, static_cast<int>(kSignalTagSize), tag) == 1
+        && EVP_DecryptFinal_ex(ctx.get(), pt.data() + pt_out1, &pt_out2) == 1
+        && static_cast<size_t>(pt_out1 + pt_out2) == ct_len;
+
+    OPENSSL_cleanse(pkt_key, sizeof(pkt_key));
+    OPENSSL_cleanse(tag, sizeof(tag));
+    if (!dec_ok) {
+        OPENSSL_cleanse(pt.data(), pt.size());
+        return false;
+    }
+    if (pt[0] != kSignalProtocolVersionV3 || pt[1] < 1 || pt[1] > 10 || pt[2] > 7) {
+        OPENSSL_cleanse(pt.data(), pt.size());
+        return false;
+    }
+    out_hdr.version = pt[0];
+    out_hdr.op = static_cast<SignalOp>(pt[1]);
+    out_hdr.status = static_cast<SignalStatus>(pt[2]);
+    out_hdr.request_id = get_u32(pt.data() + 3);
+    out_hdr.timestamp_ms = get_u64(pt.data() + 7);
+    out_payload.assign(pt.data() + kSignalInnerHeaderSize, pt.data() + ct_len);
+    OPENSSL_cleanse(pt.data(), pt.size());
+    if (out_nonce != nullptr) {
+        std::memcpy(out_nonce->data(), nonce_ptr, kSignalNonceSize);
+    }
+    return true;
+}
+
+std::vector<uint8_t> seal_signal_frame_for_keys(const SignalHeader &hdr, const uint8_t *payload, size_t payload_len,
+                                                const ServerAuthKeys &keys, bool client_to_server)
+{
+    const auto &k = client_to_server ? keys.client_to_server : keys.server_to_client;
+    if (keys.cred_id != 0) {
+        return seal_signal_frame_v3(keys.cred_id, hdr, payload, payload_len, k);
+    }
+    return seal_signal_frame(hdr, payload, payload_len, k);
+}
+
+bool open_signal_frame_for_keys(const uint8_t *datagram, size_t size, const ServerAuthKeys &keys,
+                                bool client_to_server, SignalHeader &out_hdr, std::vector<uint8_t> &out_payload,
+                                std::array<uint8_t, kSignalNonceSize> *out_nonce)
+{
+    const auto &k = client_to_server ? keys.client_to_server : keys.server_to_client;
+    if (keys.cred_id != 0) {
+        return open_signal_frame_v3(datagram, size, keys.cred_id, k, out_hdr, out_payload, out_nonce);
+    }
+    return open_signal_frame(datagram, size, k, out_hdr, out_payload, out_nonce);
 }
 
 std::vector<uint8_t> encode_host_hello(const SignalHostHello &msg)
@@ -1267,6 +1517,542 @@ bool verify_stateless_cookie(const std::array<uint8_t, 32> &cookie_secret, const
         }
     }
     return false;
+}
+
+namespace {
+
+std::string bytes_to_hex_str(const uint8_t *data, size_t len)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(len * 2, '\0');
+    for (size_t i = 0; i < len; ++i) {
+        out[i * 2] = kHex[data[i] >> 4];
+        out[i * 2 + 1] = kHex[data[i] & 0x0Fu];
+    }
+    return out;
+}
+
+bool hex_to_bytes_vec(std::string_view hex, std::vector<uint8_t> &out)
+{
+    hex = trim_ws(hex);
+    if (hex.empty() || (hex.size() % 2) != 0) {
+        return false;
+    }
+    out.resize(hex.size() / 2);
+    for (size_t i = 0; i < out.size(); ++i) {
+        auto nib = [](char c, uint8_t &v) -> bool {
+            if (c >= '0' && c <= '9') {
+                v = static_cast<uint8_t>(c - '0');
+                return true;
+            }
+            if (c >= 'a' && c <= 'f') {
+                v = static_cast<uint8_t>(c - 'a' + 10);
+                return true;
+            }
+            if (c >= 'A' && c <= 'F') {
+                v = static_cast<uint8_t>(c - 'A' + 10);
+                return true;
+            }
+            return false;
+        };
+        uint8_t hi = 0;
+        uint8_t lo = 0;
+        if (!nib(hex[i * 2], hi) || !nib(hex[i * 2 + 1], lo)) {
+            out.clear();
+            return false;
+        }
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+} // namespace
+
+bool is_valid_account_email(std::string_view raw, std::string &out_canonical)
+{
+    out_canonical.clear();
+    raw = trim_ws(raw);
+    if (raw.size() < 5 || raw.size() > 128) {
+        return false;
+    }
+    const size_t at = raw.find('@');
+    if (at == std::string_view::npos || at == 0 || at + 3 >= raw.size()
+        || raw.find('@', at + 1) != std::string_view::npos) {
+        return false;
+    }
+    const std::string_view local = raw.substr(0, at);
+    const std::string_view domain = raw.substr(at + 1);
+    if (local.size() > 64 || local.front() == '.' || local.back() == '.') {
+        return false;
+    }
+
+    std::string out;
+    out.reserve(raw.size());
+    bool prev_dot = false;
+    for (char ch : local) {
+        const char c = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        const bool punct = (c == '.' || c == '_' || c == '+' || c == '-');
+        if (!alnum && !punct) {
+            return false;
+        }
+        if (c == '.') {
+            if (prev_dot) {
+                return false;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+        out.push_back(c);
+    }
+    out.push_back('@');
+
+    if (domain.front() == '.' || domain.back() == '.' || domain.find('.') == std::string_view::npos) {
+        return false;
+    }
+    size_t label_len = 0;
+    size_t dot_count = 0;
+    bool last_label_all_alpha = true;
+    char prev_dom = '.';
+    for (char ch : domain) {
+        const char c = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+        if (c == '.') {
+            if (label_len == 0 || prev_dom == '-') {
+                return false;
+            }
+            ++dot_count;
+            label_len = 0;
+            last_label_all_alpha = true;
+        } else {
+            const bool alpha = (c >= 'a' && c <= 'z');
+            const bool digit = (c >= '0' && c <= '9');
+            if (!alpha && !digit && c != '-') {
+                return false;
+            }
+            if (label_len == 0 && c == '-') {
+                return false;
+            }
+            if (!alpha) {
+                last_label_all_alpha = false;
+            }
+            ++label_len;
+            if (label_len > 63) {
+                return false;
+            }
+        }
+        prev_dom = c;
+        out.push_back(c);
+    }
+    if (dot_count == 0 || label_len < 2 || prev_dom == '-' || !last_label_all_alpha) {
+        return false;
+    }
+    out_canonical = std::move(out);
+    return true;
+}
+
+bool normalize_account_username(std::string_view raw, std::string &out_canonical)
+{
+    raw = trim_ws(raw);
+    if (raw.find('@') != std::string_view::npos) {
+        return is_valid_account_email(raw, out_canonical);
+    }
+    if (raw.size() < 3 || raw.size() > 32) {
+        return false;
+    }
+    std::string lower;
+    lower.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        const bool punct = (c == '_' || c == '-' || c == '.');
+        if (!alnum && !punct) {
+            return false;
+        }
+        if (i == 0 && !alnum) {
+            return false;
+        }
+        lower.push_back(c);
+    }
+    out_canonical = std::move(lower);
+    return true;
+}
+
+bool is_valid_account_password(std::string_view raw)
+{
+    if (raw.size() < 8 || raw.size() > 128) {
+        return false;
+    }
+    for (unsigned char c : raw) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool derive_account_client_keys(std::string_view username, std::string_view password,
+                                std::string &out_login_verifier_hex,
+                                std::array<uint8_t, 32> &out_account_e2ee_key)
+{
+    std::string canonical_user;
+    if (!normalize_account_username(username, canonical_user) || !is_valid_account_password(password)) {
+        return false;
+    }
+    const std::string salt = "pf-acct-master-v1:" + canonical_user;
+    uint8_t master[32]{};
+    if (PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()),
+                          reinterpret_cast<const unsigned char *>(salt.data()), static_cast<int>(salt.size()),
+                          100000, EVP_sha256(), sizeof(master), master)
+        != 1) {
+        OPENSSL_cleanse(master, sizeof(master));
+        return false;
+    }
+
+    static constexpr uint8_t kLoginDomain[] = "pf-auth-login-v1";
+    static constexpr uint8_t kE2eeDomain[] = "pf-e2ee-seal-v1";
+    uint8_t login_bytes[32]{};
+    unsigned int login_len = 0;
+    unsigned int e2ee_len = 0;
+    const bool ok = HMAC(EVP_sha256(), master, sizeof(master), kLoginDomain, sizeof(kLoginDomain) - 1, login_bytes,
+                         &login_len)
+            != nullptr
+        && login_len == 32
+        && HMAC(EVP_sha256(), master, sizeof(master), kE2eeDomain, sizeof(kE2eeDomain) - 1,
+                out_account_e2ee_key.data(), &e2ee_len)
+            != nullptr
+        && e2ee_len == 32;
+    OPENSSL_cleanse(master, sizeof(master));
+    if (!ok) {
+        OPENSSL_cleanse(login_bytes, sizeof(login_bytes));
+        OPENSSL_cleanse(out_account_e2ee_key.data(), out_account_e2ee_key.size());
+        return false;
+    }
+    out_login_verifier_hex = bytes_to_hex_str(login_bytes, sizeof(login_bytes));
+    OPENSSL_cleanse(login_bytes, sizeof(login_bytes));
+    return true;
+}
+
+bool seal_owner_device_secret(const std::array<uint8_t, 32> &account_e2ee_key, std::string_view device_id,
+                              std::string_view cert_fp_hex, std::string_view owner_secret,
+                              std::string &out_seal_hex)
+{
+    if (!is_valid_id_bytes(device_id) || cert_fp_hex.size() != 64 || owner_secret.size() < 8
+        || owner_secret.size() > 128) {
+        return false;
+    }
+    std::string fp_lower(cert_fp_hex);
+    for (char &c : fp_lower) {
+        if (c >= 'A' && c <= 'F') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    const std::string aad = "pf-owner-seal-v1:" + std::string(device_id) + ":" + fp_lower;
+    uint8_t nonce[12]{};
+    if (!random_bytes_csprng(nonce, sizeof(nonce))) {
+        return false;
+    }
+    std::vector<uint8_t> raw(12 + owner_secret.size() + 16, 0);
+    std::memcpy(raw.data(), nonce, 12);
+    UniqueCipherCtx ctx(EVP_CIPHER_CTX_new());
+    int aad_len = 0;
+    int ct_len = 0;
+    int fin_len = 0;
+    const bool ok = ctx != nullptr
+        && EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1
+        && EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, account_e2ee_key.data(), nonce) == 1
+        && EVP_EncryptUpdate(ctx.get(), nullptr, &aad_len, reinterpret_cast<const uint8_t *>(aad.data()),
+                             static_cast<int>(aad.size()))
+            == 1
+        && EVP_EncryptUpdate(ctx.get(), raw.data() + 12, &ct_len,
+                             reinterpret_cast<const uint8_t *>(owner_secret.data()),
+                             static_cast<int>(owner_secret.size()))
+            == 1
+        && EVP_EncryptFinal_ex(ctx.get(), raw.data() + 12 + ct_len, &fin_len) == 1
+        && static_cast<size_t>(ct_len + fin_len) == owner_secret.size()
+        && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, 16, raw.data() + 12 + owner_secret.size()) == 1;
+    if (!ok) {
+        return false;
+    }
+    out_seal_hex = bytes_to_hex_str(raw.data(), raw.size());
+    return true;
+}
+
+bool unseal_owner_device_secret(const std::array<uint8_t, 32> &account_e2ee_key, std::string_view device_id,
+                                std::string_view cert_fp_hex, std::string_view seal_hex,
+                                std::string &out_owner_secret)
+{
+    out_owner_secret.clear();
+    if (!is_valid_id_bytes(device_id) || cert_fp_hex.size() != 64) {
+        return false;
+    }
+    std::vector<uint8_t> raw;
+    if (!hex_to_bytes_vec(seal_hex, raw) || raw.size() < 12 + 8 + 16 || raw.size() > 12 + 128 + 16) {
+        return false;
+    }
+    std::string fp_lower(cert_fp_hex);
+    for (char &c : fp_lower) {
+        if (c >= 'A' && c <= 'F') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    const std::string aad = "pf-owner-seal-v1:" + std::string(device_id) + ":" + fp_lower;
+    const size_t ct_len = raw.size() - 12 - 16;
+    uint8_t tag[16]{};
+    std::memcpy(tag, raw.data() + 12 + ct_len, 16);
+
+    std::vector<uint8_t> pt(ct_len, 0);
+    UniqueCipherCtx ctx(EVP_CIPHER_CTX_new());
+    int aad_len = 0;
+    int pt_len1 = 0;
+    int pt_len2 = 0;
+    const bool ok = ctx != nullptr
+        && EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1
+        && EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, account_e2ee_key.data(), raw.data()) == 1
+        && EVP_DecryptUpdate(ctx.get(), nullptr, &aad_len, reinterpret_cast<const uint8_t *>(aad.data()),
+                             static_cast<int>(aad.size()))
+            == 1
+        && EVP_DecryptUpdate(ctx.get(), pt.data(), &pt_len1, raw.data() + 12, static_cast<int>(ct_len)) == 1
+        && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, 16, tag) == 1
+        && EVP_DecryptFinal_ex(ctx.get(), pt.data() + pt_len1, &pt_len2) == 1
+        && static_cast<size_t>(pt_len1 + pt_len2) == ct_len;
+    OPENSSL_cleanse(tag, sizeof(tag));
+    if (!ok) {
+        OPENSSL_cleanse(pt.data(), pt.size());
+        return false;
+    }
+    out_owner_secret.assign(reinterpret_cast<const char *>(pt.data()), pt.size());
+    OPENSSL_cleanse(pt.data(), pt.size());
+    return true;
+}
+
+bool verify_host_enrollment_proof(std::string_view canonical_username, std::string_view device_id,
+                                  std::string_view cert_fp_hex, uint64_t timestamp_ms,
+                                  std::string_view pubkey_hex, std::string_view sig_hex)
+{
+    if (!is_valid_id_bytes(device_id) || cert_fp_hex.size() != 64) {
+        return false;
+    }
+    std::vector<uint8_t> pub_vec;
+    std::vector<uint8_t> sig_vec;
+    if (!hex_to_bytes_vec(pubkey_hex, pub_vec) || pub_vec.size() != kP256UncompressedPubKeySize || pub_vec[0] != 0x04
+        || !hex_to_bytes_vec(sig_hex, sig_vec) || sig_vec.size() < 64 || sig_vec.size() > 96) {
+        return false;
+    }
+    UniqueParamBld bld(OSSL_PARAM_BLD_new());
+    if (!bld
+        || OSSL_PARAM_BLD_push_utf8_string(bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, "prime256v1", 0) != 1
+        || OSSL_PARAM_BLD_push_octet_string(bld.get(), OSSL_PKEY_PARAM_PUB_KEY, pub_vec.data(), pub_vec.size()) != 1) {
+        return false;
+    }
+    UniqueParams params(OSSL_PARAM_BLD_to_param(bld.get()));
+    UniquePkeyCtx pctx(EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr));
+    EVP_PKEY *raw_pkey = nullptr;
+    if (!params || !pctx || EVP_PKEY_fromdata_init(pctx.get()) != 1
+        || EVP_PKEY_fromdata(pctx.get(), &raw_pkey, EVP_PKEY_PUBLIC_KEY, params.get()) != 1 || raw_pkey == nullptr) {
+        return false;
+    }
+    UniquePkey pkey(raw_pkey);
+
+    std::string fp_lower(cert_fp_hex);
+    for (char &c : fp_lower) {
+        if (c >= 'A' && c <= 'F') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    std::string tbs = "PF-DEV-ENROLL-v1|";
+    tbs += canonical_username;
+    tbs += '|';
+    tbs += device_id;
+    tbs += '|';
+    tbs += fp_lower;
+    tbs += '|';
+    tbs += std::to_string(timestamp_ms);
+
+    UniqueMdCtx md_ctx(EVP_MD_CTX_new());
+    if (!md_ctx || EVP_DigestVerifyInit(md_ctx.get(), nullptr, EVP_sha256(), nullptr, pkey.get()) != 1) {
+        return false;
+    }
+    return EVP_DigestVerify(md_ctx.get(), sig_vec.data(), sig_vec.size(),
+                            reinterpret_cast<const uint8_t *>(tbs.data()), tbs.size())
+        == 1;
+}
+
+bool parse_server_endpoint(std::string_view raw_input, bool &out_use_tls, std::string &out_host, uint16_t &out_port,
+                           std::string &out_normalized_origin, std::string &out_invite_code, std::string &error)
+{
+    out_use_tls = true;
+    out_host.clear();
+    out_port = 0;
+    out_normalized_origin.clear();
+    out_invite_code.clear();
+    error.clear();
+
+    auto starts_icase = [](std::string_view s, std::string_view pfx) -> bool {
+        if (s.size() < pfx.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < pfx.size(); ++i) {
+            char c = s[i];
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (c != pfx[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::string_view s = trim_ws(raw_input);
+    if (s.empty()) {
+        error = "请输入服务器地址（如 pf.example.com）";
+        return false;
+    }
+
+    bool explicit_https = false;
+    bool explicit_http = false;
+    if (starts_icase(s, "https://")) {
+        explicit_https = true;
+        s.remove_prefix(8);
+    } else if (starts_icase(s, "playfast://")) {
+        explicit_https = true;
+        s.remove_prefix(11);
+    } else if (starts_icase(s, "http://")) {
+        explicit_http = true;
+        s.remove_prefix(7);
+    }
+
+    std::string_view fragment;
+    const size_t hash_pos = s.find('#');
+    if (hash_pos != std::string_view::npos) {
+        fragment = trim_ws(s.substr(hash_pos + 1));
+        s = trim_ws(s.substr(0, hash_pos));
+    }
+    const size_t q_pos = s.find('?');
+    if (q_pos != std::string_view::npos) {
+        if (fragment.empty()) {
+            fragment = trim_ws(s.substr(q_pos + 1));
+        }
+        s = trim_ws(s.substr(0, q_pos));
+    }
+    const size_t slash_pos = s.find('/');
+    if (slash_pos != std::string_view::npos) {
+        s = trim_ws(s.substr(0, slash_pos));
+    }
+    if (s.empty()) {
+        error = "服务器地址不能为空";
+        return false;
+    }
+    if (s.find('@') != std::string_view::npos) {
+        error = "请直接填写服务器域名（如 pf.example.com）";
+        return false;
+    }
+
+    std::string_view host_part = s;
+    std::string_view port_sv;
+    if (s.front() == '[') {
+        const size_t rb = s.find(']');
+        if (rb == std::string_view::npos) {
+            error = "IPv6 地址缺少右括号";
+            return false;
+        }
+        host_part = s.substr(1, rb - 1);
+        if (rb + 1 < s.size()) {
+            if (s[rb + 1] != ':') {
+                error = "IPv6 地址端口分隔符无效";
+                return false;
+            }
+            port_sv = s.substr(rb + 2);
+        }
+    } else {
+        const size_t colon = s.rfind(':');
+        if (colon != std::string_view::npos && s.find(':') == colon) {
+            host_part = s.substr(0, colon);
+            port_sv = s.substr(colon + 1);
+        }
+    }
+
+    if (host_part.empty()) {
+        error = "服务器主机名不能为空";
+        return false;
+    }
+    std::string lower_host;
+    lower_host.reserve(host_part.size());
+    for (unsigned char c : host_part) {
+        if (c <= 0x20u || c >= 0x7Fu || c == '@' || c == '/' || c == '\\') {
+            error = "服务器地址包含非法字符";
+            return false;
+        }
+        lower_host.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+    }
+
+    const bool is_loopback = (lower_host == "127.0.0.1" || lower_host == "localhost" || lower_host == "::1");
+    if (explicit_http) {
+        out_use_tls = false;
+    } else if (explicit_https) {
+        out_use_tls = true;
+    } else {
+        out_use_tls = !is_loopback;
+    }
+
+    uint16_t port = out_use_tls ? 443 : (explicit_http ? 80 : 36882);
+    if (!port_sv.empty()) {
+        if (port_sv.size() > 5) {
+            error = "服务器端口号超出范围";
+            return false;
+        }
+        uint32_t pv = 0;
+        for (char ch : port_sv) {
+            if (ch < '0' || ch > '9') {
+                error = "服务器端口必须是数字";
+                return false;
+            }
+            pv = pv * 10u + static_cast<uint32_t>(ch - '0');
+        }
+        if (pv == 0 || pv > 65535u) {
+            error = "服务器端口号必须在 1..65535 之间";
+            return false;
+        }
+        port = static_cast<uint16_t>(pv);
+    }
+
+    while (!fragment.empty()) {
+        const size_t amp = fragment.find('&');
+        const std::string_view kv = (amp == std::string_view::npos) ? fragment : fragment.substr(0, amp);
+        fragment = (amp == std::string_view::npos) ? std::string_view{} : fragment.substr(amp + 1);
+        const size_t eq = kv.find('=');
+        if (eq == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view k = trim_ws(kv.substr(0, eq));
+        const std::string_view v = trim_ws(kv.substr(eq + 1));
+        if ((k == "inv" || k == "invite") && !v.empty()) {
+            std::string inv;
+            inv.reserve(v.size());
+            for (char c : v) {
+                inv.push_back((c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c);
+            }
+            out_invite_code = std::move(inv);
+        }
+    }
+
+    out_host = std::move(lower_host);
+    out_port = port;
+    const bool ipv6 = (out_host.find(':') != std::string::npos);
+    const std::string host_disp = ipv6 ? ("[" + out_host + "]") : out_host;
+    if (out_use_tls) {
+        out_normalized_origin = (out_port == 443) ? host_disp : (host_disp + ":" + std::to_string(out_port));
+    } else {
+        out_normalized_origin =
+            (out_port == 80) ? ("http://" + host_disp) : ("http://" + host_disp + ":" + std::to_string(out_port));
+    }
+    return true;
 }
 
 } // namespace pf::net

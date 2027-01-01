@@ -17,9 +17,14 @@ data class SavedDevice(
     val encryptedUnlockSecret: String = "",
     val unlockKind: String = "password",
     val autoUnlock: Boolean = true,
+    val sameAccount: Boolean = false,
+    val online: Boolean = false,
+    val busy: Boolean = false,
+    val unsealedOwnerSecret: String = "",
 ) {
     val hasSavedCode: Boolean get() = encryptedAccessCode.isNotEmpty()
     val hasUnlockSecret: Boolean get() = encryptedUnlockSecret.isNotEmpty()
+    val canOneClickConnect: Boolean get() = (sameAccount && unsealedOwnerSecret.isNotEmpty()) || hasSavedCode
     val formattedId: String get() = DeviceHistoryLogic.formatDeviceId(deviceId)
 }
 
@@ -248,6 +253,38 @@ class DeviceHistoryRepository(context: Context) {
             nowMs = System.currentTimeMillis(),
             preferredCodec = preferredCodec,
             directAddress = directAddress,
+        )
+        save(next)
+        return next
+    }
+
+    fun ensureAccountDeviceShell(
+        deviceId: String,
+        hostName: String,
+        platform: String,
+        certFingerprint: String,
+    ): List<SavedDevice> {
+        val cur = load()
+        if (!DeviceHistoryLogic.isValidDeviceId(deviceId) || !DeviceHistoryLogic.isValidFingerprint(certFingerprint)) {
+            return cur
+        }
+        val existing = cur.firstOrNull { it.deviceId == DeviceHistoryLogic.normalizeDeviceId(deviceId) }
+        if (existing != null &&
+            existing.certFingerprint.equals(certFingerprint, ignoreCase = true) &&
+            (hostName.isBlank() || existing.hostName == hostName)
+        ) {
+            return cur
+        }
+        val next = DeviceHistoryLogic.upsertConfirmed(
+            existing = cur,
+            deviceId = deviceId,
+            hostName = hostName,
+            platform = platform,
+            certFingerprint = certFingerprint,
+            encryptedAccessCode = "",
+            nowMs = existing?.lastConnectedEpochMs ?: 0L,
+            preferredCodec = existing?.preferredCodec ?: 0,
+            directAddress = existing?.lastDirectAddress ?: "",
         )
         save(next)
         return next

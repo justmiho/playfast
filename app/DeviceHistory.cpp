@@ -55,6 +55,19 @@ bool DeviceHistory::validCode(const QString &code)
     return pf::client::is_valid_access_code(code.toStdString());
 }
 
+bool DeviceHistory::validOwnerSecret(const QString &code)
+{
+    if (code.size() != 32 || !code.startsWith(QStringLiteral("pfo_")))
+        return false;
+    for (qsizetype i = 4; i < code.size(); ++i) {
+        const ushort ch = code.at(i).unicode();
+        const bool ok = (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
 QString DeviceHistory::normalizePlatform(const QString &raw)
 {
     return QString::fromStdString(pf::client::normalize_platform(raw.toStdString(), ""));
@@ -98,7 +111,10 @@ QString DeviceHistory::Device::unlockSecret() const
 bool DeviceHistory::confirm(const QString &expectedId, const QString &code, const QByteArray &event, const QString &expectedFingerprint)
 {
     const auto peer = pf::client::parse_authenticated_event(std::string_view(event.constData(), static_cast<size_t>(event.size())));
-    if (!peer || !validId(expectedId) || QString::fromStdString(peer->device_id) != expectedId || !validCode(code))
+    const bool isPairingCode = validCode(code);
+    const bool isOwnerSecret = !isPairingCode && validOwnerSecret(code);
+    if (!peer || !validId(expectedId) || QString::fromStdString(peer->device_id) != expectedId
+        || (!isPairingCode && !isOwnerSecret))
         return false;
     const QString fingerprint = QString::fromStdString(peer->cert_fingerprint);
     if (!expectedFingerprint.isEmpty() && fingerprint != expectedFingerprint)
@@ -106,6 +122,8 @@ bool DeviceHistory::confirm(const QString &expectedId, const QString &code, cons
 
     QString hostName = QString::fromStdString(peer->host_name);
     QString platform = QString::fromStdString(peer->platform);
+    QByteArray existingProtectedCode;
+    QString existingSessionOnlyCode;
     QString preferredCodec;
     bool preferredChroma444 = false;
     QString lastDirectAddress;
@@ -118,6 +136,8 @@ bool DeviceHistory::confirm(const QString &expectedId, const QString &code, cons
             hostName = existing->hostName;
         if (platform.isEmpty())
             platform = existing->platform;
+        existingProtectedCode = existing->protectedCode;
+        existingSessionOnlyCode = existing->sessionOnlyCode;
         preferredCodec = existing->preferredCodec;
         preferredChroma444 = existing->preferredChroma444;
         lastDirectAddress = existing->lastDirectAddress;
@@ -128,14 +148,50 @@ bool DeviceHistory::confirm(const QString &expectedId, const QString &code, cons
     }
 
     m_devices.removeIf([&](const Device &device) { return device.id == expectedId; });
-    const auto secret = credentialBlob(code.toLatin1(), pairingContext(expectedId, fingerprint), true);
-    m_devices.prepend({expectedId, hostName, platform, fingerprint, QDateTime::currentDateTimeUtc(), secret,
-                       secret.isEmpty() ? code : QString(), preferredCodec, preferredChroma444, lastDirectAddress,
-                       protectedUnlockSecret, sessionOnlyUnlockSecret, unlockKind, autoUnlock});
+    QByteArray nextProtectedCode = existingProtectedCode;
+    QString nextSessionOnlyCode = existingSessionOnlyCode;
+    if (isPairingCode) {
+        nextProtectedCode = credentialBlob(code.toLatin1(), pairingContext(expectedId, fingerprint), true);
+        nextSessionOnlyCode = nextProtectedCode.isEmpty() ? code : QString();
+    }
+    m_devices.prepend({expectedId, hostName, platform, fingerprint, QDateTime::currentDateTimeUtc(),
+                       nextProtectedCode, nextSessionOnlyCode, preferredCodec, preferredChroma444,
+                       lastDirectAddress, protectedUnlockSecret, sessionOnlyUnlockSecret, unlockKind, autoUnlock});
     if (m_devices.size() > static_cast<qsizetype>(pf::client::kMaxSavedDevices))
         m_devices.removeLast();
     syncStore();
     return true;
+}
+
+void DeviceHistory::ensureAccountDeviceShell(const QString &id, const QString &hostName, const QString &platform,
+                                             const QString &fingerprint)
+{
+    if (!validId(id) || fingerprint.isEmpty()) {
+        return;
+    }
+    for (Device &d : m_devices) {
+        if (d.id == id) {
+            if (!hostName.isEmpty()) {
+                d.hostName = hostName;
+            }
+            if (!platform.isEmpty()) {
+                d.platform = normalizePlatform(platform);
+            }
+            if (d.fingerprint != fingerprint) {
+                d.fingerprint = fingerprint;
+                d.protectedCode.clear();
+                d.sessionOnlyCode.clear();
+            }
+            syncStore();
+            return;
+        }
+    }
+    m_devices.append({id, hostName, normalizePlatform(platform), fingerprint, QDateTime(), {}, {}, {}, false, {}, {},
+                      {}, QStringLiteral("password"), true});
+    if (m_devices.size() > static_cast<qsizetype>(pf::client::kMaxSavedDevices)) {
+        m_devices.removeLast();
+    }
+    syncStore();
 }
 
 bool DeviceHistory::setPreferredFormat(const QString &id, const QString &codec, bool chroma444)
@@ -262,6 +318,8 @@ QVariantList DeviceHistory::model() const
                                   {"hostName", device.hostName},
                                   {"platform", device.platform},
                                   {"lastConnected", device.lastConnected.toLocalTime()},
+                                  {"hasSavedPairingCode", !device.pairingCode().isEmpty()},
+                                  {"lastDirectAddress", device.lastDirectAddress},
                                   {"hasUnlockSecret", device.hasUnlockSecret()},
                                   {"unlockKind", device.unlockKind},
                                   {"autoUnlock", device.autoUnlock}});

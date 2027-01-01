@@ -1225,25 +1225,326 @@ void test_quic_control_flows()
     }
 }
 
+void test_privacy_manifest_and_bulk_streams()
+{
+    using namespace pf::net;
+
+    // 1. 相对路径防穿越安全校验
+    CHECK(is_safe_relative_transfer_path("screenshot.png"));
+    CHECK(is_safe_relative_transfer_path("ProjectA/docs/readme.md"));
+    CHECK(!is_safe_relative_transfer_path(""));
+    CHECK(!is_safe_relative_transfer_path("../secret.txt"));
+    CHECK(!is_safe_relative_transfer_path("a/../b.txt"));
+    CHECK(!is_safe_relative_transfer_path("./a.txt"));
+    CHECK(!is_safe_relative_transfer_path("/abs/path.txt"));
+    CHECK(!is_safe_relative_transfer_path("trailing/"));
+    CHECK(!is_safe_relative_transfer_path("C:/Windows/win.ini"));
+    CHECK(!is_safe_relative_transfer_path("bad*name.txt"));
+
+    // 2. 隐私屏与虚拟文件剪贴板控制帧编解码
+    {
+        ControlFrameDecoder dec;
+        const auto f1 = encode_set_privacy_screen(SetPrivacyScreenMsg{true});
+        const auto f2 = encode_privacy_state(PrivacyStateMsg{true, false});
+        FileClipboardManifestMsg man_in{};
+        man_in.manifest_id = 0x1122334455667788ull;
+        man_in.entries.push_back(FileManifestEntry{true, 0, 1735689600ull, "FolderA"});
+        man_in.entries.push_back(FileManifestEntry{false, 1048576ull, 1735689601ull, "FolderA/video.mp4"});
+        const auto f3 = encode_file_clipboard_manifest(man_in);
+        const auto f4 = encode_file_pull_request(FilePullRequestMsg{99ull, man_in.manifest_id, 1u});
+        CHECK(!f1.empty() && !f2.empty() && !f3.empty() && !f4.empty());
+        CHECK(dec.feed(f1.data(), f1.size()));
+        CHECK(dec.feed(f2.data(), f2.size()));
+        CHECK(dec.feed(f3.data(), f3.size()));
+        CHECK(dec.feed(f4.data(), f4.size()));
+
+        DecodedControlFrame frame;
+        bool perr = false;
+        SetPrivacyScreenMsg sps{};
+        CHECK(dec.next(frame, perr) && !perr && frame.type == ControlMessageType::set_privacy_screen);
+        CHECK(decode_set_privacy_screen(frame.payload.data(), frame.payload.size(), sps) && sps.enabled);
+
+        PrivacyStateMsg pst{};
+        CHECK(dec.next(frame, perr) && !perr && frame.type == ControlMessageType::privacy_state);
+        CHECK(decode_privacy_state(frame.payload.data(), frame.payload.size(), pst) && pst.supported && !pst.enabled);
+
+        FileClipboardManifestMsg man_out{};
+        CHECK(dec.next(frame, perr) && !perr && frame.type == ControlMessageType::file_clipboard_manifest);
+        CHECK(decode_file_clipboard_manifest(frame.payload.data(), frame.payload.size(), man_out));
+        CHECK(man_out.manifest_id == man_in.manifest_id && man_out.entries.size() == 2);
+        CHECK(man_out.entries[0].is_dir && man_out.entries[0].rel_path_utf8 == "FolderA");
+        CHECK(!man_out.entries[1].is_dir && man_out.entries[1].size_bytes == 1048576ull
+              && man_out.entries[1].rel_path_utf8 == "FolderA/video.mp4");
+
+        FilePullRequestMsg preq{};
+        CHECK(dec.next(frame, perr) && !perr && frame.type == ControlMessageType::file_pull_request);
+        CHECK(decode_file_pull_request(frame.payload.data(), frame.payload.size(), preq));
+        CHECK(preq.request_id == 99ull && preq.manifest_id == man_in.manifest_id && preq.entry_index == 1u);
+    }
+
+    // 3. InboundBulkStreamDemux：逐字节拆包首部 + 64 KiB 首包粘包净荷无损还原
+    {
+        InboundBulkStreamDemux demux;
+        BulkStreamHeader drop_in{};
+        drop_in.kind = BulkStreamKind::dropped_file;
+        drop_in.batch_id = 7;
+        drop_in.file_index = 0;
+        drop_in.batch_total_files = 1;
+        drop_in.total_batch_bytes = 32768;
+        drop_in.payload_bytes = 32768;
+        drop_in.mtime_unix_sec = 1735689600ull;
+        drop_in.is_dir = false;
+        drop_in.rel_path_utf8 = "DropDir/sample.bin";
+        std::vector<uint8_t> wire = encode_bulk_dropped_file_header(drop_in);
+        CHECK(!wire.empty());
+        std::vector<uint8_t> body(32768);
+        for (size_t i = 0; i < body.size(); ++i) {
+            body[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        }
+        wire.insert(wire.end(), body.begin(), body.end());
+
+        // 3a) 单次 32 KiB+ 首部粘包直投
+        BulkStreamHeader got_hdr{};
+        std::vector<uint8_t> got_body;
+        bool got_fin = false;
+        demux.on_data(
+            2, wire.data(), wire.size(), true,
+            [&](int64_t, const BulkStreamHeader &h) {
+                got_hdr = h;
+                return true;
+            },
+            [&](int64_t, const BulkStreamHeader &, const uint8_t *d, size_t n, bool fin) {
+                if (n > 0 && d != nullptr) {
+                    got_body.insert(got_body.end(), d, d + n);
+                }
+                if (fin) {
+                    got_fin = true;
+                }
+            });
+        CHECK(got_fin && got_hdr.rel_path_utf8 == "DropDir/sample.bin" && got_body == body);
+
+        // 3b) 前 19 字节逐字节拆包，随后一把推完剩余首部 + 全部 32 KiB 正文
+        got_hdr = {};
+        got_body.clear();
+        got_fin = false;
+        for (size_t i = 0; i < 19; ++i) {
+            demux.on_data(
+                6, wire.data() + i, 1, false,
+                [&](int64_t, const BulkStreamHeader &h) {
+                    got_hdr = h;
+                    return true;
+                },
+                [&](int64_t, const BulkStreamHeader &, const uint8_t *d, size_t n, bool fin) {
+                    if (n > 0 && d != nullptr) {
+                        got_body.insert(got_body.end(), d, d + n);
+                    }
+                    if (fin) {
+                        got_fin = true;
+                    }
+                });
+        }
+        demux.on_data(
+            6, wire.data() + 19, wire.size() - 19, true,
+            [&](int64_t, const BulkStreamHeader &h) {
+                got_hdr = h;
+                return true;
+            },
+            [&](int64_t, const BulkStreamHeader &, const uint8_t *d, size_t n, bool fin) {
+                if (n > 0 && d != nullptr) {
+                    got_body.insert(got_body.end(), d, d + n);
+                }
+                if (fin) {
+                    got_fin = true;
+                }
+            });
+        CHECK(got_fin && got_hdr.batch_id == 7 && got_body == body);
+    }
+
+    // 4. QUIC 控制面端到端：隐私屏消息 + 超过 initial_max_streams_uni (24 条) 单向大容量流并发/续额与 256 KiB 图片传输
+    {
+        std::string err;
+        HostIdentity id;
+        CHECK(generate_ephemeral_identity(id, err));
+        Endpoint host_ep{}, client_ep{};
+        CHECK(resolve("127.0.0.1", 36910, host_ep, err));
+        CHECK(resolve("127.0.0.1", 51010, client_ep, err));
+
+        WireBus bus;
+        QuicControlHost host;
+        QuicHostConfig hcfg;
+        hcfg.local = host_ep;
+        hcfg.identity = id;
+        hcfg.host_codec_mask = kCodecBitHevc | kCodecBitH264;
+
+        bool host_priv_req_seen = false;
+        bool host_priv_req_val = false;
+        InboundBulkStreamDemux host_demux;
+        uint32_t host_files_completed = 0;
+        uint64_t host_bytes_completed = 0;
+
+        QuicHostCallbacks hcb;
+        hcb.on_set_privacy_screen = [&](const SetPrivacyScreenMsg &m) {
+            host_priv_req_seen = true;
+            host_priv_req_val = m.enabled;
+        };
+        hcb.on_bulk_stream_data = [&](int64_t sid, const uint8_t *d, size_t n, bool fin) {
+            host_demux.on_data(
+                sid, d, n, fin,
+                [](int64_t, const BulkStreamHeader &) { return true; },
+                [&](int64_t, const BulkStreamHeader &, const uint8_t *, size_t chunk_len, bool is_fin) {
+                    host_bytes_completed += chunk_len;
+                    if (is_fin) {
+                        ++host_files_completed;
+                    }
+                });
+        };
+        CHECK(host.start(hcfg, std::move(hcb), err));
+
+        bool client_priv_state_seen = false;
+        PrivacyStateMsg client_priv_state{};
+        InboundBulkStreamDemux client_demux;
+        std::vector<uint8_t> client_rx_png;
+        bool client_png_done = false;
+
+        QuicControlClient client;
+        QuicClientConfig ccfg;
+        ccfg.local = client_ep;
+        ccfg.remote = host_ep;
+        ccfg.access_code = id.access_code;
+        ccfg.client_codec_mask = kCodecBitHevc;
+        ccfg.media_client_id = 0x77889900u;
+        ccfg.on_privacy_state = [&](const PrivacyStateMsg &m) {
+            client_priv_state_seen = true;
+            client_priv_state = m;
+        };
+        ccfg.on_bulk_stream_data = [&](int64_t sid, const uint8_t *d, size_t n, bool fin) {
+            client_demux.on_data(
+                sid, d, n, fin,
+                [](int64_t, const BulkStreamHeader &h) { return h.kind == BulkStreamKind::clipboard_png; },
+                [&](int64_t, const BulkStreamHeader &, const uint8_t *chunk, size_t chunk_len, bool is_fin) {
+                    if (chunk_len > 0 && chunk != nullptr) {
+                        client_rx_png.insert(client_rx_png.end(), chunk, chunk + chunk_len);
+                    }
+                    if (is_fin) {
+                        client_png_done = true;
+                    }
+                });
+        };
+
+        auto c_send = [&](const Endpoint &to, const uint8_t *d, size_t n) { bus.send(client_ep, to, d, n); };
+        auto h_send = [&](const Endpoint &to, const uint8_t *d, size_t n) { bus.send(host_ep, to, d, n); };
+        CHECK(client.start(ccfg, bus.now_ns, c_send, err));
+        pump_pair(bus, host, host_ep, client, client_ep);
+        CHECK(client.state() == QuicControlClient::State::authenticated);
+
+        // Host -> Client 发一条 256 KiB PNG 图片单向流，同时 Client -> Host 连续发 24 个拖拽文件单向流（超过 16 并发配额验证自动续额）
+        std::vector<uint8_t> png_src(256 * 1024);
+        for (size_t i = 0; i < png_src.size(); ++i) {
+            png_src[i] = static_cast<uint8_t>((i * 13u + 3u) & 0xFFu);
+        }
+        {
+            std::vector<uint8_t> wire_png = encode_bulk_clipboard_png_header(png_src.size());
+            wire_png.insert(wire_png.end(), png_src.begin(), png_src.end());
+            size_t off = 0;
+            const int64_t hsid = host.open_bulk_uni_stream(
+                [wire_png = std::move(wire_png), off](std::vector<uint8_t> &chunk, bool &eof) mutable -> bool {
+                    const size_t take = std::min<size_t>(32768, wire_png.size() - off);
+                    chunk.assign(wire_png.begin() + static_cast<std::ptrdiff_t>(off),
+                                 wire_png.begin() + static_cast<std::ptrdiff_t>(off + take));
+                    off += take;
+                    eof = (off >= wire_png.size());
+                    return true;
+                },
+                bus.now_ns, h_send);
+            CHECK(hsid >= 0);
+        }
+
+        CHECK(client.send_set_privacy_screen(SetPrivacyScreenMsg{true}, bus.now_ns, c_send));
+        CHECK(host.send_privacy_state(PrivacyStateMsg{true, true}, bus.now_ns, h_send));
+
+        constexpr uint32_t kTotalDropStreams = 24;
+        constexpr size_t kEachFileBytes = 8192;
+        uint32_t opened_count = 0;
+        bool saw_concurrency_cap = false;
+        for (int round = 0; round < 300 && (host_files_completed < kTotalDropStreams || !client_png_done); ++round) {
+            while (opened_count < kTotalDropStreams && client.can_open_bulk_uni_stream()) {
+                BulkStreamHeader dh{};
+                dh.kind = BulkStreamKind::dropped_file;
+                dh.batch_id = 1;
+                dh.file_index = opened_count;
+                dh.batch_total_files = kTotalDropStreams;
+                dh.total_batch_bytes = static_cast<uint64_t>(kTotalDropStreams) * kEachFileBytes;
+                dh.payload_bytes = kEachFileBytes;
+                dh.mtime_unix_sec = 1735689600ull;
+                dh.is_dir = false;
+                dh.rel_path_utf8 = "batch/file_" + std::to_string(opened_count) + ".dat";
+                std::vector<uint8_t> wire = encode_bulk_dropped_file_header(dh);
+                wire.resize(wire.size() + kEachFileBytes, static_cast<uint8_t>(opened_count));
+                // 偶数号流模拟“最后一次单独拉出 0 字节 + eof=true”，端到端覆盖独立 0 字节 FIN 帧分支。
+                const bool split_eof = ((opened_count & 1u) == 0u);
+                int step = 0;
+                const int64_t sid = client.open_bulk_uni_stream(
+                    [wire = std::move(wire), split_eof, step](std::vector<uint8_t> &chunk, bool &eof) mutable -> bool {
+                        if (step == 0) {
+                            ++step;
+                            chunk = std::move(wire);
+                            eof = !split_eof;
+                            return true;
+                        }
+                        if (step == 1) {
+                            ++step;
+                            chunk.clear();
+                            eof = false; // 让 flush_conn 先把数据发走，下轮再单独发 0 字节 FIN
+                            return true;
+                        }
+                        chunk.clear();
+                        eof = true;
+                        return true;
+                    },
+                    bus.now_ns, c_send);
+                if (sid < 0) {
+                    break; // 等待已有流收尾触发 stream_close_cb -> MAX_STREAMS 续额
+                }
+                ++opened_count;
+            }
+            if (opened_count < kTotalDropStreams && !client.can_open_bulk_uni_stream()) {
+                saw_concurrency_cap = true;
+            }
+            pump_pair(bus, host, host_ep, client, client_ep, 8);
+        }
+
+        CHECK(host_priv_req_seen && host_priv_req_val);
+        CHECK(client_priv_state_seen && client_priv_state.supported && client_priv_state.enabled);
+        CHECK(saw_concurrency_cap);
+        CHECK(opened_count == kTotalDropStreams);
+        CHECK(host_files_completed == kTotalDropStreams);
+        CHECK(host_bytes_completed == static_cast<uint64_t>(kTotalDropStreams) * kEachFileBytes);
+        CHECK(client_png_done && client_rx_png == png_src);
+    }
+}
+
 } // namespace
 
 int main()
 {
-    std::fprintf(stderr, "[1/4] test_identity\n");
+    std::fprintf(stderr, "[1/6] test_identity\n");
     std::fflush(stderr);
     test_identity();
-    std::fprintf(stderr, "[2/4] test_spake2\n");
+    std::fprintf(stderr, "[2/6] test_spake2\n");
     std::fflush(stderr);
     test_spake2();
-    std::fprintf(stderr, "[3/5] test_codec_negotiation\n");
+    std::fprintf(stderr, "[3/6] test_codec_negotiation\n");
     std::fflush(stderr);
     test_codec_negotiation();
-    std::fprintf(stderr, "[4/5] test_view_size_and_resolution_math\n");
+    std::fprintf(stderr, "[4/6] test_view_size_and_resolution_math\n");
     std::fflush(stderr);
     test_view_size_and_resolution_math();
-    std::fprintf(stderr, "[5/5] test_quic_control_flows\n");
+    std::fprintf(stderr, "[5/6] test_quic_control_flows\n");
     std::fflush(stderr);
     test_quic_control_flows();
+    std::fprintf(stderr, "[6/6] test_privacy_manifest_and_bulk_streams\n");
+    std::fflush(stderr);
+    test_privacy_manifest_and_bulk_streams();
 
     if (g_failures == 0) {
         std::printf("quic_control_test: all checks passed\n");

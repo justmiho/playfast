@@ -69,19 +69,31 @@ bool is_dsml_tag_prefix(std::string_view s)
     if (!s.empty() && s[0] == '/') {
         s.remove_prefix(1);
     }
-    // Check fullwidth U+FF5C ("｜" = EF BD 9C) and ASCII '|' markers around "DSML".
-    static constexpr std::array<std::string_view, 4> kMarkers = {
-        "\xEF\xBD\x9C\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C\xEF\xBD\x9C",
-        "||DSML||",
-        "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C",
-        "|DSML|",
-    };
-    for (std::string_view m : kMarkers) {
-        if (s.size() >= m.size() && s.substr(0, m.size()) == m) {
-            return true;
+    // Check ASCII '|' and fullwidth U+FF5C ("｜" = EF BD 9C) markers around ASCII case-insensitive "DSML",
+    // including mixed full/half-width pairs (e.g. `<｜DSML|`).
+    auto consume_pipes = [](std::string_view &sv) -> size_t {
+        size_t count = 0;
+        while (count < 2 && !sv.empty()) {
+            if (sv[0] == '|') {
+                sv.remove_prefix(1);
+                ++count;
+            } else if (sv.size() >= 3 && sv.substr(0, 3) == "\xEF\xBD\x9C") {
+                sv.remove_prefix(3);
+                ++count;
+            } else {
+                break;
+            }
         }
+        return count;
+    };
+    if (consume_pipes(s) == 0 || s.size() < 4) {
+        return false;
     }
-    return false;
+    if (to_lower_ascii(s.substr(0, 4)) != "dsml") {
+        return false;
+    }
+    s.remove_prefix(4);
+    return consume_pipes(s) > 0;
 }
 
 void skip_ws(std::string_view s, size_t &i) noexcept
@@ -209,6 +221,127 @@ bool starts_with_mic_emoji(std::string_view s) noexcept
            static_cast<unsigned char>(s[2]) == 0x8Eu && static_cast<unsigned char>(s[3]) == 0x99u;
 }
 
+bool parse_ipv4_octets(std::string_view host, std::array<int, 4> &octets)
+{
+    size_t idx = 0;
+    size_t start = 0;
+    while (start <= host.size() && idx < 4) {
+        const size_t dot = host.find('.', start);
+        const std::string_view part =
+            (dot == std::string_view::npos) ? host.substr(start) : host.substr(start, dot - start);
+        if (part.empty() || part.size() > 3) return false;
+        int val = 0;
+        for (char c : part) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + (c - '0');
+        }
+        if (val < 0 || val > 255) return false;
+        octets[idx++] = val;
+        if (dot == std::string_view::npos) {
+            return idx == 4;
+        }
+        start = dot + 1;
+    }
+    return false;
+}
+
+bool is_private_or_local_host(std::string_view raw_host)
+{
+    std::string h = to_lower_ascii(trim_ascii(raw_host));
+    if (h.empty()) return true;
+    if (h.front() == '[' && h.back() == ']' && h.size() >= 2) {
+        h = h.substr(1, h.size() - 2);
+    }
+    if (h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "0.0.0.0") {
+        return true;
+    }
+    auto ends_with = [&](std::string_view suffix) {
+        return h.size() >= suffix.size() && h.compare(h.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    if (ends_with(".localhost") || ends_with(".local") || ends_with(".lan") || ends_with(".internal") ||
+        ends_with(".home.arpa")) {
+        return true;
+    }
+    // IPv6 ULA (fc00::/7 -> fc.. or fd..) and link-local (fe80::/10)
+    if (h.find(':') != std::string::npos) {
+        if (h.rfind("fc", 0) == 0 || h.rfind("fd", 0) == 0 || h.rfind("fe80:", 0) == 0) {
+            return true;
+        }
+        return false;
+    }
+    std::array<int, 4> ip{};
+    if (parse_ipv4_octets(h, ip)) {
+        if (ip[0] == 127 || ip[0] == 10) return true;
+        if (ip[0] == 192 && ip[1] == 168) return true;
+        if (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) return true;
+        if (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) return true; // Tailscale / CGNAT
+        if (ip[0] == 169 && ip[1] == 254) return true;                // Link-local
+        return false;
+    }
+    // Single-label intranet hostname without dots (e.g. "vllm-server", "my-pc")
+    if (h.find('.') == std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+std::string_view extract_url_host_lower(std::string_view lower_url)
+{
+    size_t host_start = 0;
+    if (const size_t scheme = lower_url.find("://"); scheme != std::string_view::npos) {
+        host_start = scheme + 3;
+    } else {
+        return {};
+    }
+    std::string_view authority = lower_url.substr(host_start);
+    const size_t slash = authority.find_first_of("/?#");
+    if (slash != std::string_view::npos) {
+        authority = authority.substr(0, slash);
+    }
+    const size_t at = authority.rfind('@');
+    if (at != std::string_view::npos) {
+        authority = authority.substr(at + 1);
+    }
+    std::string_view host = authority;
+    if (!host.empty() && host.front() == '[') {
+        const size_t rb = host.find(']');
+        if (rb != std::string_view::npos) {
+            host = host.substr(0, rb + 1);
+        }
+    } else {
+        const size_t colon = host.find(':');
+        if (colon != std::string_view::npos) {
+            host = host.substr(0, colon);
+        }
+    }
+    return host;
+}
+
+bool is_local_or_lan_endpoint_url(std::string_view lower_url)
+{
+    const std::string_view host = extract_url_host_lower(lower_url);
+    if (host.empty()) {
+        return false;
+    }
+    return is_private_or_local_host(host);
+}
+
+bool is_proprietary_cloud_only_model(std::string_view m)
+{
+    if (m.empty()) {
+        return false;
+    }
+    auto starts = [&](std::string_view prefix) { return m.rfind(prefix, 0) == 0; };
+    auto has = [&](std::string_view needle) { return m.find(needle) != std::string::npos; };
+    if (starts("gpt-3.5") || starts("gpt-4") || starts("gpt-5") || starts("gpt-6") || starts("o1") ||
+        starts("o3") || starts("o4") || starts("chatgpt-")) {
+        return true;
+    }
+    return has("claude-") || has("opus-4") || has("opus-5") || has("sonnet-4") || has("sonnet-5") ||
+           has("gemini-") || has("glm-5.3") || has("glm-5.4") || has("kimi-k3") || has("minimax-m3.1") ||
+           has("minimax-m4");
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -237,10 +370,33 @@ std::string clean_ascii_field(std::string_view raw)
 
 std::string normalize_dialect(std::string_view raw)
 {
-    const std::string_view t = trim_ascii(raw);
-    if (t == "openai_realtime") return "openai_realtime";
-    if (t == "gemini_live") return "gemini_live";
+    std::string s = to_lower_ascii(trim_ascii(raw));
+    for (char &c : s) {
+        if (c == '-') c = '_';
+    }
+    if (s == "openai_realtime" || s == "realtime") return "openai_realtime";
+    if (s == "gemini_live") return "gemini_live";
+    if (s == "openai_responses" || s == "responses") return "openai_responses";
+    if (s == "anthropic_messages" || s == "anthropic" || s == "claude_messages") return "anthropic_messages";
     return "deepseek";
+}
+
+std::string normalize_thinking_format(std::string_view raw)
+{
+    std::string s = to_lower_ascii(trim_ascii(raw));
+    for (char &c : s) {
+        if (c == '-') c = '_';
+    }
+    if (s == "openai" || s == "deepseek" || s == "qwen" || s == "zai" || s == "volcengine" || s == "vllm" ||
+        s == "none") {
+        return s;
+    }
+    if (s == "glm" || s == "zhipu") return "zai";
+    if (s == "dashscope" || s == "bailian" || s == "qianwen") return "qwen";
+    if (s == "ark" || s == "doubao") return "volcengine";
+    if (s == "chat_template" || s == "qwen_chat_template" || s == "sglang" || s == "local_vllm") return "vllm";
+    if (s == "off" || s == "disabled" || s == "false") return "none";
+    return "auto";
 }
 
 bool is_realtime_dialect(std::string_view dialect)
@@ -255,13 +411,337 @@ std::string normalize_slow_mode(std::string_view raw)
     return (s == "custom") ? "custom" : "follow_fast";
 }
 
-std::string normalize_slow_reasoning_effort(std::string_view raw)
+std::string normalize_reasoning_effort(std::string_view raw, std::string_view fallback)
 {
     const std::string s = to_lower_ascii(trim_ascii(raw));
-    if (s == "disabled" || s == "off" || s == "none") return "disabled";
+    if (s == "disabled" || s == "off" || s == "none" || s == "disable" || s == "false") return "disabled";
+    if (s == "default" || s == "auto") return "default";
+    if (s == "minimal" || s == "min") return "minimal";
+    if (s == "low") return "low";
     if (s == "medium" || s == "med") return "medium";
     if (s == "high") return "high";
+    if (s == "max" || s == "xhigh" || s == "ultra") return "max";
+    const std::string fb = to_lower_ascii(trim_ascii(fallback));
+    if (fb == "disabled" || fb == "default" || fb == "minimal" || fb == "low" || fb == "medium" || fb == "high" ||
+        fb == "max") {
+        return fb;
+    }
     return "low";
+}
+
+std::string normalize_fast_reasoning_effort(std::string_view raw)
+{
+    return normalize_reasoning_effort(raw, "disabled");
+}
+
+std::string normalize_slow_reasoning_effort(std::string_view raw)
+{
+    return normalize_reasoning_effort(raw, "low");
+}
+
+AgentModelThinkingProfile infer_model_thinking_profile(std::string_view model, std::string_view dialect,
+                                                       std::string_view thinking_format, std::string_view base_url)
+{
+    AgentModelThinkingProfile prof;
+    std::string norm_d = normalize_dialect(dialect);
+    const std::string norm_tf = normalize_thinking_format(thinking_format);
+    std::string u_low = to_lower_ascii(trim_ascii(base_url));
+    while (!u_low.empty() && u_low.back() == '/') {
+        u_low.pop_back();
+    }
+    if (!is_realtime_dialect(norm_d)) {
+        if (u_low.size() >= 10 && u_low.compare(u_low.size() - 10, 10, "/responses") == 0) {
+            norm_d = "openai_responses";
+        } else if (u_low.size() >= 9 && u_low.compare(u_low.size() - 9, 9, "/messages") == 0) {
+            norm_d = "anthropic_messages";
+        }
+    }
+    std::string m = to_lower_ascii(trim_ascii(model));
+    if (const size_t slash = m.rfind('/'); slash != std::string::npos) {
+        m = m.substr(slash + 1);
+    }
+
+    prof.resolved_protocol = norm_d;
+    if (is_realtime_dialect(norm_d) || norm_tf == "none") {
+        prof.resolved_format = "none";
+        prof.supports_thinking = false;
+        prof.supports_disable = true;
+        return prof;
+    }
+
+    auto has = [&](std::string_view needle) { return m.find(needle) != std::string::npos; };
+    auto starts = [&](std::string_view prefix) { return m.rfind(prefix, 0) == 0; };
+    auto u_has = [&](std::string_view needle) { return u_low.find(needle) != std::string::npos; };
+
+    if (norm_tf != "auto" && norm_d == "deepseek") {
+        prof.resolved_format = norm_tf;
+        if (norm_tf == "deepseek") {
+            prof.supported_efforts = {"disabled", "default", "low", "high", "max"};
+        } else if (norm_tf == "qwen" || norm_tf == "volcengine") {
+            prof.supported_efforts = {"disabled", "default", "low", "medium", "high"};
+        } else if (norm_tf == "zai") {
+            const bool forced = has("glm-5.3") || has("glm-5.4") || has("glm-z1");
+            prof.supports_disable = !forced;
+            prof.supported_efforts = forced
+                                         ? std::vector<std::string>{"default", "low", "high", "max"}
+                                         : std::vector<std::string>{"disabled", "default", "low", "medium", "high", "max"};
+        } else {
+            prof.supported_efforts = {"disabled", "default", "minimal", "low", "medium", "high", "max"};
+        }
+        return prof;
+    }
+
+    if (norm_d == "anthropic_messages") {
+        if (has("claude-3-5") || has("claude-3-haiku") || has("claude-3-opus") || has("claude-3-sonnet") ||
+            has("claude-2")) {
+            prof.resolved_format = "none";
+            prof.supports_thinking = false;
+            return prof;
+        }
+        const bool adaptive = has("claude-5") || has("claude-opus-5") || has("claude-sonnet-5") ||
+                              has("claude-fable") || has("opus-5") || has("sonnet-5") ||
+                              has("minimax-m3.1") || has("minimax-m4");
+        prof.resolved_format = adaptive ? "claude_adaptive" : "claude_budget";
+        prof.supports_disable = !adaptive;
+        prof.supported_efforts = adaptive
+                                     ? std::vector<std::string>{"default", "low", "medium", "high", "max"}
+                                     : std::vector<std::string>{"disabled", "default", "low", "medium", "high", "max"};
+        return prof;
+    }
+
+    if (norm_d == "openai_responses") {
+        if (starts("gpt-4o") || starts("gpt-4.1") || starts("gpt-4-turbo") || starts("gpt-3.5")) {
+            prof.resolved_format = "none";
+            prof.supports_thinking = false;
+            return prof;
+        }
+        const bool forced = starts("o1") || starts("o3") || starts("o4") || starts("gpt-6");
+        prof.resolved_format = "openai";
+        prof.supports_disable = !forced;
+        prof.supported_efforts =
+            forced ? std::vector<std::string>{"default", "low", "medium", "high", "max"}
+                   : std::vector<std::string>{"disabled", "default", "minimal", "low", "medium", "high", "max"};
+        return prof;
+    }
+
+    // `deepseek` (OpenAI Chat Completions) fingerprint inference
+    if (is_local_or_lan_endpoint_url(u_low) && !is_proprietary_cloud_only_model(m)) {
+        prof.resolved_format = "vllm";
+        prof.supported_efforts = {"disabled", "default", "low", "medium", "high", "max"};
+        return prof;
+    }
+
+    if (has("deepseek") || u_has("api.deepseek.com")) {
+        const bool pure_r1 = (has("deepseek-r1") || has("deepseek-reasoner")) && !has("v4") && !has("flash");
+        prof.resolved_format = "deepseek";
+        prof.supports_disable = !pure_r1;
+        prof.supported_efforts = pure_r1
+                                     ? std::vector<std::string>{"default", "low", "high", "max"}
+                                     : std::vector<std::string>{"disabled", "default", "low", "high", "max"};
+        return prof;
+    }
+
+    if (has("qwen") || has("qwq") || has("qvq") || u_has("dashscope.aliyuncs.com") || u_has("qianwenaiapi.com")) {
+        if (starts("qwen2-") || starts("qwen2.5-") || starts("qwen-vl-plus") || starts("qwen-vl-max")) {
+            prof.resolved_format = "none";
+            prof.supports_thinking = false;
+            return prof;
+        }
+        const bool forced = has("qwq") || has("qvq") || has("thinking");
+        prof.resolved_format = "qwen";
+        prof.supports_disable = !forced;
+        prof.supported_efforts = forced
+                                     ? std::vector<std::string>{"default", "low", "medium", "high"}
+                                     : std::vector<std::string>{"disabled", "default", "low", "medium", "high"};
+        return prof;
+    }
+
+    if (has("glm") || u_has("bigmodel.cn") || u_has("api.z.ai")) {
+        if (starts("glm-4v") || starts("glm-4-flash") || starts("glm-4-air") || starts("glm-4-plus") ||
+            starts("glm-4-long") || starts("glm-3")) {
+            prof.resolved_format = "none";
+            prof.supports_thinking = false;
+            return prof;
+        }
+        const bool forced = has("glm-5.3") || has("glm-5.4") || has("glm-z1");
+        if (forced) {
+            prof.resolved_format = "openai";
+            prof.supports_disable = false;
+            prof.supported_efforts = {"default", "low", "high", "max"};
+            return prof;
+        }
+        const bool has_eff = has("glm-5.2") || has("glm-5.1") || has("glm-5");
+        prof.resolved_format = "zai";
+        prof.supports_disable = true;
+        prof.supported_efforts = has_eff
+                                     ? std::vector<std::string>{"disabled", "default", "low", "medium", "high"}
+                                     : std::vector<std::string>{"disabled", "default"};
+        return prof;
+    }
+
+    if (has("kimi") || has("moonshot") || u_has("api.kimi.") || u_has("api.moonshot.")) {
+        if (starts("moonshot-v1")) {
+            prof.resolved_format = "none";
+            prof.supports_thinking = false;
+            return prof;
+        }
+        if (has("kimi-k2.5") || has("kimi-k2.6")) {
+            prof.resolved_format = "deepseek";
+            prof.supports_disable = true;
+            prof.supported_efforts = {"disabled", "default"};
+            return prof;
+        }
+        if (has("kimi-k2.7")) {
+            prof.resolved_format = "deepseek";
+            prof.supports_disable = false;
+            prof.min_enabled_effort = "default";
+            prof.supported_efforts = {"default"};
+            return prof;
+        }
+        prof.resolved_format = "openai";
+        prof.supports_disable = false;
+        prof.supported_efforts = {"default", "low", "high", "max"};
+        return prof;
+    }
+
+    if (has("doubao") || u_has("volces.com")) {
+        prof.resolved_format = "volcengine";
+        prof.supports_disable = true;
+        prof.supported_efforts = {"disabled", "default", "low", "medium", "high"};
+        return prof;
+    }
+
+    if (has("minimax") || u_has("minimax.io") || u_has("minimaxi.com")) {
+        const bool is_m3 = has("minimax-m3") && !has("minimax-m3.1");
+        prof.resolved_format = is_m3 ? "deepseek" : "openai";
+        prof.supports_disable = is_m3;
+        prof.supported_efforts = is_m3
+                                     ? std::vector<std::string>{"disabled", "default", "low", "medium", "high"}
+                                     : std::vector<std::string>{"default", "low", "medium", "high", "max"};
+        return prof;
+    }
+
+    if (starts("gpt-") || starts("o1") || starts("o3") || starts("o4") || starts("chatgpt-")) {
+        if (starts("gpt-4o") || starts("gpt-4.1") || starts("gpt-4-turbo") || starts("gpt-4-") || starts("gpt-3.5") ||
+            starts("chatgpt-4o")) {
+            prof.resolved_format = "none";
+            prof.supports_thinking = false;
+            return prof;
+        }
+        const bool forced = starts("o1") || starts("o3") || starts("o4") || starts("gpt-6");
+        prof.resolved_format = "openai";
+        prof.supports_disable = !forced;
+        prof.supported_efforts =
+            forced ? std::vector<std::string>{"default", "low", "medium", "high", "max"}
+                   : std::vector<std::string>{"disabled", "default", "minimal", "low", "medium", "high", "max"};
+        return prof;
+    }
+
+    if (has("claude")) {
+        if (has("claude-3-5") || has("claude-3-haiku") || has("claude-3-opus") || has("claude-3-sonnet") ||
+            has("claude-2")) {
+            prof.resolved_format = "none";
+            prof.supports_thinking = false;
+            return prof;
+        }
+        const bool claude5 =
+            has("claude-5") || has("claude-opus-5") || has("claude-sonnet-5") || has("claude-fable") ||
+            has("opus-5") || has("sonnet-5");
+        prof.resolved_format = "openai";
+        prof.supports_disable = !claude5;
+        prof.supported_efforts = claude5
+                                     ? std::vector<std::string>{"default", "low", "medium", "high", "max"}
+                                     : std::vector<std::string>{"disabled", "default", "low", "medium", "high"};
+        return prof;
+    }
+
+    if (has("gemini") || u_has("generativelanguage.googleapis.com")) {
+        if (has("gemini-1.5") || has("gemini-2.0")) {
+            prof.resolved_format = "none";
+            prof.supports_thinking = false;
+            return prof;
+        }
+        if (has("gemini-2.5-flash")) {
+            prof.resolved_format = "openai";
+            prof.supports_disable = true;
+            prof.supported_efforts = {"disabled", "default", "low", "medium", "high"};
+            return prof;
+        }
+        const bool flash3 = has("flash") && (has("gemini-3") || has("gemini-4"));
+        prof.resolved_format = "openai";
+        prof.supports_disable = false;
+        prof.min_enabled_effort = flash3 ? "minimal" : "low";
+        prof.supported_efforts = flash3
+                                     ? std::vector<std::string>{"default", "minimal", "low", "medium", "high"}
+                                     : std::vector<std::string>{"default", "low", "medium", "high"};
+        return prof;
+    }
+
+    prof.resolved_format = "openai";
+    prof.supports_disable = true;
+    prof.supported_efforts = {"disabled", "default", "minimal", "low", "medium", "high", "max"};
+    return prof;
+}
+
+std::string infer_model_thinking_profile_json(std::string_view model, std::string_view dialect,
+                                              std::string_view thinking_format, std::string_view base_url)
+{
+    const AgentModelThinkingProfile p = infer_model_thinking_profile(model, dialect, thinking_format, base_url);
+    json::Value out = json::Value::make_object();
+    out.set("resolvedProtocol", p.resolved_protocol);
+    out.set("resolvedFormat", p.resolved_format);
+    out.set("supportsThinking", p.supports_thinking);
+    out.set("supportsDisable", p.supports_disable);
+    out.set("minEnabledEffort", p.min_enabled_effort);
+    json::Value::Array arr;
+    arr.reserve(p.supported_efforts.size());
+    for (const auto &ef : p.supported_efforts) {
+        arr.emplace_back(ef);
+    }
+    out.set("supportedEfforts", json::Value(std::move(arr)));
+    return json::dump(out);
+}
+
+std::string snap_effort_to_profile(std::string_view effort, const AgentModelThinkingProfile &profile,
+                                   bool is_slow_slot)
+{
+    const std::string norm =
+        is_slow_slot ? normalize_slow_reasoning_effort(effort) : normalize_fast_reasoning_effort(effort);
+    if (!profile.supports_thinking || profile.supported_efforts.empty()) {
+        return norm;
+    }
+    auto supports = [&](std::string_view cand) {
+        return !cand.empty() &&
+               std::find(profile.supported_efforts.begin(), profile.supported_efforts.end(), cand) !=
+                   profile.supported_efforts.end();
+    };
+    if (supports(norm)) {
+        return norm;
+    }
+    const std::string min_eff = profile.min_enabled_effort.empty() ? "low" : profile.min_enabled_effort;
+    std::vector<std::string_view> fallbacks;
+    if (norm == "disabled") {
+        fallbacks = {min_eff, "minimal", "low", "default"};
+    } else if (norm == "minimal") {
+        fallbacks = {"low", "default", "medium"};
+    } else if (norm == "low") {
+        fallbacks = {"minimal", "default", "medium", "high"};
+    } else if (norm == "medium") {
+        fallbacks = is_slow_slot ? std::vector<std::string_view>{"high", "low", "default"}
+                                 : std::vector<std::string_view>{"low", "high", "default"};
+    } else if (norm == "high") {
+        fallbacks = {"medium", "max", "low", "default"};
+    } else if (norm == "max") {
+        fallbacks = {"high", "medium", "default"};
+    } else {
+        fallbacks = {min_eff, "low", "medium", "high"};
+    }
+    for (std::string_view fb : fallbacks) {
+        if (supports(fb)) {
+            return std::string(fb);
+        }
+    }
+    return profile.supported_efforts.front();
 }
 
 std::string sanitize_channel_id(std::string_view raw, size_t fallback_index)
@@ -286,6 +766,8 @@ std::string default_channel_name_for_dialect(std::string_view dialect)
     const std::string d = normalize_dialect(dialect);
     if (d == "openai_realtime") return "OpenAI Realtime";
     if (d == "gemini_live") return "Gemini Live";
+    if (d == "openai_responses") return "OpenAI Responses";
+    if (d == "anthropic_messages") return "Anthropic";
     return "默认渠道";
 }
 
@@ -299,11 +781,13 @@ std::string agent_channels_to_json(const std::vector<AgentProviderChannel> &chan
         json::Value o = json::Value::make_object();
         const std::string cid = sanitize_channel_id(ch.id, idx++);
         const std::string dialect = normalize_dialect(ch.dialect);
+        const std::string tf = normalize_thinking_format(ch.thinking_format);
         std::string name = truncate_codepoints(trim_ascii(ch.name), 36);
         if (name.empty()) name = default_channel_name_for_dialect(dialect);
         o.set("id", cid);
         o.set("name", name);
         o.set("dialect", dialect);
+        o.set("thinkingFormat", tf);
         o.set("baseUrl", clean_ascii_field(ch.base_url));
         o.set("enabled", ch.enabled);
         o.set("hasApiKey", ch.has_api_key());
@@ -371,6 +855,9 @@ std::vector<AgentProviderChannel> agent_channels_from_json(std::string_view json
         used_ids.push_back(cid);
         ch.id = cid;
         ch.dialect = normalize_dialect(v.get_string("dialect"));
+        std::string raw_tf = v.get_string("thinkingFormat");
+        if (raw_tf.empty()) raw_tf = v.get_string("thinking_format");
+        ch.thinking_format = normalize_thinking_format(raw_tf);
         ch.name = truncate_codepoints(trim_ascii(v.get_string("name")), 36);
         if (ch.name.empty()) {
             ch.name = default_channel_name_for_dialect(ch.dialect);
@@ -407,6 +894,14 @@ std::vector<AgentProviderChannel> agent_channels_from_json(std::string_view json
     return out;
 }
 
+int clamp_context_max_tokens(int tokens)
+{
+    if (tokens <= 0) {
+        return kDefaultContextMaxTokens;
+    }
+    return std::clamp(tokens, kMinContextMaxTokens, kMaxContextMaxTokens);
+}
+
 void normalize_and_migrate_agent_settings(AgentSettingsData &settings, std::string_view legacy_encrypted_api_key)
 {
     settings.dialect = normalize_dialect(settings.dialect);
@@ -416,12 +911,15 @@ void normalize_and_migrate_agent_settings(AgentSettingsData &settings, std::stri
                                     ? std::string{}
                                     : sanitize_channel_id(settings.fast_provider_id, 1);
     settings.fast_model = clean_ascii_field(settings.fast_model);
+    settings.fast_reasoning_effort = normalize_fast_reasoning_effort(settings.fast_reasoning_effort);
     settings.slow_mode = normalize_slow_mode(settings.slow_mode);
     settings.slow_provider_id = trim_ascii(settings.slow_provider_id).empty()
                                     ? std::string{}
                                     : sanitize_channel_id(settings.slow_provider_id, 1);
     settings.slow_model = clean_ascii_field(settings.slow_model);
     settings.slow_reasoning_effort = normalize_slow_reasoning_effort(settings.slow_reasoning_effort);
+    settings.max_steps_per_task = std::clamp(settings.max_steps_per_task, kMinMaxStepsPerTask, kMaxMaxStepsPerTask);
+    settings.context_max_tokens = clamp_context_max_tokens(settings.context_max_tokens);
 
     // Seamless migration of legacy single-model configuration into Channel #1 ("ch_default").
     if (settings.channels.empty()) {
@@ -516,14 +1014,18 @@ AgentResolvedBrainEndpoints resolve_agent_brain_endpoints(const AgentSettingsDat
     normalize_and_migrate_agent_settings(copy, legacy_encrypted_api_key);
 
     AgentResolvedBrainEndpoints out;
+    out.fast_reasoning_effort = copy.fast_reasoning_effort;
     out.slow_reasoning_effort = copy.slow_reasoning_effort;
 
     if (copy.channels.empty()) {
         out.fast_dialect = copy.dialect;
+        out.fast_thinking_format = "auto";
         out.fast_url = copy.url;
         out.fast_model = copy.model;
         out.fast_encrypted_api_key = std::string(trim_ascii(legacy_encrypted_api_key));
         out.fast_is_realtime = is_realtime_dialect(out.fast_dialect);
+        out.slow_dialect = out.fast_dialect;
+        out.slow_thinking_format = out.fast_thinking_format;
         return out;
     }
 
@@ -540,10 +1042,13 @@ AgentResolvedBrainEndpoints resolve_agent_brain_endpoints(const AgentSettingsDat
 
     out.fast_provider_id = fast_ch->id;
     out.fast_dialect = fast_ch->dialect;
+    out.fast_thinking_format = fast_ch->thinking_format;
     out.fast_url = fast_ch->base_url;
     out.fast_model = copy.fast_model;
     out.fast_encrypted_api_key = fast_ch->encrypted_api_key;
     out.fast_is_realtime = is_realtime_dialect(out.fast_dialect);
+    out.slow_dialect = out.fast_dialect;
+    out.slow_thinking_format = out.fast_thinking_format;
 
     if (!out.fast_is_realtime && copy.slow_mode == "custom" && !copy.slow_provider_id.empty() &&
         !copy.slow_model.empty()) {
@@ -557,6 +1062,8 @@ AgentResolvedBrainEndpoints resolve_agent_brain_endpoints(const AgentSettingsDat
         if (slow_ch != nullptr) {
             const bool same_provider = (slow_ch->id == fast_ch->id);
             const bool same_target = same_provider && (copy.slow_model == out.fast_model);
+            out.slow_dialect = slow_ch->dialect;
+            out.slow_thinking_format = slow_ch->thinking_format;
             if (!same_target) {
                 out.slow_enabled = true;
                 out.slow_provider_id = slow_ch->id;
@@ -602,11 +1109,14 @@ std::string build_openai_models_url(std::string_view base_url)
     if (low.size() >= 7 && low.substr(low.size() - 7) == "/models") {
         return u + query;
     }
-    const std::string suffix_cc = "/chat/completions";
-    if (low.size() > suffix_cc.size() && low.substr(low.size() - suffix_cc.size()) == suffix_cc) {
-        u.resize(u.size() - suffix_cc.size());
-        while (!u.empty() && u.back() == '/') {
-            u.pop_back();
+    for (const std::string_view suffix :
+         {std::string_view("/chat/completions"), std::string_view("/responses"), std::string_view("/messages")}) {
+        if (low.size() > suffix.size() && low.substr(low.size() - suffix.size()) == suffix) {
+            u.resize(u.size() - suffix.size());
+            while (!u.empty() && u.back() == '/') {
+                u.pop_back();
+            }
+            break;
         }
     }
     if (u.empty()) {
@@ -620,74 +1130,6 @@ std::string build_openai_models_url(std::string_view base_url)
     }
     return u + "/models" + query;
 }
-
-namespace {
-
-bool parse_ipv4_octets(std::string_view host, std::array<int, 4> &octets)
-{
-    size_t idx = 0;
-    size_t start = 0;
-    while (start <= host.size() && idx < 4) {
-        const size_t dot = host.find('.', start);
-        const std::string_view part =
-            (dot == std::string_view::npos) ? host.substr(start) : host.substr(start, dot - start);
-        if (part.empty() || part.size() > 3) return false;
-        int val = 0;
-        for (char c : part) {
-            if (c < '0' || c > '9') return false;
-            val = val * 10 + (c - '0');
-        }
-        if (val < 0 || val > 255) return false;
-        octets[idx++] = val;
-        if (dot == std::string_view::npos) {
-            return idx == 4;
-        }
-        start = dot + 1;
-    }
-    return false;
-}
-
-bool is_private_or_local_host(std::string_view raw_host)
-{
-    std::string h = to_lower_ascii(trim_ascii(raw_host));
-    if (h.empty()) return true;
-    if (h.front() == '[' && h.back() == ']' && h.size() >= 2) {
-        h = h.substr(1, h.size() - 2);
-    }
-    if (h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "0.0.0.0") {
-        return true;
-    }
-    auto ends_with = [&](std::string_view suffix) {
-        return h.size() >= suffix.size() && h.compare(h.size() - suffix.size(), suffix.size(), suffix) == 0;
-    };
-    if (ends_with(".localhost") || ends_with(".local") || ends_with(".lan") || ends_with(".internal") ||
-        ends_with(".home.arpa")) {
-        return true;
-    }
-    // IPv6 ULA (fc00::/7 -> fc.. or fd..) and link-local (fe80::/10)
-    if (h.find(':') != std::string::npos) {
-        if (h.rfind("fc", 0) == 0 || h.rfind("fd", 0) == 0 || h.rfind("fe80:", 0) == 0) {
-            return true;
-        }
-        return false;
-    }
-    std::array<int, 4> ip{};
-    if (parse_ipv4_octets(h, ip)) {
-        if (ip[0] == 127 || ip[0] == 10) return true;
-        if (ip[0] == 192 && ip[1] == 168) return true;
-        if (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) return true;
-        if (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) return true; // Tailscale / CGNAT
-        if (ip[0] == 169 && ip[1] == 254) return true;                // Link-local
-        return false;
-    }
-    // Single-label intranet hostname without dots (e.g. "vllm-server", "my-pc")
-    if (h.find('.') == std::string::npos) {
-        return true;
-    }
-    return false;
-}
-
-} // namespace
 
 bool is_insecure_public_cleartext_endpoint(std::string_view endpoint_url, bool has_api_key)
 {
@@ -807,14 +1249,21 @@ std::string normalize_agent_settings_envelope_json(std::string_view input_json_u
         }
         cfg.fast_provider_id = parsed->get_string("fastProviderId");
         cfg.fast_model = parsed->get_string("fastModel");
+        cfg.fast_reasoning_effort = parsed->get_string("fastReasoningEffort", "disabled");
         cfg.slow_mode = parsed->get_string("slowMode", "follow_fast");
         cfg.slow_provider_id = parsed->get_string("slowProviderId");
         cfg.slow_model = parsed->get_string("slowModel");
         cfg.slow_reasoning_effort = parsed->get_string("slowReasoningEffort", "low");
         cfg.playbook_enabled = parsed->get_bool("playbookEnabled", true);
+        const int64_t raw_ctx = parsed->get_int("contextMaxTokens", kDefaultContextMaxTokens);
+        cfg.context_max_tokens = (raw_ctx <= 0)
+                                     ? kDefaultContextMaxTokens
+                                     : static_cast<int>(
+                                           std::clamp<int64_t>(raw_ctx, kMinContextMaxTokens, kMaxContextMaxTokens));
     }
 
     normalize_and_migrate_agent_settings(cfg, legacy_enc);
+    cfg.context_max_tokens = clamp_context_max_tokens(cfg.context_max_tokens);
     const AgentResolvedBrainEndpoints ep = resolve_agent_brain_endpoints(cfg, legacy_enc);
 
     json::Value out = json::Value::make_object();
@@ -826,17 +1275,22 @@ std::string normalize_agent_settings_envelope_json(std::string_view input_json_u
     }
     out.set("fastProviderId", cfg.fast_provider_id);
     out.set("fastModel", cfg.fast_model);
+    out.set("fastReasoningEffort", cfg.fast_reasoning_effort);
+    out.set("fastThinkingFormat", ep.fast_thinking_format);
     out.set("fastEncryptedApiKey", ep.fast_encrypted_api_key);
     out.set("fastIsRealtime", ep.fast_is_realtime);
     out.set("slowMode", cfg.slow_mode);
     out.set("slowEnabled", ep.slow_enabled);
     out.set("slowProviderId", cfg.slow_provider_id);
+    out.set("slowDialect", ep.slow_dialect);
+    out.set("slowThinkingFormat", ep.slow_thinking_format);
     out.set("slowUrl", ep.slow_url);
-    out.set("slowModel", cfg.slow_model);
+    out.set("slowModel", ep.slow_model);
     out.set("slowEncryptedApiKey", ep.slow_encrypted_api_key);
     out.set("slowInheritKey", ep.slow_inherit_key);
     out.set("slowReasoningEffort", cfg.slow_reasoning_effort);
     out.set("playbookEnabled", cfg.playbook_enabled);
+    out.set("contextMaxTokens", cfg.context_max_tokens);
     return json::dump(out);
 }
 
@@ -932,13 +1386,23 @@ std::string build_remote_config_payload_json(const AgentSettingsData &settings, 
 
     json::Value pf_ext = json::Value::make_object();
     pf_ext.set("max_steps_per_task", std::clamp(settings.max_steps_per_task, kMinMaxStepsPerTask, kMaxMaxStepsPerTask));
+    pf_ext.set("context_max_tokens", clamp_context_max_tokens(settings.context_max_tokens));
     pf_ext.set("click_hover_ms", std::clamp(settings.click_hover_ms, kMinClickMs, kMaxClickMs));
     pf_ext.set("click_hold_ms", std::clamp(settings.click_hold_ms, kMinClickMs, kMaxClickMs));
     pf_ext.set("remote_esc_stop", settings.remote_esc_stop);
     pf_ext.set("playbook_enabled", settings.playbook_enabled);
 
+    json::Value fast_obj = json::Value::make_object();
+    fast_obj.set("protocol", normalize_dialect(ep.fast_dialect));
+    fast_obj.set("thinking_format", normalize_thinking_format(ep.fast_thinking_format));
+    fast_obj.set("reasoning_effort", ep.fast_reasoning_effort);
+    pf_ext.set("fast_llm", std::move(fast_obj));
+
     json::Value slow_obj = json::Value::make_object();
     slow_obj.set("enabled", ep.slow_enabled);
+    slow_obj.set("protocol", normalize_dialect(ep.slow_dialect));
+    slow_obj.set("dialect", normalize_dialect(ep.slow_dialect));
+    slow_obj.set("thinking_format", normalize_thinking_format(ep.slow_thinking_format));
     slow_obj.set("url", ep.slow_enabled ? ep.slow_url : std::string{});
     slow_obj.set("model", ep.slow_enabled ? ep.slow_model : std::string{});
     slow_obj.set("inherit_key", ep.slow_inherit_key);
@@ -957,10 +1421,11 @@ std::string build_remote_config_payload_json(const AgentSettingsData &settings, 
 }
 
 std::string build_playfast_patch_json(int max_steps_per_task, int click_hover_ms, int click_hold_ms,
-                                      bool remote_esc_stop, bool playbook_enabled)
+                                      bool remote_esc_stop, bool playbook_enabled, int context_max_tokens)
 {
     json::Value pf_ext = json::Value::make_object();
     pf_ext.set("max_steps_per_task", std::clamp(max_steps_per_task, kMinMaxStepsPerTask, kMaxMaxStepsPerTask));
+    pf_ext.set("context_max_tokens", clamp_context_max_tokens(context_max_tokens));
     pf_ext.set("click_hover_ms", std::clamp(click_hover_ms, kMinClickMs, kMaxClickMs));
     pf_ext.set("click_hold_ms", std::clamp(click_hold_ms, kMinClickMs, kMaxClickMs));
     pf_ext.set("remote_esc_stop", remote_esc_stop);
@@ -986,15 +1451,17 @@ std::string sanitize_model_display_text(std::string_view raw)
                 i = close + 1;
                 continue;
             }
+            // Strip unclosed streaming/truncated `<｜｜DSML｜｜...` tail so raw tags never leak to UI/TTS.
+            break;
         }
         out.push_back(trimmed[i++]);
     }
     std::string_view sv = trim_ascii(out);
-    if (sv.empty()) {
-        return {};
-    }
-    const size_t attr_len = match_leading_dsml_inline_attr(sv);
-    if (attr_len > 0) {
+    while (!sv.empty()) {
+        const size_t attr_len = match_leading_dsml_inline_attr(sv);
+        if (attr_len == 0) {
+            break;
+        }
         sv.remove_prefix(attr_len);
         sv = trim_ascii(sv);
     }
@@ -1619,6 +2086,7 @@ std::vector<AgentSideEffect> AgentProtocolReducer::clear_goal()
     }
     state_.goal_text.clear();
     state_.goal_state.clear();
+    state_.goal_round = 0;
     state_.goal_bar_shown = false;
     std::vector<AgentSideEffect> fx;
     fx.push_back({AgentSideEffectKind::StopTts, 0, {}, false, 1.0f});
@@ -1843,6 +2311,7 @@ void AgentProtocolReducer::reset(bool keep_bar_visible)
     const std::string keep_goal_state = (!keep_bar_visible && !keep_goal_text.empty() && state_.goal_running())
                                             ? std::string("paused")
                                             : (!keep_bar_visible ? state_.goal_state : std::string{});
+    const int keep_goal_round = (!keep_bar_visible && !keep_goal_text.empty()) ? state_.goal_round : 0;
     auto keep_tasks = keep_bar_visible ? std::vector<AgentTaskRow>{} : state_.tasks;
     if (!keep_bar_visible) {
         remote_active_ = false;
@@ -1865,6 +2334,7 @@ void AgentProtocolReducer::reset(bool keep_bar_visible)
     state_.display_target = keep_disp;
     state_.goal_text = keep_goal_text;
     state_.goal_state = keep_goal_state;
+    state_.goal_round = keep_goal_round;
     state_.tasks = std::move(keep_tasks);
 }
 
@@ -2044,10 +2514,14 @@ void AgentProtocolReducer::handle_ws_event(const void *json_obj_ptr, int64_t now
         if (gstate == "cleared" || text.empty()) {
             state_.goal_text.clear();
             state_.goal_state.clear();
+            state_.goal_round = 0;
             state_.goal_bar_shown = false;
         } else {
             state_.goal_text = text;
             state_.goal_state = (gstate == "running" || gstate == "done") ? std::string(gstate) : "paused";
+            if (d.contains("round")) {
+                state_.goal_round = static_cast<int>(std::clamp<int64_t>(d.get_int("round", 0), 0, 1000000));
+            }
         }
         if (!state_.goal_running()) {
             settle_idle_status_if_no_active_work();
@@ -2426,6 +2900,7 @@ std::string AgentProtocolReducer::dump_state_json() const
     o.set("captionExpiryMs", state_.caption_expiry_ms);
     o.set("goalText", state_.goal_text);
     o.set("goalState", state_.goal_state);
+    o.set("goalRound", state_.goal_round);
     o.set("cursorVisible", state_.cursor_visible);
     o.set("cursorNx", static_cast<double>(state_.cursor_nx));
     o.set("cursorNy", static_cast<double>(state_.cursor_ny));

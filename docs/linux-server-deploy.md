@@ -1,204 +1,173 @@
 # Playfast Linux 服务器部署指南
 
-`playfast-server` 是 Playfast 的独立跨平台信令与 4 字节裸 UDP 中继服务端。Linux 发布版采用全静态 musl 链接，无需在目标服务器上安装 OpenSSL、Qt 或其他运行库，单文件即可运行。
+`playfast-server` 是 Playfast 的独立跨平台账号网关、信令与 4 字节裸 UDP 中继服务端。Linux 发布版采用全静态 musl 链接，单文件即可运行，无需在目标服务器上安装 OpenSSL、Qt 或其他运行库。
 
-- 默认单端口：`UDP 36881`（同时承载公网信令、NAT 穿透与 4 字节裸 UDP 中继）
-- 鉴权机制：防探测黑洞密钥（`server.key`），未携带正确密钥的探测包静默丢弃
-- 支持架构：`linux-x86_64` 与 `linux-aarch64`
+## 架构概览
 
-> 下文以 `/root/playfast-server-linux-aarch64` 路径为例；若为 `x86_64` 架构，将目录名替换为 `playfast-server-linux-x86_64` 即可。
+- **Web 门户与 API（TCP HTTP）**：默认监听 `127.0.0.1:36882`，由 **Caddy** 或 **Nginx** 反向代理并自动签发 Let's Encrypt 正规 HTTPS 证书（公网仅暴露 `TCP 443`）。客户端走系统根证书库直接连接域名（如 `pf.example.com`），无需手工配置证书指纹或服务器密钥。
+- **信令与 4B 零拷贝中继（UDP）**：默认监听 `0.0.0.0:36881`，同时承载 `pfc_...` 凭据信令（非法探测包 0 字节静默丢弃）、NAT 穿透打洞与 4 字节头裸 UDP 中继（远程桌面媒体流全程由 QUIC TLS 1.3 + AES-256-GCM 端到端加密保护）。
+- **注册与安全默认策略**：全新安装默认采用**邀请码注册（`invite_only`）**，且**初始不预置任何邀请码**；仅自动初始化内置管理员账号 `admin`。管理员登录网页后台后可按需生成邀请码、管理或删除用户、配置限速，以及可选开启 Gmail SMTP 6 位注册邮箱验证码；普通用户亦可在网页端或客户端「设置 → 网络」中自助注销账号。
+- **支持架构**：`linux-x86_64` 与 `linux-aarch64`。
 
----
+## 1. 一键安装（systemd / OpenRC）
 
-## 1. 上传并准备目录
+### 在线或离线运行 `install-server.sh`
 
-将发布包 `playfast-server-linux-aarch64.tar.gz`（或 `playfast-server-linux-x86_64.tar.gz`）上传到服务器 `/root` 目录并解压：
-
-```bash
-cd /root
-tar xzf playfast-server-linux-aarch64.tar.gz
-chmod +x /root/playfast-server-linux-aarch64/playfast-server
-mkdir -p /root/playfast-server-linux-aarch64/data
-```
-
-确认程序可正常执行：
+将发布包中的 `install-server.sh` 与对应架构的 `playfast-server-<版本>-linux-x86_64.tar.gz`（或 `aarch64`）上传至服务器同一目录，执行：
 
 ```bash
-/root/playfast-server-linux-aarch64/playfast-server --help
+sudo bash ./install-server.sh \
+  --port 36881 \
+  --http-bind 127.0.0.1 \
+  --http-port 36882 \
+  --public-ip <你的服务器公网IPv4>
 ```
 
----
+若已发布至 GitHub Releases，也可直接在线安装（自动匹配架构并校验 `manifest.json` SHA-256）：
 
-## 2. 配置服务器密钥（`server.key`）
+```bash
+curl -fsSL https://github.com/justmiho/playfast/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --port 36881 --public-ip <你的服务器公网IPv4>
+```
 
-服务端密钥保存在 `--data-dir` 目录下的 `server.key` 文件中：
+脚本会自动完成：
+1. 安装二进制到 `/usr/local/bin/playfast-server`
+2. 写入启动参数配置 `/etc/playfast-server/server.env` 与数据目录 `/var/lib/playfast-server`（权限 `0700`）
+3. 注册并启动 `playfast-server` 开机自启服务
 
-- **方式一：首次启动自动生成（推荐全新部署）**
-  不预先创建 `server.key`，首次启动时服务端会自动生成高熵 `pfk_...` 密钥写入 `data/server.key`（权限 `0600`），并**仅在首次启动日志中打印一次明文**；后续重启均静默加载，仅打印公开 `key_id`。
+### Docker Compose 部署（可选）
 
-- **方式二：使用已有密钥（需与已编译/已配置的客户端保持一致）**
-  在启动服务前手动写入并限制文件权限：
+使用仓库 `packaging/server/docker-compose.yml` 启动：
+
+```bash
+cd packaging/server
+docker compose up -d
+```
+
+## 2. 查看与重置初始管理员（`admin`）账号密码
+
+首次启动并创建 `/var/lib/playfast-server/auth_store.json` 时，服务端会自动创建管理员账号 **`admin`**，随机生成 `pfa_...` 高强度初始密码，并**仅在首次启动日志中打印一次明文**（后续重启不会重复打印明文密码）：
+
+```text
+========================================================================
+  PLAYFAST SERVER INITIALIZED (ADMIN ACCOUNT)
+------------------------------------------------------------------------
+  HTTP Backend  : http://127.0.0.1:36882/ (place behind Caddy / Nginx HTTPS)
+  Admin User    : admin
+  Admin Password: pfa_xxxxxxxxxxxxxxxx
+  Auth Store    : /var/lib/playfast-server/auth_store.json
+========================================================================
+```
+
+- **systemd 部署查看初始密码**：
   ```bash
-  printf '%s\n' 'pfk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' > /root/playfast-server-linux-aarch64/data/server.key
-  chmod 600 /root/playfast-server-linux-aarch64/data/server.key
+  sudo journalctl -u playfast-server | grep -A 8 "ADMIN ACCOUNT"
   ```
-
-- **轮换密钥**：如需废弃旧密钥并重新生成，可先停止服务后执行一次：
+- **Docker 部署查看初始密码**：
   ```bash
-  /root/playfast-server-linux-aarch64/playfast-server \
-    --data-dir /root/playfast-server-linux-aarch64/data \
-    --reset-key --duration 1
+  docker logs playfast-server 2>&1 | grep -A 8 "ADMIN ACCOUNT"
   ```
-  记录日志中打印的新密钥后，重新启动后台服务即可。
+- **安装前预先指定管理员密码**：可在执行 `install-server.sh` 时传入 `--admin-password '<至少8位密码>'`，或在 Docker 中设置环境变量 `PF_ADMIN_PASSWORD`。
+- **忘记管理员密码时重置**：
+  ```bash
+  sudo systemctl stop playfast-server
+  sudo /usr/local/bin/playfast-server \
+    --data-dir /var/lib/playfast-server \
+    --reset-admin-password \
+    --duration 1
+  sudo systemctl start playfast-server
+  ```
+  终端会打印新生成的 `admin` 密码（也可额外加上 `--admin-password '<新密码>'` 指定为固定密码），登录后可在网页门户「我的设备 → 修改密码」中随时修改。
 
----
+## 3. 配置 Caddy / Nginx HTTPS 反向代理与防火墙
 
-## 3. 放行防火墙与云安全组
+### 放行防火墙与云安全组
 
-必须在**云厂商安全组**及**系统防火墙**中同时放行 **UDP 36881**（若修改了 `--port`，放行对应 UDP 端口）：
+公网仅需放行 **`TCP 443`**（HTTPS 门户与 API，以及 `TCP 80` 供 ACME 自动续期）和 **`UDP 36881`**（信令与 4B 中继），**切勿**将内部 `127.0.0.1:36882` 直接暴露到公网：
 
 ```bash
 # Ubuntu / Debian (ufw)
-ufw allow 36881/udp
-
-# CentOS / Rocky / AlmaLinux (firewalld)
-firewall-cmd --permanent --add-port=36881/udp
-firewall-cmd --reload
-
-# iptables
-iptables -I INPUT -p udp --dport 36881 -j ACCEPT
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw allow 36881/udp
 ```
 
----
+> **Cloudflare DNS 提示**：若域名托管在 Cloudflare，请将子域名（如 `pf.example.com`）设为 **仅 DNS（灰色云朵 DNS Only）**，以便客户端能够直接访问同一域名的 `UDP 36881` 信令与中继端口。
 
-## 4. 配置开机自启
+### Caddy 配置示例（推荐，自动签发与续期证书）
 
-### 方式 A：systemd（Ubuntu / Debian / CentOS / Rocky / AlmaLinux 等）
+在 `/etc/caddy/Caddyfile` 中添加（Caddy 默认支持长轮询流式响应，直接反代即可）：
 
-1. 创建服务单元文件 `/etc/systemd/system/playfast-server.service`：
-
-```bash
-cat > /etc/systemd/system/playfast-server.service <<'EOF'
-[Unit]
-Description=Playfast Signaling & UDP Relay Server
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=/root/playfast-server-linux-aarch64
-ExecStart=/root/playfast-server-linux-aarch64/playfast-server --bind 0.0.0.0 --port 36881 --data-dir /root/playfast-server-linux-aarch64/data
-Restart=always
-RestartSec=3
-LimitNOFILE=65536
-
-[Install]
-WantedBy=multi-user.target
-EOF
-```
-
-2. 重载配置、启用开机自启并立即启动：
-
-```bash
-systemctl daemon-reload
-systemctl enable --now playfast-server
-```
-
-3. 常用管理命令：
-
-```bash
-# 查看服务状态
-systemctl status playfast-server
-
-# 实时查看日志（首次自动生成的 server.key 也会输出在此）
-journalctl -u playfast-server -f
-
-# 查看最近 100 行日志
-journalctl -u playfast-server -n 100 --no-pager
-
-# 重启 / 停止 / 取消开机自启
-systemctl restart playfast-server
-systemctl stop playfast-server
-systemctl disable playfast-server
-```
-
-### 方式 B：OpenRC（Alpine Linux）
-
-```sh
-cat > /etc/init.d/playfast-server <<'EOF'
-#!/sbin/openrc-run
-
-name="playfast-server"
-command="/root/playfast-server-linux-aarch64/playfast-server"
-command_args="--bind 0.0.0.0 --port 36881 --data-dir /root/playfast-server-linux-aarch64/data"
-directory="/root/playfast-server-linux-aarch64"
-command_background=true
-pidfile="/run/${RC_SVCNAME}.pid"
-error_log="/var/log/playfast-server.log"
-
-depend() {
-    need net
+```caddyfile
+pf.example.com {
+    reverse_proxy 127.0.0.1:36882
 }
-EOF
-
-chmod +x /etc/init.d/playfast-server
-rc-update add playfast-server default
-rc-service playfast-server start
 ```
 
----
+重载 Caddy：
 
-## 5. 常用启动参数
+```bash
+sudo systemctl reload caddy
+```
+
+### Nginx 配置示例
+
+若使用 Nginx，请为 `/api/v1/devices/mine` 设备状态长轮询设置大于 30 秒的读取超时并关闭代理缓冲：
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name pf.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/pf.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/pf.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:36882;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 65s;
+    }
+}
+```
+
+## 4. 网页后台初始化、邀请码与可选 Gmail 邮箱验证码
+
+浏览器访问 `https://pf.example.com/`，使用 `admin` 与初始密码登录：
+
+1. **生成注册邀请码**：
+   - 默认策略为**邀请码注册**且初始列表为空。
+   - 进入「邀请码」页签，按需设置生成数量、单码可用次数与有效期，点击「生成邀请码」，在列表中点击「复制邀请码」即可发给需要注册的用户。
+2. **用户与设备管理**：
+   - 在「用户管理」中可手动创建账号、禁用/启用账号、重置密码、调整单会话中继带宽上限或**删除**普通用户（删除用户会同步解绑其名下设备并即时断开活跃连接）。
+   - 普通用户登录后可在网页「我的设备」或桌面/Android 客户端「设置 → 网络」中验证当前密码后自助**注销账号**。
+3. **可选开启 Google 邮箱（Gmail SMTP）注册验证码**：
+   - 在 Google 账号开启两步验证后生成 16 位「应用专用密码」。
+   - 进入网页后台「注册与邮件 → Google 邮箱 (Gmail SMTP) 验证码服务」，点击「填入 Gmail 默认参数」（`smtp.gmail.com`、端口 `465`、`SSL/TLS`），填入发件 Gmail 地址与 16 位应用专用密码，保存并点击「发送测试邮件」确认收信正常。
+   - 勾选上方「开启注册邮箱验证码」并点击「保存策略」，此后新用户注册时需先获取并验证 6 位邮箱验证码。
+
+## 5. 常用命令行参数
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `-p, --port <1..65535>` | `36881` | 单端口信令 + 裸 UDP 中继监听端口 |
-| `--bind <ipv4>` | `0.0.0.0` | 本地绑定的 IPv4 地址 |
-| `--data-dir <dir>` | `./data` | `server.key` 与 `devices.tab` 持久化目录 |
-| `--reset-key` | 关闭 | 重新生成 `server.key` 并打印一次明文后继续运行 |
-| `--max-session-kbps <kbps>` | `20000` | 单会话中继带宽上限（`0` 表示不限速） |
+| `-p, --port <1..65535>` | `36881` | 单端口信令 + 4B 裸 UDP 中继监听端口 |
+| `--bind <ipv4>` | `0.0.0.0` | UDP 信令与中继绑定的 IPv4 地址 |
+| `--http-bind <ipv4>` | `127.0.0.1` | 本地 HTTP 网页与 API 绑定地址（供 Caddy/Nginx 反代） |
+| `--http-port <1..65535>` | `36882` | 本地 HTTP 网页与 API 监听端口 |
+| `--data-dir <dir>` | `./data` | `auth_store.json` 持久化数据目录 |
+| `--admin-password <pw>` | 自动生成 | 首次初始化（或配合 `--reset-admin-password`）时指定 `admin` 密码 |
+| `--reset-admin-password` | 关闭 | 重置内置 `admin` 密码并在日志打印新密码 |
+| `--public-ip <ipv4>` | 自动 | NAT 后云主机显式通告公网 IPv4（写入中继地址） |
+| `--max-session-kbps <kbps>` | `20000` | 全局默认单会话中继带宽上限（`0` 表示不限速） |
 | `--workers <n>` | 按 CPU 核数 | 中继工作线程数（Linux 自动启用 `SO_REUSEPORT` + `CBPF` + `recvmmsg`） |
-| `--public-ip <ipv4>` | 自动 | NAT 后云服务器可显式通告公网 IPv4 |
+| `--light` | 关闭 | 小内存云主机轻量模式（1024 中继槽位 / 4 MiB 套接字缓冲） |
 | `--stats-interval <sec>` | `30` | 统计日志输出间隔秒数（`0` 关闭周期统计） |
-| `--duration <sec>` | `0` | 运行指定秒数后退出（`0` 常驻运行，主要用于测试） |
 
----
+## 6. 客户端连接与平滑升级
 
-## 6. 升级替换服务端
-
-覆盖新版本二进制时建议先停服再替换，数据目录 `data/` 保持不动即可保留原 `server.key` 与设备表：
-
-```bash
-systemctl stop playfast-server
-cp /path/to/new/playfast-server /root/playfast-server-linux-aarch64/playfast-server
-chmod +x /root/playfast-server-linux-aarch64/playfast-server
-systemctl start playfast-server
-```
-
----
-
-## 7. 客户端对接
-
-- **在设置中填写**：打开桌面端「设置 → 网络」，填写服务器地址（如 `<服务器IP>:36881`）和对应的 `server.key`。
-- **编译期内置（设置页隐藏为空）**：构建客户端时传入 CMake 参数：
-  ```bash
-  cmake --preset dev-release \
-    -DPF_DEFAULT_SERVER_ADDRESS="<服务器IP>:36881" \
-    -DPF_DEFAULT_SERVER_KEY="pfk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-  cmake --build --preset dev-release
-  ```
-
----
-
-## 8. 常见问题排查
-
-1. **检查 UDP 端口是否正在监听**
-   ```bash
-   ss -ulnp | grep 36881
-   ```
-   正常应能看到 `playfast-server` 绑定在 `0.0.0.0:36881`（多核下会有多个 `SO_REUSEPORT` 监听项）。
-
-2. **客户端一直提示“等待中转服务连接”或“中转服务器不可用”**
-   - 核对云安全组和系统防火墙是否放行了 **UDP** 协议（不是 TCP）。
-   - 查看服务端日志 `journalctl -u playfast-server -n 50` 中的 `silent_auth_drops` 计数：若持续增长，通常表示客户端与服务端 `data/server.key` 不一致（可对比两端的 `key_id` 确认）。
-   - 若服务器位于内网 NAT 之后（如部分云主机网卡只有私网 IP），可在 `ExecStart` 中追加 `--public-ip <公网IPv4>`。
+- **客户端使用**：打开 Windows 或 Android 客户端，首次点击右上角「填写中转服务器」（或进入「设置 → 网络」）保存服务器域名（如 `pf.example.com`），随后点击右上角「登录」使用邮箱注册（填写管理员分发的邀请码）或直接登录。同一账号下的电脑会自动同步在线状态，点击即可免配对码直控；不同账号之间可通过 9 位控制码 + 8 位配对码连接。
+- **平滑升级服务端**：直接在新版本发布包目录再次执行 `sudo bash ./install-server.sh`（或停止服务替换 `/usr/local/bin/playfast-server` 后重启），`/var/lib/playfast-server/auth_store.json` 中的账号、设备绑定与策略配置会自动完整保留。

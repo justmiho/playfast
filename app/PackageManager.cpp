@@ -532,12 +532,14 @@ void PackageManager::installPackage(const QString &packageId)
     }
     const QString baseUrl = effectiveSourceUrl();
     if (baseUrl.isEmpty()) {
+        slot->error = true;
         slot->status = tr("请先填写自定义下载源地址");
         emit stateChanged();
         return;
     }
     const QString targetRoot = chooseWritablePackagesDir();
     if (targetRoot.isEmpty()) {
+        slot->error = true;
         slot->status = tr("找不到可写的数据包存储目录");
         emit stateChanged();
         return;
@@ -546,6 +548,7 @@ void PackageManager::installPackage(const QString &packageId)
 
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
     slot->busy = true;
+    slot->error = false;
     slot->progress = 0.0;
     slot->status = tr("正在获取版本清单…");
     slot->cancelFlag = cancelFlag;
@@ -563,9 +566,11 @@ void PackageManager::installPackage(const QString &packageId)
             });
         };
         auto finishWithError = [&](const QString &msg) {
-            postUi([this, pkgId, msg] {
+            const bool cancelled = cancelFlag->load(std::memory_order_acquire);
+            postUi([this, pkgId, msg, cancelled] {
                 if (PkgSlot *s = slotFor(pkgId)) {
                     s->busy = false;
+                    s->error = !cancelled;
                     s->progress = 0.0;
                     s->status = msg;
                     s->cancelFlag.reset();
@@ -671,6 +676,7 @@ void PackageManager::installPackage(const QString &packageId)
         postUi([this, pkgId, pkgVersion] {
             if (PkgSlot *s = slotFor(pkgId)) {
                 s->busy = false;
+                s->error = false;
                 s->progress = 1.0;
                 s->status = pkgVersion.isEmpty() ? tr("安装完成，已就绪") : tr("安装完成（v%1），已就绪").arg(pkgVersion);
                 s->cancelFlag.reset();
@@ -704,10 +710,12 @@ void PackageManager::removePackage(const QString &packageId)
     }
     const QString target = slot->path;
     if (!QDir(target).removeRecursively()) {
+        slot->error = true;
         slot->status = tr("卸载失败：文件可能正被使用，请先断开远端会话再试");
         emit stateChanged();
         return;
     }
+    slot->error = false;
     slot->status = tr("已移除数据包");
     refreshStatus();
 }

@@ -8,10 +8,35 @@ QtObject {
     property int hostPort: 36880
     property string hostState: "ready"
     property bool signalingOnline: true
-    property string serverAddress: "relay.example:36881"
-    property string serverKey: "pfk_testkey1234567890"
+    property string serverAddress: "pf.example.com"
+    property string serverKey: ""
+    property bool serverLoggedIn: false
+    property string serverUsername: ""
+    property string serverRole: "user"
+    property bool serverAuthBusy: false
+    property string serverAuthError: ""
+    property string probedServerRegMode: ""
+    property string probedServerAddress: ""
+    property bool probedEmailVerify: false
+    property string serverProbeError: ""
+    property bool serverProbeBusy: false
+    property bool emailCodeSending: false
+    property int emailCodeCooldown: 0
+    property string emailCodeNotice: ""
+    property bool forceRelay: false
+    property int accountOnlineDeviceCount: 0
+    property int accountTotalDeviceCount: 0
+    property int loginCalls: 0
+    property int registerCalls: 0
+    property int logoutCalls: 0
+    property int deleteAccountCalls: 0
+    property string lastDeleteAccountPassword: ""
+    property int sendEmailCodeCalls: 0
+    property string lastEmailCodeTarget: ""
+    property string lastSubmittedEmailCode: ""
+    property string lastInvitedCode: ""
     property bool hasBuiltinServer: false
-    readonly property bool hasServerConfig: hasBuiltinServer || serverAddress.length > 0
+    readonly property bool hasServerConfig: serverLoggedIn || hasBuiltinServer || serverAddress.length > 0
     property int saveServerCalls: 0
     property string themeMode: "system"
     property bool hostEnabled: true
@@ -42,8 +67,18 @@ QtObject {
     property string serviceActionMessage: ""
     property bool agentSupported: true
     property bool agentBarEnabled: false
+    readonly property bool agentSuppressedByRemoteControl: hostState === "connected"
+    readonly property bool agentBarShouldShow: agentBarEnabled && !agentSuppressedByRemoteControl
     property bool agentInRemoteMode: false
     property string activeAgentTargetLabel: "本机"
+    property var localAgent: null
+    property bool remotePrivacySupported: false
+    property bool remotePrivacyEnabled: false
+    property bool remoteTransferActive: false
+    property int remoteTransferProgressPermille: 0
+    property int remoteTransferFilesDone: 0
+    property int remoteTransferFilesTotal: 0
+    property string remoteTransferStatusText: ""
     property rect localAgentOverlayRect: Qt.rect(0, 0, 1920, 1080)
     property string agentHotkeyLabel: "Ctrl+Alt+Space"
     property bool agentBarHasCustomPos: false
@@ -117,7 +152,129 @@ QtObject {
         recentDevices = next
         return changed
     }
-    function saveServerConfig(address, key) { saveServerCalls += 1; serverAddress = address.trim(); serverKey = key.trim() }
+    function saveServerConfig(address, key) {
+        saveServerCalls += 1
+        const trimmed = String(address || "").trim()
+        serverKey = String(key || "").trim()
+        if (!trimmed.length) {
+            if (serverLoggedIn)
+                logoutServerAccount()
+            serverAddress = ""
+            probedServerAddress = ""
+            serverProbeError = ""
+            return ""
+        }
+        const parsed = parseServerBundle(trimmed)
+        if (!parsed.ok) {
+            serverProbeError = "服务器地址格式无效"
+            return serverProbeError
+        }
+        if (serverLoggedIn && serverAddress !== parsed.normalizedAddress)
+            logoutServerAccount()
+        serverAddress = parsed.normalizedAddress
+        probedServerAddress = parsed.normalizedAddress
+        if (!probedServerRegMode.length)
+            probedServerRegMode = "invite_only"
+        serverProbeError = ""
+        return ""
+    }
+    function parseServerBundle(raw) {
+        let s = String(raw || "").trim()
+        const hashIdx = s.indexOf("#")
+        let addr = hashIdx >= 0 ? s.slice(0, hashIdx) : s
+        let inv = ""
+        if (hashIdx >= 0) {
+            const frag = s.slice(hashIdx + 1)
+            const parts = frag.split("&")
+            for (let i = 0; i < parts.length; ++i) {
+                const kv = parts[i].split("=")
+                if (kv[0] === "inv") inv = (kv[1] || "").toUpperCase()
+            }
+        }
+        let useTls = true
+        if (addr.indexOf("https://") === 0) {
+            addr = addr.slice(8)
+        } else if (addr.indexOf("http://") === 0) {
+            useTls = false
+        }
+        if (addr.endsWith("/"))
+            addr = addr.slice(0, -1)
+        return { ok: addr.length > 0, useTls: useTls, host: addr, port: useTls ? 443 : 36882, normalizedAddress: addr, inviteCode: inv, errorMessage: "" }
+    }
+    function sendServerEmailCode(addr, email, inv) {
+        sendEmailCodeCalls += 1
+        lastEmailCodeTarget = String(email || "").trim().toLowerCase()
+        emailCodeCooldown = 60
+        emailCodeNotice = "验证码已发送至邮箱，5 分钟内有效"
+    }
+    function loginServerAccount(addr, user, pass) {
+        loginCalls += 1
+        const parsed = parseServerBundle(addr)
+        serverAddress = parsed.normalizedAddress
+        serverUsername = user.trim().toLowerCase()
+        serverRole = (serverUsername === "admin") ? "admin" : "user"
+        serverAuthError = ""
+        emailCodeNotice = ""
+        serverLoggedIn = true
+        signalingOnline = true
+    }
+    function registerServerAccount(addr, user, pass, inv, code) {
+        registerCalls += 1
+        lastInvitedCode = String(inv || "").trim()
+        lastSubmittedEmailCode = String(code || "").trim()
+        loginServerAccount(addr, user, pass)
+    }
+    function logoutServerAccount() {
+        logoutCalls += 1
+        serverLoggedIn = false
+        serverUsername = ""
+        signalingOnline = false
+    }
+    function deleteServerAccount(currentPassword) {
+        deleteAccountCalls += 1
+        lastDeleteAccountPassword = String(currentPassword || "")
+        if (serverRole === "admin" || serverUsername === "admin") {
+            serverAuthError = "管理员账号不可自助注销"
+            return
+        }
+        if (lastDeleteAccountPassword === "wrong") {
+            serverAuthError = "当前密码错误"
+            return
+        }
+        serverAuthError = ""
+        serverLoggedIn = false
+        serverUsername = ""
+        signalingOnline = false
+    }
+    function clearServerAuthError() {
+        serverAuthError = ""
+        serverProbeError = ""
+    }
+    function probeServerPublicInfo(raw) {
+        const parsed = parseServerBundle(raw)
+        if (parsed.ok) {
+            serverProbeError = ""
+            probedServerAddress = parsed.normalizedAddress
+            if (!probedServerRegMode.length)
+                probedServerRegMode = "invite_only"
+        } else {
+            serverProbeError = "服务器地址格式无效"
+        }
+    }
+    function serverWebPortalUrl(raw) {
+        const eff = String(raw || "").trim().length ? String(raw).trim() : serverAddress
+        const parsed = parseServerBundle(eff)
+        if (!parsed.ok || !parsed.normalizedAddress.length)
+            return ""
+        if (parsed.normalizedAddress.indexOf("http://") === 0 || parsed.normalizedAddress.indexOf("https://") === 0)
+            return parsed.normalizedAddress + "/"
+        return "https://" + parsed.normalizedAddress + "/"
+    }
+    function openServerWebPortal(raw) {
+        const u = serverWebPortalUrl(raw)
+        if (u.length)
+            openedUrl = u
+    }
     function checkForUpdates() {
         updateError = false
         updateAvailable = false
@@ -184,4 +341,9 @@ QtObject {
     function setAgentBarCompactOrb(compact) { agentBarCompactOrb = Boolean(compact) }
     function screenBoundsForPoint(x, y) { return localAgentOverlayRect }
     function clampAgentBarPosition(px, py, w, h) { return Qt.point(px, py) }
+    function localPlaybookFilePath() { return "C:/Users/Test/AppData/Local/Playfast/agent_playbook.json" }
+    function openLocalPlaybookFile() { return true }
+    function setRemotePrivacyScreen(enabled) { remotePrivacyEnabled = Boolean(enabled) }
+    function toggleRemotePrivacyScreen() { remotePrivacyEnabled = !remotePrivacyEnabled }
+    function sendRemoteDroppedUrls(urls) {}
 }

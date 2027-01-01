@@ -21,11 +21,13 @@ constexpr size_t kMinDeviceIdDigits = 9;
 constexpr size_t kMaxDeviceIdDigits = 32;
 constexpr size_t kDefaultDeviceIdDigits = 9;
 constexpr size_t kAccessCodeLength = 8;
+constexpr size_t kOwnerSecretLength = 32; // "pfo_" + 28 Base62 chars
 constexpr size_t kCertFingerprintHexLen = 64;
 
 struct HostIdentity {
     std::string device_id;        // 9..32 位纯数字（保留前导零）
     std::string access_code;      // 8 位 ASCII 字母/数字
+    std::string owner_secret;     // 32 位持久同账号免配对密钥（"pfo_" + 28 Base62，旋转 access_code 时保持不变）
     std::string cert_pem;         // 自签 ECDSA P-256 证书 PEM
     std::string key_pem;          // PKCS#8 私钥 PEM
     std::string cert_fingerprint; // 64 位小写十六进制 SHA-256 指纹
@@ -34,6 +36,8 @@ struct HostIdentity {
 // 格式校验。
 bool is_valid_device_id(std::string_view id);
 bool is_valid_access_code(std::string_view code);
+bool is_valid_owner_secret(std::string_view secret);
+bool is_valid_pairing_or_owner_secret(std::string_view code);
 bool is_valid_cert_fingerprint(std::string_view fingerprint);
 std::string normalize_fingerprint(std::string_view fingerprint);
 
@@ -49,6 +53,7 @@ std::string derive_machine_device_id(size_t digits = kDefaultDeviceIdDigits);
 
 // 用 OpenSSL CSPRNG 生成 8 位易读随机校验码（小写字母 + 数字，跳过易混淆字符 0/1/i/l/o）。
 std::string generate_random_access_code();
+std::string generate_random_owner_secret();
 
 // 纯内存生成临时身份（含 ECDSA P-256 证书、随机 8 位校验码、派生/随机 9 位 ID），不写磁盘。
 bool generate_ephemeral_identity(HostIdentity &out, std::string &error);
@@ -60,5 +65,9 @@ bool load_or_create_host_identity(const std::string &dir, HostIdentity &out, std
 // 修改并持久化保存 device_id 和/或 access_code（传 nullptr 表示保持原值不变）。
 bool update_host_identity(const std::string &dir, const std::string *new_device_id,
                           const std::string *new_access_code, HostIdentity &out, std::string &error);
+
+// 生成设备绑定至账号时的 ECDSA P-256 持有证明签名（防止他人抢绑已知 device_id）。
+bool build_host_enrollment_proof(const HostIdentity &id, std::string_view canonical_username, uint64_t timestamp_ms,
+                                 std::string &out_pubkey_hex, std::string &out_sig_hex, std::string &error);
 
 } // namespace pf::net

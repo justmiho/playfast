@@ -9,6 +9,7 @@
 #include "aaudio_player.h"
 
 #include "android/mediacodec_decoder.h"
+#include "net/server_account_client.h"
 #include "playfast/agent.h"
 #include "playfast/builtin_server.h"
 #include "playfast/core.h"
@@ -65,6 +66,31 @@ void secure_wipe(std::string &s)
         }
         s.clear();
     }
+}
+
+std::string bytes_to_utf8(JNIEnv *env, jbyteArray arr)
+{
+    if (env == nullptr || arr == nullptr) {
+        return {};
+    }
+    const jsize len = env->GetArrayLength(arr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(len), '\0');
+    env->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte *>(out.data()));
+    return out;
+}
+
+jbyteArray utf8_to_bytes_wiped(JNIEnv *env, std::string &s)
+{
+    const jsize len = static_cast<jsize>(s.size());
+    jbyteArray out = env->NewByteArray(len);
+    if (out != nullptr && len > 0) {
+        env->SetByteArrayRegion(out, 0, len, reinterpret_cast<const jbyte *>(s.data()));
+    }
+    secure_wipe(s);
+    return out;
 }
 
 struct SessionHandle {
@@ -262,23 +288,22 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeCreateSession(
         cfg.view_height = static_cast<uint32_t>(view_height);
     }
 
-    // 服务器模式：优先使用用户自定义服务器；未配置时透明使用编译期内置服务器（密钥绝不回传给 UI）。
+    // 服务器模式：使用已登录服务器账号颁发的控制端信令凭据（pfc_...）与 UDP 信令地址。
     std::string effective_addr;
     std::string effective_key;
     if (use_server_mode) {
         cfg.device_id = host.c_str();
-        if (!srv_addr.empty() && !srv_key.empty()) {
-            effective_addr = srv_addr;
+        effective_addr = !srv_addr.empty()
+            ? srv_addr
+            : (pf::has_builtin_server() ? std::string(pf::builtin_server_address()) : std::string{});
+        if (!effective_addr.empty() && !srv_key.empty()) {
             effective_key = srv_key;
-        } else if (pf::has_builtin_server()) {
-            effective_addr = std::string(pf::builtin_server_address());
-            effective_key = std::string(pf::builtin_server_key());
         } else {
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
-                                "nativeCreateSession failed: server mode requested but server address/key missing and no builtin server");
+                                "nativeCreateSession failed: server mode requested without active logged-in server signal token");
             secure_wipe(code);
             secure_wipe(srv_key);
-            write_err(PF_ERR_INVALID_ARGUMENT);
+            write_err(PF_ERR_AUTH);
             return 0;
         }
         cfg.server_address = effective_addr.c_str();
@@ -376,6 +401,17 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeSetDisplayMode(
     }
     return static_cast<jint>(pf_session_set_display_mode(
         h->session, static_cast<uint32_t>(width), static_cast<uint32_t>(height), static_cast<uint32_t>(refresh_hz)));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeSetPrivacyScreen(
+    JNIEnv *, jclass, jlong handle_ptr, jboolean enabled)
+{
+    auto *h = from_handle(handle_ptr);
+    if (h == nullptr || h->session == nullptr) {
+        return PF_ERR_INVALID_ARGUMENT;
+    }
+    return static_cast<jint>(pf_session_set_privacy_screen(h->session, enabled == JNI_TRUE ? 1u : 0u));
 }
 
 JNIEXPORT jint JNICALL
@@ -693,12 +729,12 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeGetStats(
     JNIEnv *env, jclass, jlong handle_ptr, jlongArray out_nums)
 {
     auto *h = from_handle(handle_ptr);
-    if (h == nullptr || h->session == nullptr || out_nums == nullptr || env->GetArrayLength(out_nums) < 23) {
+    if (h == nullptr || h->session == nullptr || out_nums == nullptr || env->GetArrayLength(out_nums) < 25) {
         return nullptr;
     }
     pf_session_stats st{};
     pf_session_get_stats(h->session, &st);
-    const jlong nums[23] = {
+    const jlong nums[25] = {
         static_cast<jlong>(st.connected),
         static_cast<jlong>(st.rtt_us),
         static_cast<jlong>(st.loss_permille),
@@ -722,8 +758,10 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeGetStats(
         static_cast<jlong>(st.remote_can_unlock),
         static_cast<jlong>(st.unlock_result_serial),
         static_cast<jlong>(st.unlock_result_status),
+        static_cast<jlong>(st.privacy_screen_supported),
+        static_cast<jlong>(st.privacy_screen_enabled),
     };
-    env->SetLongArrayRegion(out_nums, 0, 23, nums);
+    env->SetLongArrayRegion(out_nums, 0, 25, nums);
 
     std::string err_text;
     {
@@ -850,6 +888,175 @@ Java_com_playfast_android_nativebridge_PlayfastNative_nativeSetAgentMicActive(
     }
     h->mic_in.stop();
     return JNI_TRUE;
+}
+
+// ===========================================================================
+// Server Account Authentication, Email Code, Session Verification & Live Device Polling
+// ===========================================================================
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeServerAccountAuthenticate(
+    JNIEnv *env, jclass,
+    jbyteArray raw_server_input,
+    jboolean is_register,
+    jbyteArray username_or_email,
+    jbyteArray password,
+    jbyteArray invite_code,
+    jbyteArray email_code)
+{
+    std::string srv = bytes_to_utf8(env, raw_server_input);
+    const std::string user = bytes_to_utf8(env, username_or_email);
+    std::string pwd = bytes_to_utf8(env, password);
+    std::string inv = bytes_to_utf8(env, invite_code);
+    std::string code = bytes_to_utf8(env, email_code);
+
+    pf::net::ServerAccountAuthResult res = pf::net::server_account_authenticate(
+        srv, is_register == JNI_TRUE, user, pwd, inv, code);
+
+    secure_wipe(srv);
+    secure_wipe(pwd);
+    secure_wipe(inv);
+    secure_wipe(code);
+
+    std::string json = pf::net::server_account_auth_result_to_json(res);
+    secure_wipe(res.session_token);
+    secure_wipe(res.signal_token);
+    secure_wipe(res.account_e2ee_key_hex);
+    return utf8_to_bytes_wiped(env, json);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeServerAccountSendEmailCode(
+    JNIEnv *env, jclass,
+    jbyteArray raw_server_input,
+    jbyteArray email,
+    jbyteArray invite_code)
+{
+    std::string srv = bytes_to_utf8(env, raw_server_input);
+    std::string mail = bytes_to_utf8(env, email);
+    std::string inv = bytes_to_utf8(env, invite_code);
+
+    const pf::net::ServerSendCodeResult res = pf::net::server_account_send_email_code(srv, mail, inv);
+
+    secure_wipe(srv);
+    secure_wipe(mail);
+    secure_wipe(inv);
+
+    std::string json = pf::net::server_send_code_result_to_json(res);
+    return utf8_to_bytes_wiped(env, json);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeServerAccountVerifySession(
+    JNIEnv *env, jclass,
+    jbyteArray server_address,
+    jbyteArray session_token,
+    jbyteArray saved_e2ee_key_hex)
+{
+    const std::string addr = bytes_to_utf8(env, server_address);
+    std::string sess = bytes_to_utf8(env, session_token);
+    std::string e2ee = bytes_to_utf8(env, saved_e2ee_key_hex);
+
+    pf::net::ServerAccountAuthResult res = pf::net::server_account_verify_session(addr, sess, e2ee);
+
+    secure_wipe(sess);
+    secure_wipe(e2ee);
+
+    std::string json = pf::net::server_account_auth_result_to_json(res);
+    secure_wipe(res.session_token);
+    secure_wipe(res.signal_token);
+    secure_wipe(res.account_e2ee_key_hex);
+    return utf8_to_bytes_wiped(env, json);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeServerAccountPollDevices(
+    JNIEnv *env, jclass,
+    jbyteArray server_address,
+    jbyteArray session_token,
+    jbyteArray account_e2ee_key_hex,
+    jlong since_revision,
+    jint wait_ms)
+{
+    const std::string addr = bytes_to_utf8(env, server_address);
+    std::string sess = bytes_to_utf8(env, session_token);
+    std::string e2ee = bytes_to_utf8(env, account_e2ee_key_hex);
+    const uint64_t rev = since_revision >= 0 ? static_cast<uint64_t>(since_revision) : 0ull;
+    const uint32_t wms = wait_ms > 0 ? static_cast<uint32_t>(wait_ms) : 0u;
+
+    pf::net::ServerAccountDevicesPollResult res =
+        pf::net::server_account_poll_devices(addr, sess, e2ee, rev, wms);
+
+    secure_wipe(sess);
+    secure_wipe(e2ee);
+
+    std::string json = pf::net::server_account_poll_result_to_json(res);
+    for (auto &d : res.devices) {
+        secure_wipe(d.unsealed_owner_secret);
+    }
+    return utf8_to_bytes_wiped(env, json);
+}
+
+JNIEXPORT void JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeServerAccountLogout(
+    JNIEnv *env, jclass,
+    jbyteArray server_address,
+    jbyteArray session_token)
+{
+    const std::string addr = bytes_to_utf8(env, server_address);
+    std::string sess = bytes_to_utf8(env, session_token);
+    pf::net::server_account_logout(addr, sess, {});
+    secure_wipe(sess);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeServerAccountDeleteSelf(
+    JNIEnv *env, jclass,
+    jbyteArray server_address,
+    jbyteArray session_token,
+    jbyteArray username,
+    jbyteArray current_password)
+{
+    const std::string addr = bytes_to_utf8(env, server_address);
+    std::string sess = bytes_to_utf8(env, session_token);
+    const std::string user = bytes_to_utf8(env, username);
+    std::string pwd = bytes_to_utf8(env, current_password);
+
+    const pf::net::ServerBasicActionResult res =
+        pf::net::server_account_delete_self(addr, sess, user, pwd);
+
+    secure_wipe(sess);
+    secure_wipe(pwd);
+
+    std::string json = pf::net::server_basic_action_result_to_json(res);
+    return utf8_to_bytes_wiped(env, json);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeServerAccountUnbindDevice(
+    JNIEnv *env, jclass,
+    jbyteArray server_address,
+    jbyteArray session_token,
+    jbyteArray device_id)
+{
+    const std::string addr = bytes_to_utf8(env, server_address);
+    std::string sess = bytes_to_utf8(env, session_token);
+    const std::string id = bytes_to_utf8(env, device_id);
+    const bool ok = pf::net::server_account_unbind_device(addr, sess, id);
+    secure_wipe(sess);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_playfast_android_nativebridge_PlayfastNative_nativeServerAccountProbePublicInfo(
+    JNIEnv *env, jclass,
+    jbyteArray raw_server_input)
+{
+    std::string srv = bytes_to_utf8(env, raw_server_input);
+    const auto res = pf::net::server_account_probe_public_info(srv);
+    secure_wipe(srv);
+    std::string json = pf::net::server_public_info_result_to_json(res);
+    return utf8_to_bytes_wiped(env, json);
 }
 
 } // extern "C"

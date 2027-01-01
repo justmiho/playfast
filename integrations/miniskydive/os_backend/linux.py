@@ -164,14 +164,102 @@ class LinuxHostOSBackend(HostOSBackend):
         click_hover_ms: int = 26,
         click_hold_ms: int = 39,
     ) -> Any:
+        import asyncio
+        import threading
         from skydive_agent.actions.executor import make_platform_executor
+        from skydive_agent.types import ActionCommand, ActionResult
 
-        return make_platform_executor(
+        inner = make_platform_executor(
             target="linux",
             dry_run=False,
             coord_space="pixel",
             display_target=display_target,
         )
+
+        class _PlayfastLinuxExecutorProxy:
+            """Tracks held mouse buttons and adapts `long_press` on Linux executors."""
+
+            def __init__(self, target_ex: Any) -> None:
+                self._inner = target_ex
+                self._held_lock = threading.Lock()
+                self._held_buttons: list[str] = []
+
+            def held_buttons_snapshot(self) -> tuple[str, ...]:
+                with self._held_lock:
+                    return tuple(self._held_buttons)
+
+            def release_all_held_buttons(self) -> int:
+                with self._held_lock:
+                    to_release = list(reversed(self._held_buttons))
+                    self._held_buttons.clear()
+                released = 0
+                for btn in to_release:
+                    try:
+                        cmd = ActionCommand(verb="mouse_up", args={"button": btn}, raw=f"mouse_up {btn}")
+                        res = self._inner.execute(cmd, None)
+                        if asyncio.iscoroutine(res):
+                            try:
+                                asyncio.get_running_loop().create_task(res)
+                            except RuntimeError:
+                                asyncio.run(res)
+                        released += 1
+                    except Exception:
+                        pass
+                return released
+
+            async def execute(self, cmd: Any, frame: Any = None) -> Any:
+                verb = str(getattr(cmd, "verb", "") or "").lower()
+                btn = str((getattr(cmd, "args", None) or {}).get("button", "left") or "left").lower()
+                if verb == "long_press":
+                    args = dict(getattr(cmd, "args", None) or {})
+                    hold_ms = max(40.0, min(10000.0, float(args.get("ms", 550.0) or 550.0)))
+                    down_args = {k: v for k, v in args.items() if k in ("x", "y", "button")}
+                    up_args = {"button": btn}
+                    down_res = await self._inner.execute(
+                        ActionCommand(verb="mouse_down", args=down_args, raw=getattr(cmd, "raw", "long_press")),
+                        frame,
+                    )
+                    if not getattr(down_res, "ok", False):
+                        return down_res
+                    with self._held_lock:
+                        if btn not in self._held_buttons:
+                            self._held_buttons.append(btn)
+                    try:
+                        await asyncio.sleep(hold_ms / 1000.0)
+                    finally:
+                        with self._held_lock:
+                            if btn in self._held_buttons:
+                                self._held_buttons.remove(btn)
+                        await self._inner.execute(
+                            ActionCommand(verb="mouse_up", args=up_args, raw=f"mouse_up {btn}"),
+                            frame,
+                        )
+                    return ActionResult(
+                        command=cmd,
+                        ok=True,
+                        error="",
+                        elapsed_ms=float(getattr(down_res, "elapsed_ms", 0.0) or 0.0) + hold_ms,
+                        simulated=bool(getattr(down_res, "simulated", False)),
+                    )
+
+                res = await self._inner.execute(cmd, frame)
+                if verb == "mouse_down" and getattr(res, "ok", False):
+                    with self._held_lock:
+                        if btn not in self._held_buttons:
+                            self._held_buttons.append(btn)
+                elif verb == "mouse_up":
+                    with self._held_lock:
+                        if "button" in (getattr(cmd, "args", None) or {}):
+                            if btn in self._held_buttons:
+                                self._held_buttons.remove(btn)
+                        else:
+                            self._held_buttons.clear()
+                return res
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        return _PlayfastLinuxExecutorProxy(inner)
 
     def launch_detached(self, target: str) -> bool:
         cleaned = (target or "").strip()

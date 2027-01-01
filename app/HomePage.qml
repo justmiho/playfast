@@ -1,1705 +1,2485 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 
 FocusScope {
-    id: page
+    id: root
+    objectName: "homePage"
+
     required property var backend
     required property bool darkMode
-    required property color accent
+    property color accent: "#3B8CFF"
+    property bool showWallpaper: true
+    property Item externalBackdrop: null
+    property real topBarOffset: 0
 
-    readonly property color panel: darkMode ? "#19191c" : "#ffffff"
-    readonly property color inset: darkMode ? "#202024" : "#f6f7fa"
-    readonly property color well: darkMode ? "#131315" : "#f1f3f7"
-    readonly property color line: darkMode ? "#303036" : "#dce0e6"
-    readonly property color ink: darkMode ? "#f2f3f6" : "#20252d"
-    readonly property color muted: darkMode ? "#a7a9b4" : "#5d6572"
-    readonly property color localFocusColor: darkMode ? "#79aaff" : "#3168bb"
-    readonly property color localButtonHover: darkMode ? "#2a2a30" : "#e7ebf1"
-    readonly property color accentInk: contrastingInk(accent)
-    readonly property color success: darkMode ? "#67da96" : "#167642"
-    readonly property color caution: darkMode ? "#f5c542" : "#9a6700"
-    readonly property color cautionFill: darkMode ? "#f5c542" : "#eab308"
-    readonly property color warning: darkMode ? "#ffab9b" : "#ac392d"
-    readonly property color popupBg: darkMode ? "#1b1b20" : "#ffffff"
-    readonly property color popupBorder: darkMode ? "#32323b" : "#d5dae3"
-    readonly property color dangerInk: darkMode ? "#ff7b72" : "#c6372c"
-    readonly property color dangerFill: darkMode ? "#cf3d32" : "#c9372c"
-    readonly property color dangerHover: darkMode ? "#dc4b40" : "#d84439"
-    readonly property color dangerDown: darkMode ? "#b53228" : "#b02d23"
-    readonly property var history: backend.recentDevices
-    readonly property bool ready: backend.hostState === "ready" || backend.hostState === "connected"
-    readonly property bool hostActive: backend.hostState === "starting" || ready
-    readonly property bool relayOnline: Boolean(backend.signalingOnline)
-    readonly property string configuredServer: backend.serverAddress ? backend.serverAddress : ""
-    readonly property bool hasConfiguredServer: backend
-        ? (backend.hasServerConfig !== undefined ? Boolean(backend.hasServerConfig) : configuredServer.length > 0)
-        : false
-    property int relayTimeoutMs: 5000
-    property bool relayTimedOut: false
-    readonly property bool relayConnecting: hostActive && !relayOnline && !relayTimedOut
-    readonly property bool relayUnavailable: hostActive && !relayOnline && relayTimedOut
-    onConfiguredServerChanged: relayTimedOut = false
-    onHasConfiguredServerChanged: relayTimedOut = false
-    readonly property string localDirectAddress: {
-        const addr = backend.primaryAddress ? backend.primaryAddress : ""
-        if (!addr.length)
-            return ""
-        const port = backend.hostPort || 36880
-        return port === 36880 ? addr : (addr + ":" + port)
+    signal requestServerAuth(string mode)
+    signal requestNetworkSettings()
+    signal requestServiceSettings()
+
+    Theme {
+        id: theme
+        dark: root.darkMode
     }
+
+    readonly property Item activeBackdrop: externalBackdrop ? externalBackdrop : localWallpaper
+
+    // Selection state: "new" | "me" | ("dev:" + deviceId)
+    property string selectedKey: ""
+    property bool userChoseView: false
+    property string connectMode: "code" // "code" | "ip"
+    property bool pairingRevealed: false
     property bool editingPairing: false
-    property bool pairingVisible: false
-    property bool remotePairingVisible: false
-    property bool directIpMode: false
-    property string pendingDevice: ""
-    property string contextDeviceId: ""
-    property string contextDeviceName: ""
-    property string contextDevicePlatform: ""
-    property string pendingDeleteDeviceId: ""
-    property string pendingDeleteHostName: ""
-    property string pendingDeletePlatform: ""
-    property string unlockEditDeviceId: ""
-    property string unlockEditHostName: ""
-    property bool unlockEditHasSecret: false
-    property string unlockEditKind: "password"
-    property bool unlockEditAutoUnlock: true
-    property bool unlockEditShowSecret: false
-    property string unlockEditFeedback: ""
+    property string identityNoteText: ""
+    property bool identityNoteWarn: false
+    property string formErrorText: ""
+    property bool formErrorBadId: false
+    property bool formErrorBadPair: false
+    property bool sidebarCodeCopied: false
+    property bool hostCodeCopied: false
 
-    onVisibleChanged: {
-        if (!visible)
-            closeDevicePopups()
-    }
-    onHistoryChanged: {
-        if (deviceContextMenu.visible && !hasHistoryDevice(contextDeviceId))
-            deviceContextMenu.close()
-        if (deleteConfirmDialog.visible && !hasHistoryDevice(pendingDeleteDeviceId))
-            deleteConfirmDialog.close()
-        if (unlockConfigDialog.visible && !hasHistoryDevice(unlockEditDeviceId))
-            unlockConfigDialog.close()
-    }
+    // Context / Dialog target state
+    property var contextDevice: null
+    property var unlockDevice: null
+    property string unlockKind: "password"
+    property bool unlockAuto: true
+    property string unlockError: ""
+    property var deleteTargetDevice: null
 
-    onRelayOnlineChanged: {
-        if (relayOnline)
-            relayTimedOut = false
-    }
-    onHostActiveChanged: {
-        if (!hostActive)
-            relayTimedOut = false
-    }
-    onDirectIpModeChanged: {
-        if (directIpMode && typeof backend.refreshLocalAddresses === "function")
-            backend.refreshLocalAddresses()
-    }
+    readonly property bool hasServerConfig: Boolean(backend && backend.hasServerConfig)
+    readonly property bool serverLoggedIn: Boolean(backend && backend.serverLoggedIn)
+    readonly property bool signalingOnline: Boolean(backend && backend.signalingOnline)
+    readonly property bool relayUnavailable: Boolean(backend && backend.relayUnavailable)
+    readonly property string relayStatus: backend && backend.relayStatus ? String(backend.relayStatus) : "unconfigured"
+    readonly property bool hostEnabled: backend && backend.hostEnabled !== undefined ? Boolean(backend.hostEnabled) : true
+    readonly property string hostState: backend && backend.hostState ? String(backend.hostState) : "ready"
+    readonly property bool hasActiveSession: Boolean(backend && backend.hasActiveSession)
+    readonly property bool remoteConnected: Boolean(backend && backend.remoteSessionConnected)
+    readonly property bool sessionStarting: hasActiveSession && !remoteConnected
+    readonly property string connectingTargetId: (hasActiveSession && backend && backend.remoteSessionDeviceId)
+        ? cleanDigits(String(backend.remoteSessionDeviceId))
+        : ""
 
-    function contrastingInk(fill: color): color {
-        const linear = value => value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4)
-        const luminance = 0.2126 * linear(fill.r) + 0.7152 * linear(fill.g) + 0.0722 * linear(fill.b)
-        return luminance > 0.179 ? "black" : "white"
-    }
+    readonly property var allDevices: (backend && backend.recentDevices) ? backend.recentDevices : []
+    readonly property string searchQuery: (backend && backend.deviceSearchQuery !== undefined)
+        ? String(backend.deviceSearchQuery)
+        : ""
 
-    function secondaryTint(button) {
-        return Qt.alpha(accent, !button.enabled ? 0 : button.down ? 0.30 : button.hovered ? 0.20 : 0)
-    }
-
-    function grouped(value) { return value.replace(/(\d{3})(?=\d)/g, "$1 ") }
-
-    function normalizedControlCode(value) { return value.replace(/\s+/g, "") }
-
-    function validControlCode(value) {
-        const digits = normalizedControlCode(value)
-        return /^[0-9]{9,32}$/.test(digits) && !/^0+$/.test(digits)
-    }
-
-    function formatTarget(value) { return /^[0-9]+$/.test(value) ? grouped(value) : value }
-
-    function validDirectIp(value) {
-        const trimmed = value.trim()
-        const parts = trimmed.split(":")
-        if (parts.length > 2)
-            return false
-        if (!/^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(parts[0])
-                || parts[0] === "0.0.0.0")
-            return false
-        if (parts.length === 2) {
-            if (!/^[1-9]\d{0,4}$/.test(parts[1]))
-                return false
-            const port = Number(parts[1])
-            if (port < 1 || port > 65535)
-                return false
+    readonly property var accountDevices: {
+        if (backend && backend.filteredAccountDevices !== undefined)
+            return backend.filteredAccountDevices
+        const out = []
+        for (let i = 0; i < allDevices.length; ++i) {
+            const d = allDevices[i]
+            if (d && d.sameAccount && matchesSearch(d, searchQuery))
+                out.push(d)
         }
-        return true
+        return out
     }
 
-    function setDirectIpMode(enabled) {
-        if (relayUnavailable && !enabled)
+    readonly property var historyDevices: {
+        if (backend && backend.filteredRecentDevices !== undefined)
+            return backend.filteredRecentDevices
+        const out = []
+        for (let i = 0; i < allDevices.length; ++i) {
+            const d = allDevices[i]
+            if (d && !d.sameAccount && matchesSearch(d, searchQuery))
+                out.push(d)
+        }
+        return out
+    }
+
+    readonly property var selectedDevice: {
+        if (!selectedKey.startsWith("dev:"))
+            return null
+        const targetId = selectedKey.slice(4)
+        for (let i = 0; i < allDevices.length; ++i) {
+            if (String(allDevices[i].deviceId) === targetId)
+                return allDevices[i]
+        }
+        return null
+    }
+
+    readonly property string pairExpiredId: (backend && backend.pairExpiredDeviceId)
+        ? String(backend.pairExpiredDeviceId)
+        : ""
+    readonly property var pairExpiredDevice: {
+        if (!pairExpiredId.length)
+            return null
+        for (let i = 0; i < allDevices.length; ++i) {
+            if (String(allDevices[i].deviceId) === pairExpiredId)
+                return allDevices[i]
+        }
+        return { deviceId: pairExpiredId, hostName: groupDigits(pairExpiredId), platform: "windows", sameAccount: false }
+    }
+
+    readonly property bool effectiveIpMode: relayUnavailable || connectMode === "ip"
+
+    readonly property string localDirectAddress: {
+        if (!backend || !backend.primaryAddress)
+            return "127.0.0.1"
+        const ip = String(backend.primaryAddress)
+        if (!ip.length)
+            return "127.0.0.1"
+        const port = backend.hostPort !== undefined ? Number(backend.hostPort) : 36880
+        return (port > 0 && port !== 36880) ? (ip + ":" + port) : ip
+    }
+
+    readonly property string formattedLocalCode: groupDigits(backend && backend.localDeviceId ? String(backend.localDeviceId) : "")
+    readonly property string formattedLocalPair: formatPairCode(backend && backend.localAccessCode ? String(backend.localAccessCode) : "")
+
+    // Host status tuple: { dot: "ok"|"warn"|"acc"|"neutral", spinner: bool, text: string, tone: color }
+    readonly property var localHostStatus: {
+        if (!hostEnabled)
+            return { dot: "neutral", spinner: false, pulse: false, text: qsTr("已暂停被控"), color: theme.muted }
+        if (hostState === "connected")
+            return { dot: "acc", spinner: false, pulse: true, text: qsTr("正在被控"), color: theme.accent }
+        if (relayUnavailable)
+            return { dot: "warn", spinner: false, pulse: false, text: qsTr("中转不可用"), color: theme.warn }
+        if (hasServerConfig && !signalingOnline)
+            return { dot: "neutral", spinner: true, pulse: false, text: qsTr("正在连接服务器…"), color: theme.muted }
+        return { dot: "ok", spinner: false, pulse: false, text: qsTr("可被远程控制"), color: theme.ok }
+    }
+
+    function cleanDigits(s) {
+        return String(s || "").replace(/\D+/g, "")
+    }
+
+    function cleanAlphaNum(s) {
+        return String(s || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase()
+    }
+
+    function groupDigits(raw) {
+        const digits = cleanDigits(raw).slice(0, 9)
+        if (digits.length <= 3)
+            return digits
+        if (digits.length <= 6)
+            return digits.slice(0, 3) + " " + digits.slice(3)
+        return digits.slice(0, 3) + " " + digits.slice(3, 6) + " " + digits.slice(6)
+    }
+
+    function formatPairCode(raw) {
+        const code = cleanAlphaNum(raw).slice(0, 8)
+        if (code.length <= 4)
+            return code
+        return code.slice(0, 4) + " " + code.slice(4)
+    }
+
+    function platformGlyph(plat) {
+        const p = String(plat || "").trim().toLowerCase()
+        if (p === "macos" || p === "mac" || p === "osx" || p === "darwin" || p === "apple")
+            return "apple"
+        if (p === "android")
+            return "android"
+        if (p === "ios" || p === "ipados" || p === "iphoneos")
+            return "ios"
+        return "win"
+    }
+
+    function matchesSearch(dev, q) {
+        const query = String(q || "").trim()
+        if (!query.length)
+            return true
+        if (backend && typeof backend.deviceMatchesQuery === "function")
+            return backend.deviceMatchesQuery(String(dev.deviceId || ""), String(dev.hostName || ""), query)
+        const low = query.toLowerCase()
+        const digits = cleanDigits(query)
+        return String(dev.hostName || "").toLowerCase().indexOf(low) >= 0
+            || (digits.length > 0 && String(dev.deviceId || "").indexOf(digits) >= 0)
+    }
+
+    function deviceDisplayName(dev) {
+        if (!dev)
+            return ""
+        const name = String(dev.hostName || "").trim()
+        return name.length > 0 ? name : groupDigits(dev.deviceId)
+    }
+
+    function formatLastUsed(tsValue) {
+        if (!tsValue)
+            return ""
+        const num = Number(tsValue)
+        const dt = !isNaN(num) && num > 0
+            ? new Date(num < 1e12 ? num * 1000 : num)
+            : new Date(String(tsValue))
+        if (isNaN(dt.getTime()))
+            return String(tsValue)
+        const pad = n => (n < 10 ? "0" + n : String(n))
+        return pad(dt.getMonth() + 1) + "-" + pad(dt.getDate()) + " " + pad(dt.getHours()) + ":" + pad(dt.getMinutes())
+    }
+
+    function syncDefaultSelection() {
+        if (selectedKey.startsWith("dev:")) {
+            if (selectedDevice !== null)
+                return
+        }
+        if (userChoseView && (selectedKey === "new" || selectedKey === "me"))
             return
-        if (directIpMode === enabled)
+        if (allDevices.length > 0) {
+            for (let i = 0; i < allDevices.length; ++i) {
+                if (allDevices[i].sameAccount) {
+                    selectedKey = "dev:" + String(allDevices[i].deviceId)
+                    return
+                }
+            }
+            selectedKey = "dev:" + String(allDevices[0].deviceId)
+        } else {
+            selectedKey = "new"
+        }
+    }
+
+    function selectView(key) {
+        userChoseView = true
+        if (editingPairing && key !== "me")
+            cancelInlinePairEdit(false)
+        selectedKey = key
+        mainPaneAnim.restart()
+    }
+
+    function connectToDeviceItem(dev) {
+        if (!dev || !backend)
             return
-        directIpMode = enabled
-        if (!pendingDevice.length)
-            connectionNote.text = ""
-        if (enabled)
-            remoteIp.forceActiveFocus()
-        else
-            remoteId.forceActiveFocus()
+        if (dev.sameAccount && (!dev.online || relayUnavailable))
+            return
+        if (typeof backend.clearLastSessionError === "function")
+            backend.clearLastSessionError()
+        if (typeof backend.clearLastDisconnect === "function")
+            backend.clearLastDisconnect()
+        backend.reconnectDevice(String(dev.deviceId))
     }
 
-    function localMessage(message, tone) {
-        notice.text = message
-        notice.color = tone
-        clearNotice.restart()
+    function openUnlockDialogFor(dev) {
+        if (!dev)
+            return
+        unlockDevice = dev
+        unlockKind = dev.unlockKind && String(dev.unlockKind).length > 0 ? String(dev.unlockKind) : "password"
+        unlockAuto = dev.autoUnlock !== undefined ? Boolean(dev.autoUnlock) : true
+        unlockSecretInput.text = ""
+        unlockSecretInput.passwordRevealed = false
+        unlockError = ""
+        unlockConfigDialog.open = true
+        Qt.callLater(() => unlockSecretInput.forceInputFocus())
     }
 
-    function beginEdit() {
-        clearNotice.stop()
-        notice.text = ""
-        editor.text = backend.localAccessCode.toUpperCase()
+    function openDeleteDialogFor(dev) {
+        if (!dev)
+            return
+        deleteTargetDevice = dev
+        deleteDeviceDialog.open = true
+    }
+
+    function openDeviceContextAt(dev, globalItem, lx, ly) {
+        if (!dev)
+            return
+        contextDevice = dev
+        const pt = globalItem ? globalItem.mapToItem(root, lx, ly) : Qt.point(320, 240)
+        deviceContextMenu.popupAt(pt.x, pt.y)
+    }
+
+    function showIdentityNote(msg, isWarn) {
+        identityNoteText = msg
+        identityNoteWarn = Boolean(isWarn)
+        identityNoteTimer.restart()
+    }
+
+    function startInlinePairEdit() {
         editingPairing = true
-        editor.forceActiveFocus()
-        editor.selectAll()
+        pairEditInput.text = cleanAlphaNum(backend && backend.localAccessCode ? backend.localAccessCode : "")
+        Qt.callLater(() => {
+            pairEditInput.forceActiveFocus()
+            pairEditInput.selectAll()
+        })
     }
 
-    function finishEdit(commit) {
+    function commitInlinePairEdit() {
         if (!editingPairing)
             return
-        const draft = editor.text.toUpperCase()
+        const cleaned = cleanAlphaNum(pairEditInput.text)
         editingPairing = false
-        if (!commit || draft === backend.localAccessCode.toUpperCase())
+        if (!cleaned.length || cleaned === cleanAlphaNum(backend ? backend.localAccessCode : ""))
             return
-        if (!/^[A-Z0-9]{8}$/.test(draft)) {
-            localMessage(qsTr("不足八位，已保留原配对码"), muted)
-        } else if (backend.updatePairingCode(draft)) {
-            localMessage(qsTr("配对码已更新"), success)
-        }
-    }
-
-    function requestConnection(savedId) {
-        if (pendingDevice.length || (savedId && relayUnavailable) || (!savedId && !connectButton.enabled))
+        if (cleaned.length !== 8) {
+            showIdentityNote(qsTr("不足八位，已保留原配对码"), true)
             return
-        if (savedId) {
-            directIpMode = false
-            remoteId.text = savedId
-            remoteCode.clear()
         }
-        const target = savedId || (directIpMode ? remoteIp.text.trim() : remoteId.rawCode)
-        pendingDevice = target
-        connectionNote.text = ""
-        if (savedId)
-            backend.reconnectDevice(savedId)
+        if (backend && backend.updatePairingCode(cleaned))
+            showIdentityNote(qsTr("配对码已更新"), false)
         else
-            backend.connectTo(target, remoteCode.text.toUpperCase())
+            showIdentityNote(qsTr("配对码格式无效"), true)
     }
 
-    function hasHistoryDevice(deviceId) {
-        if (!deviceId || !history || !history.length)
-            return false
-        for (let i = 0; i < history.length; ++i) {
-            if (history[i].deviceId === deviceId)
-                return true
+    function cancelInlinePairEdit(notify) {
+        if (!editingPairing)
+            return
+        editingPairing = false
+        if (notify)
+            showIdentityNote(qsTr("已保留原配对码"), false)
+    }
+
+    function submitNewConnection() {
+        if (!backend || sessionStarting)
+            return
+        formErrorText = ""
+        formErrorBadId = false
+        formErrorBadPair = false
+
+        const rawTarget = targetField.text.trim()
+        const rawPair = cleanAlphaNum(pairField.text)
+
+        if (effectiveIpMode) {
+            if (!rawTarget.length) {
+                formErrorBadId = true
+                formErrorText = qsTr("请输入伙伴的 IP 地址")
+                targetField.forceInputFocus()
+                return
+            }
+            if (rawPair.length !== 8) {
+                formErrorBadPair = true
+                formErrorText = qsTr("请输入 8 位配对码")
+                pairField.forceInputFocus()
+                return
+            }
+            backend.connectTo(rawTarget, rawPair)
+        } else {
+            const digits = cleanDigits(rawTarget)
+            if (digits.length !== 9) {
+                formErrorBadId = true
+                formErrorText = qsTr("请输入 9 位控制码")
+                targetField.forceInputFocus()
+                return
+            }
+            if (backend.localDeviceId && digits === cleanDigits(backend.localDeviceId)) {
+                formErrorBadId = true
+                formErrorText = qsTr("不能连接本机控制码")
+                return
+            }
+            // Check if same-account device allows empty pairing code
+            let isSameAccountTarget = false
+            if (serverLoggedIn) {
+                for (let i = 0; i < allDevices.length; ++i) {
+                    if (allDevices[i].sameAccount && cleanDigits(allDevices[i].deviceId) === digits) {
+                        isSameAccountTarget = true
+                        break
+                    }
+                }
+            }
+            if (rawPair.length === 0 && !isSameAccountTarget) {
+                formErrorBadPair = true
+                formErrorText = qsTr("请输入 8 位配对码")
+                pairField.forceInputFocus()
+                return
+            }
+            if (rawPair.length > 0 && rawPair.length !== 8) {
+                formErrorBadPair = true
+                formErrorText = qsTr("请输入 8 位配对码")
+                pairField.forceInputFocus()
+                return
+            }
+            if (rawPair.length === 0 && isSameAccountTarget)
+                backend.reconnectDevice(digits)
+            else
+                backend.connectTo(digits, rawPair)
         }
-        return false
     }
 
-    function platformGlyph(platform) {
-        const value = platform ? String(platform).trim().toLowerCase() : ""
-        if (value === "windows" || value === "win" || value === "win32")
-            return "windows"
-        if (value === "macos" || value === "mac" || value === "osx" || value === "darwin")
-            return "macos"
-        if (value === "android")
-            return "android"
-        if (value === "ios" || value === "ipados" || value === "iphoneos")
-            return "ios"
-        return "device"
-    }
-
-    function closeDevicePopups() {
-        deviceContextMenu.close()
-        deleteConfirmDialog.close()
-        unlockConfigDialog.close()
-        if (editorContextMenu.visible)
-            editorContextMenu.close()
-    }
-
-    function openUnlockConfigDialog(deviceId, hostName, hasSecret, unlockKind, autoUnlock) {
-        if (!deviceId || !deviceId.length)
-            return
-        deviceContextMenu.close()
-        deleteConfirmDialog.close()
-        unlockEditDeviceId = deviceId
-        unlockEditHostName = hostName && hostName.length ? hostName : qsTr("远程设备")
-        unlockEditHasSecret = Boolean(hasSecret)
-        unlockEditKind = (unlockKind === "pin") ? "pin" : "password"
-        unlockEditAutoUnlock = (autoUnlock !== undefined) ? Boolean(autoUnlock) : true
-        unlockEditShowSecret = false
-        unlockEditFeedback = ""
-        unlockSecretInput.text = ""
-        unlockConfigDialog.open()
-        Qt.callLater(() => unlockSecretInput.forceActiveFocus())
-    }
-
-    function openDeviceContextMenu(deviceId, hostName, platform, sourceItem, localPos) {
-        if (!deviceId || !deviceId.length)
-            return
-        finishEdit(true)
-        deleteConfirmDialog.close()
-        contextDeviceId = deviceId
-        contextDeviceName = hostName && hostName.length ? hostName : qsTr("远程设备")
-        contextDevicePlatform = platform ? String(platform) : ""
-        const mapped = sourceItem.mapToItem(page, localPos.x, localPos.y)
-        const menuW = Math.max(deviceContextMenu.implicitWidth, 132)
-        const menuH = Math.max(deviceContextMenu.implicitHeight, 42)
-        const clampedX = mapped.x + menuW > page.width - 8
-            ? Math.max(8, Math.min(mapped.x - menuW, page.width - menuW - 8))
-            : Math.max(8, Math.min(mapped.x, page.width - menuW - 8))
-        const clampedY = mapped.y + menuH > page.height - 8
-            ? Math.max(8, Math.min(mapped.y - menuH, page.height - menuH - 8))
-            : Math.max(8, Math.min(mapped.y, page.height - menuH - 8))
-        deviceContextMenu.x = Math.round(clampedX)
-        deviceContextMenu.y = Math.round(clampedY)
-        deviceContextMenu.open()
-    }
-
-    function requestDeleteDevice(deviceId, hostName, platform) {
-        if (!deviceId || !deviceId.length)
-            return
-        deviceContextMenu.close()
-        pendingDeleteDeviceId = deviceId
-        pendingDeleteHostName = hostName && hostName.length ? hostName : qsTr("远程设备")
-        pendingDeletePlatform = platform ? String(platform) : ""
-        deleteConfirmDialog.open()
-    }
-
-    function confirmDeviceDeletion() {
-        const deviceId = pendingDeleteDeviceId
-        deleteConfirmDialog.close()
-        if (deviceId.length && typeof backend.removeDevice === "function")
-            backend.removeDevice(deviceId)
-    }
+    onAllDevicesChanged: syncDefaultSelection()
+    Component.onCompleted: syncDefaultSelection()
 
     Connections {
-        target: page.backend
+        target: root.backend
+        ignoreUnknownSignals: true
         function onSessionError(host, message) {
-            if (page.pendingDevice.length && host !== page.pendingDevice)
-                return
-            page.pendingDevice = ""
-            connectionNote.color = page.warning
-            connectionNote.text = message
-            if (scroll.contentY > 0)
-                scroll.contentY = 0
+            if (root.selectedKey === "new") {
+                root.formErrorText = String(message || "")
+            }
         }
-        function onSessionAuthenticated(deviceId) {
-            if (page.pendingDevice.length && deviceId !== page.pendingDevice)
-                return
-            page.pendingDevice = ""
-            connectionNote.color = page.success
-            connectionNote.text = qsTr("已连接到 %1").arg(page.formatTarget(deviceId))
+        function onIdentityError(message) {
+            root.showIdentityNote(String(message || ""), true)
         }
-        function onRemoteSessionClosed() {
-            page.pendingDevice = ""
-        }
-        function onIdentityError(message) { page.localMessage(message, page.warning) }
     }
-    Timer { id: clearNotice; interval: 3000; onTriggered: notice.text = "" }
+
+    Keys.onReturnPressed: (event) => {
+        if (selectedDevice && !unlockConfigDialog.open && !deleteDeviceDialog.open && !pairExpiredDialog.open) {
+            connectToDeviceItem(selectedDevice)
+            event.accepted = true
+        }
+    }
+    Keys.onDeletePressed: (event) => {
+        if (selectedDevice && !unlockConfigDialog.open && !deleteDeviceDialog.open && !pairExpiredDialog.open) {
+            openDeleteDialogFor(selectedDevice)
+            event.accepted = true
+        }
+    }
+
     Timer {
-        id: relayConnectTimer
-        objectName: "relayConnectTimer"
-        interval: page.relayTimeoutMs
-        running: page.hostActive && !page.relayOnline && !page.relayTimedOut
-        onTriggered: {
-            if (page.hostActive && !page.relayOnline) {
-                page.relayTimedOut = true
-                page.directIpMode = true
-                if (!page.pendingDevice.length)
-                    connectionNote.text = ""
-            }
-        }
+        id: identityNoteTimer
+        interval: 2600
+        onTriggered: root.identityNoteText = ""
     }
 
-    component Caption: Text {
-        color: page.muted
-        font.pixelSize: 13
-        verticalAlignment: Text.AlignVCenter
-    }
-    component Heading: Text {
-        color: page.ink
-        font.pixelSize: 21
-        font.weight: Font.DemiBold
-        elide: Text.ElideRight
-    }
-    component RemoteTextField: TextField {
-        id: remoteInput
-        Layout.fillWidth: true
-        selectByMouse: true
-        font.pixelSize: 17
-        color: page.ink
-        selectionColor: page.accent
-        selectedTextColor: page.accentInk
-        placeholderTextColor: Qt.alpha(page.muted, 0.72)
-        leftPadding: 14
-        rightPadding: 14
-        cursorDelegate: Rectangle { width: 1; color: page.accent }
-        ContextMenu.menu: AppTextContextMenu {
-            targetField: remoteInput
-            darkMode: page.darkMode
-        }
-        background: Rectangle {
-            radius: 10
-            color: page.darkMode ? page.well : page.panel
-            border.width: 1
-            border.color: remoteInput.activeFocus ? page.accent : page.line
-            Rectangle {
-                objectName: "focusRing"
-                visible: remoteInput.activeFocus
-                anchors.fill: parent
-                anchors.margins: -3
-                radius: 13
-                color: "transparent"
-                border.width: 2
-                border.color: Qt.alpha(page.accent, page.darkMode ? 0.45 : 0.35)
-            }
-        }
-    }
-    component Card: Rectangle {
-        Layout.fillWidth: true
-        Layout.preferredWidth: 1
-        Layout.preferredHeight: 352
-        radius: 18
-        color: page.panel
-        border.color: page.line
-    }
-    component LocalIconButton: ToolButton {
-        id: action
-        required property string glyph
-        required property string description
-        implicitWidth: 30
-        implicitHeight: 30
-        focusPolicy: Qt.TabFocus
-        Accessible.name: description
-        ToolTip.visible: hovered
-        ToolTip.delay: 450
-        ToolTip.text: description
-        contentItem: Item {
-            HomeIcon { anchors.centerIn: parent; glyph: action.glyph; ink: action.enabled ? page.muted : page.line }
-        }
-        background: Rectangle {
-            radius: 6
-            color: action.down || action.hovered ? page.localButtonHover : "transparent"
-            border.color: action.visualFocus ? page.localFocusColor : "transparent"
-        }
+    Timer {
+        id: sidebarCopyTimer
+        interval: 1100
+        onTriggered: root.sidebarCodeCopied = false
     }
 
-    TapHandler {
-        onTapped: (eventPoint) => {
-            if (!page.editingPairing) return
-            for (const item of [editor, pencil, refresh]) {
-                const point = item.mapFromItem(page, eventPoint.position.x, eventPoint.position.y)
-                if (item.contains(point)) return
-            }
-            page.finishEdit(true)
-        }
+    Timer {
+        id: hostCopyTimer
+        interval: 1100
+        onTriggered: root.hostCodeCopied = false
     }
 
-    AppToolTipStyle { darkMode: page.darkMode }
-
-    Flickable {
-        id: scroll
+    // Background wallpaper (when rendered standalone or when Main.qml delegates to HomePage)
+    PfWallpaper {
+        id: localWallpaper
+        visible: root.showWallpaper
         anchors.fill: parent
-        clip: true
-        contentHeight: body.y + body.implicitHeight + 30
-        flickableDirection: Flickable.VerticalFlick
-        boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-        onContentYChanged: {
-            if (deviceContextMenu.visible)
-                deviceContextMenu.close()
+        darkMode: root.darkMode
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // Left Floating Glass Sidebar (.glass.side: 276px wide)
+    // ═════════════════════════════════════════════════════════════
+    Item {
+        id: sidebarContainer
+        objectName: "homeSidebar"
+        x: 12
+        y: root.topBarOffset + 12
+        width: 276
+        height: Math.max(200, root.height - y - 12)
+        z: 3
+
+        PfGlass {
+            anchors.fill: parent
+            darkMode: root.darkMode
+            mode: "backdrop"
+            backdropSource: root.activeBackdrop
+            glassRadius: theme.rGlass
         }
 
         ColumnLayout {
-            id: body
-            width: Math.min(1120, scroll.width - (scroll.width < 780 ? 36 : 80))
-            x: (scroll.width - width) / 2
-            y: 18
+            anchors.fill: parent
+            anchors.topMargin: 16
+            anchors.leftMargin: 12
+            anchors.rightMargin: 12
+            anchors.bottomMargin: 12
             spacing: 0
 
-            GridLayout {
-                Layout.fillWidth: true
-                columns: scroll.width >= 820 ? 2 : 1
-                columnSpacing: 16
-                rowSpacing: 14
-
-                Card {
-                    Layout.minimumHeight: 352
-                    Layout.preferredHeight: remoteCard.Layout.preferredHeight
-                    ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: 22
-                        spacing: 0
-                        RowLayout {
-                            id: localHeader
-                            Layout.fillWidth: true
-                            spacing: 10
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 64
-                                spacing: 2
-                                Caption { text: qsTr("本机") }
-                                Heading { Layout.fillWidth: true; text: page.backend.localDeviceName || qsTr("本机设备") }
-                            }
-                            Rectangle {
-                                id: statusBadge
-                                objectName: "localStatusBadge"
-                                readonly property color tone: {
-                                    if (page.backend.hostState === "connected")
-                                        return page.success
-                                    if (page.backend.hostState === "error")
-                                        return page.warning
-                                    if (page.relayUnavailable)
-                                        return page.caution
-                                    if (page.backend.hostState === "ready" && page.relayOnline)
-                                        return page.success
-                                    return page.muted
-                                }
-                                readonly property color pillFill: page.relayUnavailable
-                                    ? Qt.alpha(page.cautionFill, page.darkMode ? 0.16 : 0.20)
-                                    : Qt.alpha(tone, 0.12)
-                                Layout.maximumWidth: Math.max(120, localHeader.width - 74)
-                                implicitWidth: Math.min(Layout.maximumWidth, statusText.implicitWidth + 32)
-                                implicitHeight: 27
-                                radius: 14
-                                color: pillFill
-                                RowLayout {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 10
-                                    anchors.rightMargin: 10
-                                    spacing: 6
-                                    Rectangle {
-                                        Layout.alignment: Qt.AlignVCenter
-                                        implicitWidth: 6; implicitHeight: 6; radius: 3
-                                        color: statusBadge.tone
-                                    }
-                                    Text {
-                                        id: statusText
-                                        objectName: "localStatusText"
-                                        Layout.fillWidth: true
-                                        Layout.alignment: Qt.AlignVCenter
-                                        font.pixelSize: 12
-                                        elide: Text.ElideRight
-                                        color: statusBadge.tone
-                                        text: {
-                                            switch (page.backend.hostState) {
-                                            case "connected": return qsTr("正在被控")
-                                            case "error": return page.backend.hostError || qsTr("暂不可用")
-                                            case "stopped": return qsTr("已暂停被控")
-                                            default:
-                                                if (page.relayUnavailable)
-                                                    return qsTr("中转服务器不可用，仅限IP直连模式")
-                                                if (page.relayConnecting)
-                                                    return qsTr("正在连接服务器…")
-                                                return qsTr("可被远程控制")
-                                            }
-                                        }
-                                    }
-                                }
-                                ToolTip.visible: statusHover.hovered && (statusText.truncated || page.relayUnavailable)
-                                ToolTip.delay: 300
-                                ToolTip.text: page.relayUnavailable && page.hasConfiguredServer
-                                    ? qsTr("中转服务器未响应，正在重试。请检查地址、密钥和网络。") : statusText.text
-                                HoverHandler { id: statusHover }
-                            }
-                        }
-                        Rectangle {
-                            objectName: "localControlCodeBox"
-                            Layout.topMargin: 14
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 102
-                            radius: 13
-                            color: page.inset
-                            border.color: page.line
-                            ColumnLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 15
-                                anchors.rightMargin: 15
-                                anchors.topMargin: 11
-                                anchors.bottomMargin: 11
-                                spacing: 0
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    Caption {
-                                        objectName: "localControlCaption"
-                                        Layout.fillWidth: true
-                                        text: page.directIpMode ? qsTr("本机 IP") : qsTr("控制码")
-                                    }
-                                    LocalIconButton {
-                                        objectName: "copyControlCode"
-                                        glyph: "copy"
-                                        description: page.directIpMode ? qsTr("复制本机 IP") : qsTr("复制控制码")
-                                        enabled: page.directIpMode ? page.localDirectAddress.length > 0 : page.backend.localDeviceId.length > 0
-                                        onClicked: {
-                                            if (page.directIpMode) {
-                                                page.backend.copyText(page.localDirectAddress)
-                                                page.localMessage(qsTr("本机 IP 已复制"), page.success)
-                                            } else {
-                                                page.backend.copyText(page.backend.localDeviceId)
-                                                page.localMessage(qsTr("控制码已复制"), page.success)
-                                            }
-                                        }
-                                    }
-                                }
-                                Text {
-                                    objectName: "localControlDisplay"
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    text: page.directIpMode
-                                          ? (page.localDirectAddress || qsTr("未检测到局域网 IP"))
-                                          : (page.grouped(page.backend.localDeviceId) || "—")
-                                    color: page.directIpMode && !page.localDirectAddress.length ? page.muted : page.ink
-                                    font.pixelSize: page.directIpMode ? (page.localDirectAddress.length ? 33 : 20) : 38
-                                    minimumPixelSize: 12
-                                    fontSizeMode: Text.HorizontalFit
-                                    font.weight: Font.Bold
-                                    font.letterSpacing: page.directIpMode ? 0.6 : 1.2
-                                    verticalAlignment: Text.AlignVCenter
-                                }
-                            }
-                        }
-                        Rectangle {
-                            objectName: "localPairingCodeBox"
-                            Layout.topMargin: 10
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 102
-                            radius: 13
-                            color: page.inset
-                            border.color: page.line
-                            ColumnLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 15
-                                anchors.rightMargin: 15
-                                anchors.topMargin: 11
-                                anchors.bottomMargin: 11
-                                spacing: 0
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 2
-                                    Caption { Layout.fillWidth: true; text: qsTr("配对码") }
-                                    LocalIconButton {
-                                        id: toggleVisibility
-                                        objectName: "togglePairingVisibility"
-                                        glyph: page.pairingVisible ? "eye" : "eye-off"
-                                        description: page.pairingVisible ? qsTr("隐藏配对码") : qsTr("显示配对码")
-                                        enabled: page.backend.localAccessCode.length === 8
-                                        onClicked: page.pairingVisible = !page.pairingVisible
-                                    }
-                                    LocalIconButton {
-                                        id: copyPair
-                                        objectName: "copyPairingCode"
-                                        glyph: "copy"
-                                        description: qsTr("复制配对码")
-                                        enabled: page.backend.localAccessCode.length === 8
-                                        onClicked: {
-                                            page.backend.copyText(page.backend.localAccessCode.toUpperCase())
-                                            page.localMessage(qsTr("配对码已复制"), page.success)
-                                        }
-                                    }
-                                    LocalIconButton {
-                                        id: refresh
-                                        objectName: "refreshPairingCode"
-                                        glyph: "refresh"; description: qsTr("随机生成新配对码")
-                                        enabled: page.backend.localAccessCode.length === 8
-                                        onClicked: {
-                                            page.finishEdit(false)
-                                            if (page.backend.rotatePairingCode()) page.localMessage(qsTr("已生成新配对码"), page.success)
-                                        }
-                                    }
-                                    LocalIconButton {
-                                        id: pencil
-                                        objectName: "editPairingCode"
-                                        glyph: "edit"; description: qsTr("编辑配对码")
-                                        enabled: refresh.enabled
-                                        onClicked: page.editingPairing ? page.finishEdit(true) : page.beginEdit()
-                                    }
-                                }
-                                Item {
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    Text {
-                                        id: pairingDisplay
-                                        objectName: "localPairingDisplay"
-                                        anchors.fill: parent
-                                        visible: !page.editingPairing
-                                        text: page.backend.localAccessCode.length === 8
-                                              ? (page.pairingVisible
-                                                 ? page.backend.localAccessCode.toUpperCase().replace(/^(.{4})(.{4})$/, "$1 $2")
-                                                 : "\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022")
-                                              : "—"
-                                        color: page.ink
-                                        font.pixelSize: page.pairingVisible ? 34 : 30
-                                        minimumPixelSize: 12
-                                        fontSizeMode: Text.HorizontalFit
-                                        font.weight: Font.Bold
-                                        font.letterSpacing: page.pairingVisible ? 1.2 : 2.0
-                                        verticalAlignment: Text.AlignVCenter
-                                    }
-                                    TextField {
-                                        id: editor
-                                        objectName: "localPairEditor"
-                                        anchors.left: parent.left
-                                        anchors.right: parent.right
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        height: 42
-                                        visible: page.editingPairing
-                                        color: page.ink
-                                        selectionColor: page.localFocusColor
-                                        selectedTextColor: page.contrastingInk(page.localFocusColor)
-                                        horizontalAlignment: TextInput.AlignLeft
-                                        leftPadding: 10
-                                        rightPadding: 10
-                                        font.pixelSize: 24
-                                        font.weight: Font.DemiBold
-                                        font.letterSpacing: 1.2
-                                        maximumLength: 8
-                                        validator: RegularExpressionValidator { regularExpression: /[A-Za-z0-9]{0,8}/ }
-                                        inputMethodHints: Qt.ImhLatinOnly | Qt.ImhNoPredictiveText
-                                        Accessible.name: qsTr("编辑本机配对码")
-                                        ContextMenu.menu: AppTextContextMenu {
-                                            id: editorContextMenu
-                                            targetField: editor
-                                            darkMode: page.darkMode
-                                            onClosed: if (page.editingPairing && editor.visible) editor.forceActiveFocus()
-                                        }
-                                        background: Rectangle { radius: 8; color: page.well; border.color: page.localFocusColor }
-                                        onTextChanged: {
-                                            const upper = text.toUpperCase()
-                                            if (text !== upper) {
-                                                const pos = cursorPosition
-                                                text = upper
-                                                cursorPosition = pos
-                                            }
-                                        }
-                                        onAccepted: page.finishEdit(true)
-                                        onActiveFocusChanged: if (!activeFocus && page.editingPairing && !editorContextMenu.visible) page.finishEdit(true)
-                                        Keys.onEscapePressed: page.finishEdit(false)
-                                    }
-                                }
-                            }
-                        }
-                        Caption {
-                            id: notice
-                            objectName: "localFeedback"
-                            Layout.topMargin: 8
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                        }
-                        Item { Layout.fillHeight: true }
-                    }
-                }
-
-                Card {
-                    id: remoteCard
-                    Layout.minimumHeight: 352
-                    Layout.preferredHeight: Math.max(352, remoteCardColumn.implicitHeight + 44)
-                    ColumnLayout {
-                        id: remoteCardColumn
-                        anchors.fill: parent
-                        anchors.margins: 22
-                        spacing: 0
-                        Caption { text: qsTr("远程控制") }
-                        Heading { Layout.topMargin: 2; text: qsTr("远控伙伴设备") }
-                        RowLayout {
-                            Layout.topMargin: 15
-                            Layout.fillWidth: true
-                            spacing: 8
-                            Caption {
-                                Layout.fillWidth: true
-                                text: page.directIpMode ? qsTr("伙伴的 IP 地址") : qsTr("伙伴的控制码")
-                            }
-                            ToolButton {
-                                id: directIpButton
-                                objectName: "directIpModeButton"
-                                checkable: true
-                                checked: page.directIpMode
-                                enabled: !page.pendingDevice.length && !page.relayUnavailable
-                                focusPolicy: Qt.TabFocus
-                                implicitHeight: 24
-                                leftPadding: 9; rightPadding: 9; topPadding: 0; bottomPadding: 0
-                                Accessible.name: qsTr("IP 直连模式")
-                                ToolTip.visible: hovered
-                                ToolTip.delay: 450
-                                ToolTip.text: page.relayUnavailable
-                                              ? qsTr("中转服务器不可用，仅限 IP 直连模式")
-                                              : (page.directIpMode ? qsTr("切回控制码输入") : qsTr("切换为 IP 直连模式"))
-                                contentItem: Item {
-                                    implicitWidth: directIpLabelRow.implicitWidth
-                                    implicitHeight: directIpLabelRow.implicitHeight
-                                    opacity: directIpButton.enabled ? 1.0 : 0.72
-                                    Row {
-                                        id: directIpLabelRow
-                                        anchors.centerIn: parent
-                                        spacing: 5
-                                        Rectangle {
-                                            visible: directIpButton.checked
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: 6; height: 6; radius: 3
-                                            color: page.relayUnavailable ? page.caution : page.accent
-                                        }
-                                        Text {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: qsTr("IP 直连")
-                                            font.pixelSize: 12
-                                            font.weight: directIpButton.checked ? Font.DemiBold : Font.Normal
-                                            color: directIpButton.checked || directIpButton.hovered ? page.ink : page.muted
-                                        }
-                                    }
-                                }
-                                background: Rectangle {
-                                    radius: 12
-                                    opacity: directIpButton.enabled ? 1.0 : 0.78
-                                    color: directIpButton.checked
-                                           ? Qt.tint(page.panel, Qt.alpha(page.relayUnavailable ? page.cautionFill : page.accent,
-                                                                          directIpButton.down ? 0.26 : directIpButton.hovered ? 0.20 : 0.14))
-                                           : (directIpButton.down || directIpButton.hovered ? page.inset : page.well)
-                                    border.color: directIpButton.checked
-                                                  ? (page.relayUnavailable ? page.caution : page.accent)
-                                                  : (directIpButton.visualFocus ? page.accent : page.line)
-                                }
-                                onClicked: page.setDirectIpMode(!page.directIpMode)
-                            }
-                        }
-                        Item {
-                            Layout.fillWidth: true
-                            Layout.topMargin: 8
-                            Layout.preferredHeight: 46
-                            RemoteTextField {
-                                id: remoteId
-                                objectName: "remoteControlCode"
-                                readonly property string rawCode: page.normalizedControlCode(text)
-                                property bool formatting: false
-                                anchors.fill: parent
-                                visible: !page.directIpMode
-                                leftPadding: 42
-                                font.letterSpacing: 0.4
-                                placeholderText: qsTr("输入 9 位控制码")
-                                maximumLength: 43
-                                Accessible.name: qsTr("伙伴的控制码")
-                                inputMethodHints: Qt.ImhDigitsOnly
-                                HomeIcon {
-                                    objectName: "remoteControlCodeIcon"
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: 14
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: 18
-                                    height: 18
-                                    glyph: "device"
-                                    ink: remoteId.activeFocus ? page.ink : page.muted
-                                }
-                                Keys.onPressed: (event) => {
-                                    if (event.key === Qt.Key_Backspace && selectionStart === selectionEnd
-                                            && cursorPosition > 1 && text.charAt(cursorPosition - 1) === " ") {
-                                        remove(cursorPosition - 2, cursorPosition)
-                                        event.accepted = true
-                                    } else if (event.key === Qt.Key_Delete && selectionStart === selectionEnd
-                                            && cursorPosition + 1 < text.length && text.charAt(cursorPosition) === " ") {
-                                        remove(cursorPosition, cursorPosition + 2)
-                                        event.accepted = true
-                                    }
-                                }
-                                onTextChanged: {
-                                    if (formatting)
-                                        return
-                                    const digitsBefore = text.slice(0, cursorPosition).replace(/[^0-9]/g, "").length
-                                    const digits = text.replace(/[^0-9]/g, "").slice(0, 32)
-                                    const formatted = page.grouped(digits)
-                                    if (text !== formatted) {
-                                        formatting = true
-                                        text = formatted
-                                        const clampedBefore = Math.min(digitsBefore, digits.length)
-                                        cursorPosition = clampedBefore === 0
-                                            ? 0
-                                            : clampedBefore + Math.floor((clampedBefore - 1) / 3)
-                                        formatting = false
-                                    }
-                                }
-                                onAccepted: remoteCode.forceActiveFocus()
-                            }
-                            RemoteTextField {
-                                id: remoteIp
-                                objectName: "remoteIpAddress"
-                                anchors.fill: parent
-                                visible: page.directIpMode
-                                leftPadding: 42
-                                placeholderText: qsTr("192.168.1.10（可选 :端口）")
-                                maximumLength: 24
-                                Accessible.name: qsTr("伙伴的 IP 地址")
-                                inputMethodHints: Qt.ImhLatinOnly | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
-                                validator: RegularExpressionValidator { regularExpression: /[0-9.: ]{0,24}/ }
-                                HomeIcon {
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: 14
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: 18
-                                    height: 18
-                                    glyph: "device"
-                                    ink: remoteIp.activeFocus ? page.ink : page.muted
-                                }
-                                onTextEdited: {
-                                    if (text.includes(" ")) {
-                                        const position = text.slice(0, cursorPosition).replace(/ /g, "").length
-                                        text = text.replace(/ /g, "")
-                                        cursorPosition = position
-                                    }
-                                }
-                                onAccepted: remoteCode.forceActiveFocus()
-                            }
-                        }
-                        RowLayout {
-                            Layout.topMargin: 14
-                            Layout.fillWidth: true
-                            spacing: 8
-                            Caption { Layout.fillWidth: true; text: qsTr("伙伴的配对码") }
-                            ToolButton {
-                                id: toggleRemotePairingVisibility
-                                objectName: "toggleRemotePairingVisibility"
-                                readonly property string glyph: page.remotePairingVisible ? "eye" : "eye-off"
-                                implicitWidth: 26
-                                implicitHeight: 26
-                                focusPolicy: Qt.TabFocus
-                                Accessible.name: page.remotePairingVisible ? qsTr("隐藏伙伴配对码") : qsTr("显示伙伴配对码")
-                                ToolTip.visible: hovered
-                                ToolTip.delay: 450
-                                ToolTip.text: Accessible.name
-                                contentItem: Item {
-                                    HomeIcon {
-                                        anchors.centerIn: parent
-                                        glyph: toggleRemotePairingVisibility.glyph
-                                        ink: page.muted
-                                    }
-                                }
-                                background: Rectangle {
-                                    radius: 6
-                                    color: toggleRemotePairingVisibility.down || toggleRemotePairingVisibility.hovered
-                                           ? page.inset : "transparent"
-                                    border.color: toggleRemotePairingVisibility.visualFocus ? page.accent : "transparent"
-                                }
-                                onClicked: page.remotePairingVisible = !page.remotePairingVisible
-                            }
-                        }
-                        RemoteTextField {
-                            id: remoteCode
-                            objectName: "remotePairingCode"
-                            Layout.topMargin: 6
-                            Layout.preferredHeight: 46
-                            font.pixelSize: 16
-                            placeholderText: qsTr("输入伙伴设备的八位配对码")
-                            maximumLength: 16
-                            Accessible.name: qsTr("伙伴的八位配对码")
-                            echoMode: page.remotePairingVisible ? TextInput.Normal : TextInput.Password
-                            passwordMaskDelay: 0
-                            inputMethodHints: Qt.ImhSensitiveData | Qt.ImhLatinOnly | Qt.ImhNoPredictiveText
-                            onTextChanged: {
-                                const before = text.slice(0, cursorPosition).replace(/[^A-Za-z0-9]/g, "").length
-                                const cleaned = text.replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 8)
-                                if (text !== cleaned) {
-                                    text = cleaned
-                                    cursorPosition = Math.min(before, cleaned.length)
-                                }
-                            }
-                            onAccepted: page.requestConnection("")
-                        }
-                        Caption {
-                            id: connectionNote
-                            objectName: "connectionFeedback"
-                            Layout.topMargin: 8
-                            Layout.bottomMargin: text.length ? 10 : 0
-                            Layout.fillWidth: true
-                            font.pixelSize: 12
-                            lineHeight: 1.35
-                            wrapMode: Text.Wrap
-                        }
-                        Item {
-                            Layout.fillHeight: true
-                            Layout.minimumHeight: connectionNote.text.length ? 2 : 8
-                        }
-                        Button {
-                            id: connectButton
-                            objectName: "connectButton"
-                            readonly property color fill: !enabled ? page.well : down ? Qt.darker(page.accent, 1.15)
-                                                          : hovered ? Qt.lighter(page.accent, 1.08) : page.accent
-                            Layout.fillWidth: true; Layout.preferredHeight: 41
-                            enabled: !page.pendingDevice.length
-                                     && (page.directIpMode
-                                         ? page.validDirectIp(remoteIp.text)
-                                         : page.validControlCode(remoteId.text))
-                                     && /^[A-Za-z0-9]{8}$/.test(remoteCode.text)
-                            text: page.pendingDevice.length ? qsTr("正在连接…") : qsTr("连接")
-                            contentItem: Text {
-                                text: connectButton.text; color: connectButton.enabled ? page.contrastingInk(connectButton.fill) : page.muted
-                                font.weight: Font.DemiBold; font.pixelSize: 15
-                                horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
-                            }
-                            background: Rectangle {
-                                radius: 10; border.color: connectButton.visualFocus ? page.accent : page.line
-                                color: connectButton.fill
-                            }
-                            onClicked: page.requestConnection("")
-                        }
-                    }
-                }
-            }
-
+            // 1) Brand (.brand)
             RowLayout {
-                Layout.topMargin: 29; Layout.fillWidth: true; spacing: 8
-                Heading { text: qsTr("我的设备"); font.pixelSize: 18 }
+                visible: root.topBarOffset <= 0
+                Layout.fillWidth: true
+                Layout.leftMargin: 8
+                Layout.rightMargin: 8
+                Layout.bottomMargin: 14
+                spacing: 9
+
+                PfBrandMark {
+                    darkMode: root.darkMode
+                    markSize: 22
+                    markRadius: 7
+                }
+
+                Text {
+                    text: "Playfast"
+                    color: theme.ink
+                    font.family: theme.uiFont
+                    font.pixelSize: 15
+                    font.weight: Font.Bold
+                }
+            }
+
+            // 2) Device Search (.inset.input.search)
+            PfTextField {
+                id: searchField
+                objectName: "deviceSearchField"
+                clearButtonObjectName: "clearDeviceSearchButton"
+                Layout.fillWidth: true
+                Layout.leftMargin: 2
+                Layout.rightMargin: 2
+                Layout.bottomMargin: 8
+                darkMode: root.darkMode
+                fieldHeight: 38
+                fieldRadius: 12
+                horizontalPadding: 12
+                fontPixelSize: 13.5
+                iconGlyph: "search"
+                iconSize: 15
+                clearable: true
+                placeholderText: qsTr("搜索设备")
+                text: root.searchQuery
+                onTextEdited: {
+                    if (root.backend && root.backend.deviceSearchQuery !== undefined)
+                        root.backend.deviceSearchQuery = text
+                }
+                onCleared: {
+                    if (root.backend && root.backend.deviceSearchQuery !== undefined)
+                        root.backend.deviceSearchQuery = ""
+                }
+            }
+
+            // 3) "新建连接" Row (.item + .gly.add)
+            Item {
+                id: newConnItem
+                objectName: "sidebarNewConnectionItem"
+                Layout.fillWidth: true
+                implicitHeight: 48
+                Layout.bottomMargin: 2
+
+                readonly property bool isSelected: root.selectedKey === "new"
+
+                PfGlass {
+                    visible: newConnItem.isSelected
+                    anchors.fill: parent
+                    darkMode: root.darkMode
+                    mode: "overlay"
+                    strong: true
+                    glassRadius: 15
+                    shadowStrength: 0.35
+                }
+
                 Rectangle {
-                    implicitWidth: Math.max(22, countLabel.implicitWidth + 10); implicitHeight: 22; radius: 11
-                    color: page.panel; border.color: page.line
-                    Text { id: countLabel; objectName: "deviceCountLabel"; anchors.centerIn: parent; text: page.history.length; color: page.muted; font.pixelSize: 12 }
+                    visible: !newConnItem.isSelected && newConnHover.hovered
+                    anchors.fill: parent
+                    radius: 15
+                    color: theme.g2
                 }
-                Item { Layout.fillWidth: true }
-                Caption { visible: scroll.width >= 700; text: qsTr("成功连接的设备会保存在这里，点击可再次连接，右键可删除") }
-            }
-            Caption { objectName: "emptyDevicesCaption"; visible: !page.history.length; Layout.topMargin: 15; text: qsTr("暂无成功连接的设备") }
-            Flow {
-                id: historyFlow
-                Layout.topMargin: 13; Layout.fillWidth: true
-                visible: page.history.length > 0
-                spacing: 10
-                Repeater {
-                    model: page.history
-                    delegate: Item {
-                        id: deviceSlot
-                        required property var modelData
-                        readonly property string displayHostName: (modelData.hostName && modelData.hostName.length)
-                                                                  ? modelData.hostName
-                                                                  : qsTr("远程设备")
-                        width: Math.min(252, historyFlow.width)
-                        height: 76
 
-                        Button {
-                            id: deviceTile
-                            objectName: "device-" + deviceSlot.modelData.deviceId
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            enabled: !page.pendingDevice.length && !page.relayUnavailable
-                            Accessible.name: qsTr("连接设备 %1（%2）").arg(deviceSlot.displayHostName).arg(deviceSlot.modelData.deviceId)
-                            leftPadding: 13; rightPadding: 13; topPadding: 10; bottomPadding: 10
-                            background: Rectangle {
-                                radius: 12
-                                color: Qt.tint(page.panel, page.secondaryTint(deviceTile))
-                                border.color: deviceTile.visualFocus
-                                              || deviceTile.hovered
-                                              || (deviceContextMenu.visible && page.contextDeviceId === deviceSlot.modelData.deviceId)
-                                              ? page.accent : page.line
-                            }
-                            contentItem: RowLayout {
-                                spacing: 11
-                                Rectangle {
-                                    Layout.alignment: Qt.AlignVCenter
-                                    implicitWidth: 38; implicitHeight: 38; radius: 10; color: page.well; border.color: page.line
-                                    HomeIcon {
-                                        objectName: "devicePlatformIcon"
-                                        anchors.centerIn: parent
-                                        glyph: page.platformGlyph(deviceSlot.modelData.platform)
-                                        ink: page.ink
-                                    }
-                                }
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    Layout.alignment: Qt.AlignVCenter
-                                    spacing: 2
-                                    Text {
-                                        objectName: "deviceHostName"
-                                        Layout.fillWidth: true
-                                        Layout.rightMargin: 26
-                                        text: deviceSlot.displayHostName
-                                        elide: Text.ElideRight
-                                        color: page.ink
-                                        font.weight: Font.DemiBold
-                                        font.pixelSize: 16
-                                    }
-                                    Text {
-                                        objectName: "deviceControlCode"
-                                        Layout.fillWidth: true
-                                        text: page.grouped(deviceSlot.modelData.deviceId)
-                                        elide: Text.ElideRight
-                                        color: Qt.alpha(page.ink, 0.78)
-                                        font.weight: Font.Medium
-                                        font.pixelSize: 13
-                                        font.letterSpacing: 0.4
-                                    }
-                                    Caption {
-                                        objectName: "deviceLastConnected"
-                                        Layout.fillWidth: true
-                                        text: qsTr("上次连接 · %1").arg(Qt.formatDateTime(deviceSlot.modelData.lastConnected, "MM-dd HH:mm"))
-                                        elide: Text.ElideRight
-                                        font.pixelSize: 11
-                                    }
-                                }
-                            }
-                            onClicked: page.requestConnection(deviceSlot.modelData.deviceId)
-                            Keys.onMenuPressed: page.openDeviceContextMenu(deviceSlot.modelData.deviceId,
-                                                                           deviceSlot.displayHostName,
-                                                                           deviceSlot.modelData.platform,
-                                                                           deviceSlot,
-                                                                           Qt.point(deviceSlot.width - 12, deviceSlot.height - 12))
-                            Keys.onDeletePressed: page.requestDeleteDevice(deviceSlot.modelData.deviceId,
-                                                                           deviceSlot.displayHostName,
-                                                                           deviceSlot.modelData.platform)
-                        }
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    spacing: 11
 
-                        TapHandler {
-                            acceptedButtons: Qt.RightButton
-                            onTapped: (eventPoint) => {
-                                page.openDeviceContextMenu(deviceSlot.modelData.deviceId,
-                                                           deviceSlot.displayHostName,
-                                                           deviceSlot.modelData.platform,
-                                                           deviceSlot,
-                                                           eventPoint.position)
-                            }
-                        }
+                    Rectangle {
+                        width: 34
+                        height: 34
+                        radius: 11
+                        color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.20)
+                        border.width: 1
+                        border.color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.35)
 
-                        // 右上角远程解锁凭据快捷按钮（已存本地解锁密码时高亮主题色）
-                        ToolButton {
-                            id: deviceUnlockBtn
-                            objectName: "deviceUnlockBtn-" + deviceSlot.modelData.deviceId
-                            anchors.top: parent.top
-                            anchors.right: parent.right
-                            anchors.topMargin: 6
-                            anchors.rightMargin: 6
-                            implicitWidth: 24
-                            implicitHeight: 24
-                            hoverEnabled: true
-                            focusPolicy: Qt.NoFocus
-                            readonly property bool hasSecret: Boolean(deviceSlot.modelData.hasUnlockSecret)
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 400
-                            ToolTip.text: hasSecret
-                                ? (deviceSlot.modelData.autoUnlock !== false
-                                    ? qsTr("已保存本地解锁密码（自动解锁已开），点击管理")
-                                    : qsTr("已保存本地解锁密码（手动一键解锁），点击管理"))
-                                : qsTr("设置本地远程解锁密码（仅存本机）")
-                            contentItem: Item {
-                                HomeIcon {
-                                    anchors.centerIn: parent
-                                    width: 13
-                                    height: 13
-                                    glyph: "key"
-                                    ink: deviceUnlockBtn.hasSecret ? page.accent : page.muted
-                                }
-                            }
-                            background: Rectangle {
-                                radius: 6
-                                color: deviceUnlockBtn.down
-                                    ? page.localButtonHover
-                                    : (deviceUnlockBtn.hovered
-                                        ? page.inset
-                                        : (deviceUnlockBtn.hasSecret ? Qt.alpha(page.accent, 0.14) : "transparent"))
-                            }
-                            HoverHandler { cursorShape: Qt.PointingHandCursor }
-                            onClicked: {
-                                page.openUnlockConfigDialog(deviceSlot.modelData.deviceId,
-                                                            deviceSlot.displayHostName,
-                                                            deviceSlot.modelData.hasUnlockSecret,
-                                                            deviceSlot.modelData.unlockKind,
-                                                            deviceSlot.modelData.autoUnlock)
-                            }
+                        HomeIcon {
+                            anchors.centerIn: parent
+                            width: 17
+                            height: 17
+                            glyph: "plus"
+                            ink: theme.accent
                         }
                     }
-                }
-            }
-        }
-    }
 
-    Popup {
-        id: deviceContextMenu
-        objectName: "deviceContextMenu"
-        parent: page
-        padding: 5
-        modal: true
-        dim: false
-        focus: true
-        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 1
 
-        Overlay.modal: Item {}
-
-        onOpened: contextDeleteAction.forceActiveFocus(Qt.PopupFocusReason)
-        onClosed: {
-            page.contextDeviceId = ""
-            page.contextDeviceName = ""
-            page.contextDevicePlatform = ""
-        }
-
-        background: Rectangle {
-            radius: 10
-            color: page.popupBg
-            border.width: 1
-            border.color: page.popupBorder
-        }
-
-        contentItem: ColumnLayout {
-            spacing: 2
-
-            AbstractButton {
-                id: contextUnlockAction
-                objectName: "contextUnlockDevice"
-                Layout.fillWidth: true
-                implicitWidth: Math.max(136, contextUnlockRow.implicitWidth + leftPadding + rightPadding)
-                implicitHeight: 32
-                leftPadding: 10
-                rightPadding: 12
-                topPadding: 0
-                bottomPadding: 0
-                hoverEnabled: true
-                focusPolicy: Qt.TabFocus
-                background: Rectangle {
-                    radius: 7
-                    color: contextUnlockAction.down ? page.localButtonHover : (contextUnlockAction.hovered ? page.inset : "transparent")
-                }
-                contentItem: RowLayout {
-                    id: contextUnlockRow
-                    spacing: 8
-                    HomeIcon { width: 14; height: 14; glyph: "key"; ink: page.ink }
-                    Text { text: qsTr("远程解锁密码…"); color: page.ink; font.pixelSize: 13 }
-                }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                onClicked: {
-                    const id = page.contextDeviceId
-                    const name = page.contextDeviceName
-                    let hasSec = false
-                    let kind = "password"
-                    let autoU = true
-                    for (let i = 0; i < page.history.length; ++i) {
-                        if (page.history[i].deviceId === id) {
-                            hasSec = Boolean(page.history[i].hasUnlockSecret)
-                            kind = page.history[i].unlockKind || "password"
-                            autoU = page.history[i].autoUnlock !== undefined ? Boolean(page.history[i].autoUnlock) : true
-                            break
+                        Text {
+                            text: qsTr("新建连接")
+                            color: theme.ink
+                            font.family: theme.uiFont
+                            font.pixelSize: 14
+                            font.weight: Font.DemiBold
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
                         }
-                    }
-                    page.openUnlockConfigDialog(id, name, hasSec, kind, autoU)
-                }
-            }
 
-            AbstractButton {
-                id: contextDeleteAction
-                objectName: "contextDeleteDevice"
-                Layout.fillWidth: true
-                implicitWidth: Math.max(122, contextDeleteRow.implicitWidth + leftPadding + rightPadding)
-                implicitHeight: 32
-                leftPadding: 10
-                rightPadding: 12
-                topPadding: 0
-                bottomPadding: 0
-                hoverEnabled: true
-                focusPolicy: Qt.TabFocus
-                Accessible.name: qsTr("删除设备")
-
-                background: Rectangle {
-                    radius: 6
-                    color: Qt.alpha(page.dangerFill,
-                                    contextDeleteAction.down
-                                        ? (page.darkMode ? 0.24 : 0.16)
-                                        : (contextDeleteAction.hovered
-                                           ? (page.darkMode ? 0.14 : 0.10)
-                                           : 0))
-                    border.width: contextDeleteAction.visualFocus ? 1 : 0
-                    border.color: page.dangerInk
-                }
-
-                contentItem: RowLayout {
-                    id: contextDeleteRow
-                    spacing: 8
-
-                    HomeIcon {
-                        Layout.alignment: Qt.AlignVCenter
-                        width: 15
-                        height: 15
-                        glyph: "trash"
-                        ink: page.dangerInk
-                    }
-
-                    Text {
-                        Layout.alignment: Qt.AlignVCenter
-                        text: qsTr("删除设备")
-                        color: page.dangerInk
-                        font.pixelSize: 13
-                        font.weight: Font.Medium
+                        Text {
+                            visible: root.relayUnavailable
+                            text: qsTr("仅 IP 直连")
+                            color: theme.muted
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
                     }
                 }
 
                 HoverHandler {
+                    id: newConnHover
                     cursorShape: Qt.PointingHandCursor
                 }
 
-                Keys.onReturnPressed: clicked()
-                Keys.onEnterPressed: clicked()
-                onClicked: page.requestDeleteDevice(page.contextDeviceId, page.contextDeviceName, page.contextDevicePlatform)
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.selectView("new")
+                }
+            }
+
+            // 4) Scrollable Device List (.scroll)
+            Flickable {
+                id: deviceFlick
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: width
+                contentHeight: deviceListCol.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                clip: true
+
+                ColumnLayout {
+                    id: deviceListCol
+                    width: deviceFlick.width
+                    spacing: 0
+
+                    // 4a) Search empty state
+                    ColumnLayout {
+                        visible: root.searchQuery.trim().length > 0
+                            && root.accountDevices.length === 0
+                            && root.historyDevices.length === 0
+                        Layout.fillWidth: true
+                        Layout.topMargin: 28
+                        Layout.bottomMargin: 16
+                        spacing: 8
+
+                        Text {
+                            text: qsTr("无匹配设备")
+                            color: theme.faint
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            Layout.alignment: Qt.AlignHCenter
+                        }
+
+                        PfButton {
+                            objectName: "emptySearchClearButton"
+                            darkMode: root.darkMode
+                            kind: "link"
+                            text: qsTr("清除搜索")
+                            Layout.alignment: Qt.AlignHCenter
+                            onClicked: {
+                                searchField.text = ""
+                                if (root.backend && root.backend.deviceSearchQuery !== undefined)
+                                    root.backend.deviceSearchQuery = ""
+                            }
+                        }
+                    }
+
+                    // 4b) Completely empty device list state
+                    ColumnLayout {
+                        visible: root.searchQuery.trim().length === 0 && root.allDevices.length === 0
+                        Layout.fillWidth: true
+                        spacing: 4
+
+                        Text {
+                            text: qsTr("我的设备")
+                            color: theme.faint
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 0.8
+                            Layout.leftMargin: 10
+                            Layout.topMargin: 12
+                            Layout.bottomMargin: 4
+                        }
+
+                        Text {
+                            text: qsTr("暂无设备")
+                            color: theme.faint
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            Layout.leftMargin: 10
+                        }
+
+                        PfButton {
+                            objectName: "sidebarEmptyLoginLink"
+                            visible: !root.serverLoggedIn
+                            darkMode: root.darkMode
+                            kind: "link"
+                            text: qsTr("登录")
+                            Layout.leftMargin: 10
+                            onClicked: {
+                                if (root.hasServerConfig)
+                                    root.requestServerAuth("login")
+                                else
+                                    root.requestNetworkSettings()
+                            }
+                        }
+                    }
+
+                    // 4c) "我的账号" Section
+                    RowLayout {
+                        visible: root.accountDevices.length > 0
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 10
+                        Layout.rightMargin: 10
+                        Layout.topMargin: 12
+                        Layout.bottomMargin: 5
+
+                        Text {
+                            text: qsTr("我的账号")
+                            color: theme.faint
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 0.8
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Rectangle {
+                            implicitWidth: Math.max(20, acctCountText.implicitWidth + 12)
+                            implicitHeight: 18
+                            radius: 9
+                            color: theme.g1
+
+                            Text {
+                                id: acctCountText
+                                anchors.centerIn: parent
+                                text: String(root.accountDevices.length)
+                                color: theme.muted
+                                font.family: theme.uiFont
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                                font.features: ({ "tnum": 1 })
+                            }
+                        }
+                    }
+
+                    Repeater {
+                        model: root.accountDevices
+                        delegate: SidebarDeviceRow {
+                            required property var modelData
+                            required property int index
+                            objectName: "accountDeviceRow_" + index
+                            deviceData: modelData
+                            sameAccountSection: true
+                        }
+                    }
+
+                    // 4d) "最近连接" Section
+                    RowLayout {
+                        visible: root.historyDevices.length > 0
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 10
+                        Layout.rightMargin: 10
+                        Layout.topMargin: 12
+                        Layout.bottomMargin: 5
+
+                        Text {
+                            text: qsTr("最近连接")
+                            color: theme.faint
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 0.8
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Rectangle {
+                            implicitWidth: Math.max(20, histCountText.implicitWidth + 12)
+                            implicitHeight: 18
+                            radius: 9
+                            color: theme.g1
+
+                            Text {
+                                id: histCountText
+                                anchors.centerIn: parent
+                                text: String(root.historyDevices.length)
+                                color: theme.muted
+                                font.family: theme.uiFont
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                                font.features: ({ "tnum": 1 })
+                            }
+                        }
+                    }
+
+                    Repeater {
+                        model: root.historyDevices
+                        delegate: SidebarDeviceRow {
+                            required property var modelData
+                            required property int index
+                            objectName: "recentDeviceRow_" + index
+                            deviceData: modelData
+                            sameAccountSection: false
+                        }
+                    }
+                }
+            }
+
+            // 5) Bottom "本机" Card (.inset.me)
+            Item {
+                id: meCard
+                objectName: "sidebarLocalHostCard"
+                Layout.fillWidth: true
+                Layout.topMargin: 8
+                implicitHeight: meCol.implicitHeight + 24
+
+                readonly property bool isSelected: root.selectedKey === "me"
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: theme.rMe
+                    color: meHover.hovered ? theme.fieldFocus : theme.field
+                    border.width: meCard.isSelected ? 1.5 : 1.0
+                    border.color: meCard.isSelected
+                        ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.62)
+                        : theme.hair
+
+                    Behavior on color { ColorAnimation { duration: 150 } }
+                }
+
+                HoverHandler {
+                    id: meHover
+                    cursorShape: Qt.PointingHandCursor
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.selectView("me")
+                }
+
+                ColumnLayout {
+                    id: meCol
+                    anchors.fill: parent
+                    anchors.topMargin: 12
+                    anchors.bottomMargin: 12
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 14
+                    spacing: 3
+
+                    // Header: 本机 · Name + Status
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Text {
+                            text: qsTr("本机 · ") + (root.backend && root.backend.localDeviceName ? String(root.backend.localDeviceName) : "PC")
+                            color: theme.muted
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+
+                        PfSpinner {
+                            visible: root.localHostStatus.spinner
+                            size: 12
+                            strokeWidth: 1.7
+                            spinColor: theme.muted
+                        }
+
+                        PfDot {
+                            visible: !root.localHostStatus.spinner
+                            darkMode: root.darkMode
+                            status: root.localHostStatus.dot
+                            dotSize: 7
+                            pulse: root.localHostStatus.pulse
+                        }
+
+                        Text {
+                            objectName: "sidebarHostStatusText"
+                            text: root.localHostStatus.text
+                            color: root.localHostStatus.color
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                        }
+                    }
+
+                    // Control Code / IP row (.me-code)
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Text {
+                            objectName: "sidebarLocalCodeText"
+                            text: root.relayUnavailable ? root.localDirectAddress : root.formattedLocalCode
+                            color: theme.ink
+                            font.family: theme.uiFont
+                            font.pixelSize: root.relayUnavailable ? 18 : 21
+                            font.weight: Font.DemiBold
+                            font.features: ({ "tnum": 1 })
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+
+                        PfIconButton {
+                            objectName: "sidebarCopyCodeButton"
+                            darkMode: root.darkMode
+                            size: "sm"
+                            iconSize: 16
+                            glyph: root.sidebarCodeCopied ? "check" : "copy"
+                            hasCustomInk: root.sidebarCodeCopied
+                            customInk: theme.ok
+                            tooltipText: root.relayUnavailable ? qsTr("复制本机 IP") : qsTr("复制控制码")
+                            onClicked: {
+                                if (root.backend) {
+                                    root.backend.copyText(root.relayUnavailable
+                                        ? root.localDirectAddress
+                                        : String(root.backend.localDeviceId || ""))
+                                }
+                                root.sidebarCodeCopied = true
+                                sidebarCopyTimer.restart()
+                            }
+                        }
+                    }
+
+                    // Pairing Code row (.me-pair)
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+
+                        Text {
+                            text: qsTr("配对码")
+                            color: theme.muted
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                        }
+
+                        Text {
+                            objectName: "sidebarLocalPairText"
+                            text: root.pairingRevealed ? root.formattedLocalPair : "●●●● ●●●●"
+                            color: theme.ink
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            font.weight: Font.Bold
+                            font.letterSpacing: 2.0
+                            font.features: ({ "tnum": 1 })
+                            Layout.leftMargin: 4
+                            Layout.fillWidth: true
+                        }
+
+                        PfIconButton {
+                            objectName: "togglePairingVisibilityButton"
+                            darkMode: root.darkMode
+                            size: "sm"
+                            iconSize: 15
+                            glyph: root.pairingRevealed ? "eye" : "eyeoff"
+                            tooltipText: root.pairingRevealed ? qsTr("隐藏配对码") : qsTr("显示配对码")
+                            onClicked: root.pairingRevealed = !root.pairingRevealed
+                        }
+
+                        PfIconButton {
+                            objectName: "rotatePairingButton"
+                            darkMode: root.darkMode
+                            size: "sm"
+                            iconSize: 15
+                            glyph: "refresh"
+                            tooltipText: qsTr("随机生成新配对码")
+                            onClicked: {
+                                if (root.backend && root.backend.rotatePairingCode())
+                                    root.showIdentityNote(qsTr("已生成新配对码"), false)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    Popup {
-        id: deleteConfirmDialog
-        objectName: "deleteConfirmDialog"
-        parent: page
-        x: Math.round((page.width - width) / 2)
-        y: Math.round((page.height - height) / 2)
-        width: Math.min(380, Math.max(260, page.width - 36))
-        padding: 22
-        modal: true
-        dim: true
-        focus: true
-        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    // Reusable Sidebar Device Row component (.item)
+    component SidebarDeviceRow: Item {
+        id: devRow
+        required property var deviceData
+        property bool sameAccountSection: false
 
-        Overlay.modal: Rectangle {
-            color: page.darkMode ? Qt.rgba(0, 0, 0, 0.56) : Qt.rgba(0, 0, 0, 0.34)
+        readonly property string devId: String(deviceData.deviceId || "")
+        readonly property bool isSelected: root.selectedKey === ("dev:" + devId)
+        readonly property bool isConnecting: root.sessionStarting && root.connectingTargetId === root.cleanDigits(devId)
+        readonly property bool isDimmed: root.sessionStarting || (sameAccountSection && root.relayUnavailable)
+
+        Layout.fillWidth: true
+        implicitHeight: 48
+        Layout.bottomMargin: 2
+        opacity: isDimmed ? 0.5 : 1.0
+
+        PfGlass {
+            visible: devRow.isSelected
+            anchors.fill: parent
+            darkMode: root.darkMode
+            mode: "overlay"
+            strong: true
+            glassRadius: 15
+            shadowStrength: 0.35
         }
 
-        onOpened: cancelDeleteButton.forceActiveFocus(Qt.PopupFocusReason)
-        onClosed: {
-            page.pendingDeleteDeviceId = ""
-            page.pendingDeleteHostName = ""
-            page.pendingDeletePlatform = ""
+        Rectangle {
+            visible: !devRow.isSelected && rowHover.hovered
+            anchors.fill: parent
+            radius: 15
+            color: theme.g2
         }
 
-        background: Rectangle {
-            radius: 16
-            color: page.panel
-            border.width: 1
-            border.color: page.line
-        }
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
+            spacing: 11
 
-        contentItem: ColumnLayout {
-            spacing: 0
+            // .gly platform icon + online status dot
+            Item {
+                width: 34
+                height: 34
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 11
+                    color: theme.field
+                    border.width: 1
+                    border.color: theme.hair
+
+                    HomeIcon {
+                        anchors.centerIn: parent
+                        width: 16
+                        height: 16
+                        glyph: root.platformGlyph(devRow.deviceData.platform)
+                        ink: theme.ink
+                    }
+                }
+
+                PfDot {
+                    visible: Boolean(devRow.deviceData.sameAccount)
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.rightMargin: -2
+                    anchors.bottomMargin: -2
+                    darkMode: root.darkMode
+                    status: devRow.deviceData.online ? "ok" : "neutral"
+                    dotSize: 7
+                    halo: false
+                    outlineWidth: 2
+                    outlineColor: theme.wall
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 1
+
+                Text {
+                    text: root.deviceDisplayName(devRow.deviceData)
+                    color: theme.ink
+                    font.family: theme.uiFont
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+
+                Text {
+                    text: root.groupDigits(devRow.devId)
+                    color: theme.muted
+                    font.family: theme.uiFont
+                    font.pixelSize: 12
+                    font.features: ({ "tnum": 1 })
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+            }
 
             RowLayout {
+                spacing: 6
+
+                HomeIcon {
+                    visible: Boolean(devRow.deviceData.hasUnlockSecret)
+                    width: 13
+                    height: 13
+                    glyph: "key"
+                    ink: theme.faint
+                }
+
+                PfSpinner {
+                    visible: devRow.isConnecting
+                    size: 14
+                    strokeWidth: 1.8
+                    spinColor: theme.accent
+                }
+            }
+        }
+
+        HoverHandler {
+            id: rowHover
+            cursorShape: Qt.PointingHandCursor
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            cursorShape: Qt.PointingHandCursor
+            onClicked: (mouse) => {
+                root.selectView("dev:" + devRow.devId)
+                if (mouse.button === Qt.RightButton)
+                    root.openDeviceContextAt(devRow.deviceData, devRow, mouse.x, mouse.y)
+            }
+            onDoubleClicked: (mouse) => {
+                if (mouse.button === Qt.LeftButton)
+                    root.connectToDeviceItem(devRow.deviceData)
+            }
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // Right Main Pane (.main: left 288 .. right 0)
+    // ═════════════════════════════════════════════════════════════
+    Item {
+        id: mainPane
+        objectName: "homeMainPane"
+        anchors.left: sidebarContainer.right
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.topMargin: root.topBarOffset
+        anchors.bottom: parent.bottom
+
+        property real riseOffset: 0
+        ParallelAnimation {
+            id: mainPaneAnim
+            NumberAnimation { target: mainPaneContent; property: "opacity"; from: 0.35; to: 1.0; duration: 220; easing.type: Easing.OutCubic }
+            NumberAnimation { target: mainPane; property: "riseOffset"; from: 6; to: 0; duration: 240; easing.type: Easing.OutCubic }
+        }
+
+        Item {
+            id: mainPaneContent
+            anchors.fill: parent
+            anchors.topMargin: mainPane.riseOffset
+
+            // ─────────────────────────────────────────────────────
+            // View A: Selected Device Detail (devDetail)
+            // ─────────────────────────────────────────────────────
+            ColumnLayout {
+                id: devDetailView
+                objectName: "deviceDetailView"
+                visible: root.selectedDevice !== null
+                anchors.centerIn: parent
+                width: Math.min(520, parent.width - 64)
+                spacing: 0
+
+                readonly property var dev: root.selectedDevice
+                readonly property bool isOfflineAccount: Boolean(dev && dev.sameAccount && !dev.online)
+                readonly property bool isConnectingThis: Boolean(dev && root.sessionStarting
+                    && root.connectingTargetId === root.cleanDigits(dev.deviceId))
+                readonly property string devErrMsg: (dev && root.backend
+                    && String(root.backend.lastSessionErrorDeviceId || "") === String(dev.deviceId))
+                    ? String(root.backend.lastSessionErrorMessage || "")
+                    : ""
+                readonly property string devDiscMsg: (dev && root.backend
+                    && String(root.backend.lastDisconnectDeviceId || "") === String(dev.deviceId))
+                    ? String(root.backend.lastDisconnectReason || "")
+                    : ""
+
+                // 108x108 Hero Glass Platform Icon (.glass.big)
+                Item {
+                    width: 108
+                    height: 108
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.bottomMargin: 20
+                    opacity: devDetailView.isOfflineAccount ? 0.7 : 1.0
+
+                    // Accent ambient glow under hero icon
+                    Rectangle {
+                        visible: !devDetailView.isOfflineAccount
+                        x: 10
+                        y: 22
+                        width: 88
+                        height: 88
+                        radius: 30
+                        color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, root.darkMode ? 0.22 : 0.16)
+                    }
+
+                    PfGlass {
+                        anchors.fill: parent
+                        darkMode: root.darkMode
+                        mode: "backdrop"
+                        backdropSource: root.activeBackdrop
+                        glassRadius: theme.rBig
+                        shadowStrength: 0.55
+                    }
+
+                    HomeIcon {
+                        anchors.centerIn: parent
+                        width: 46
+                        height: 46
+                        glyph: root.platformGlyph(devDetailView.dev ? devDetailView.dev.platform : "")
+                        ink: theme.ink
+                    }
+
+                    // Rotating .conn-ring when connecting
+                    PfSpinner {
+                        visible: devDetailView.isConnectingThis
+                        anchors.centerIn: parent
+                        size: 128
+                        strokeWidth: 2.2
+                        spinColor: theme.accent
+                    }
+                }
+
+                Text {
+                    objectName: "selectedDeviceTitle"
+                    text: root.deviceDisplayName(devDetailView.dev)
+                    color: theme.ink
+                    font.family: theme.uiFont
+                    font.pixelSize: theme.sizeHeroTitle
+                    font.weight: Font.Bold
+                    horizontalAlignment: Text.AlignHCenter
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+
+                Text {
+                    objectName: "selectedDeviceCode"
+                    text: devDetailView.dev ? root.groupDigits(devDetailView.dev.deviceId) : ""
+                    color: theme.muted
+                    font.family: theme.uiFont
+                    font.pixelSize: 16
+                    font.features: ({ "tnum": 1 })
+                    horizontalAlignment: Text.AlignHCenter
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: 6
+                    Layout.bottomMargin: 16
+                }
+
+                PfChip {
+                    objectName: "selectedDeviceStatusChip"
+                    darkMode: root.darkMode
+                    variant: (devDetailView.dev && devDetailView.dev.sameAccount)
+                        ? (devDetailView.dev.online ? "ok" : "neutral")
+                        : "neutral"
+                    showDot: Boolean(devDetailView.dev && devDetailView.dev.sameAccount)
+                    text: {
+                        if (!devDetailView.dev)
+                            return ""
+                        if (devDetailView.dev.sameAccount)
+                            return devDetailView.dev.online ? qsTr("在线") : qsTr("离线")
+                        const ts = root.formatLastUsed(devDetailView.dev.lastUsedAt)
+                        return ts.length > 0 ? (qsTr("上次连接 ") + ts) : qsTr("最近连接")
+                    }
+                    Layout.alignment: Qt.AlignHCenter
+                }
+
+                PfBanner {
+                    objectName: "selectedDeviceErrorBanner"
+                    visible: devDetailView.devErrMsg.length > 0
+                    darkMode: root.darkMode
+                    kind: "err"
+                    text: devDetailView.devErrMsg
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: Math.min(400, devDetailView.width)
+                    Layout.topMargin: 18
+                }
+
+                PfBanner {
+                    objectName: "selectedDeviceDisconnectBanner"
+                    visible: devDetailView.devErrMsg.length === 0 && devDetailView.devDiscMsg.length > 0
+                    darkMode: root.darkMode
+                    kind: "info"
+                    text: devDetailView.devDiscMsg
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: Math.min(400, devDetailView.width)
+                    Layout.topMargin: 18
+                }
+
+                Text {
+                    visible: devDetailView.isConnectingThis
+                    text: qsTr("正在连接…")
+                    color: theme.muted
+                    font.family: theme.uiFont
+                    font.pixelSize: 14
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: 20
+                }
+
+                RowLayout {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: devDetailView.isConnectingThis ? 16 : 28
+                    spacing: 12
+
+                    PfButton {
+                        objectName: "cancelDeviceConnectButton"
+                        visible: devDetailView.isConnectingThis
+                        darkMode: root.darkMode
+                        kind: "glass"
+                        text: qsTr("取消")
+                        onClicked: if (root.backend) root.backend.closeRemoteSession()
+                    }
+
+                    PfButton {
+                        objectName: "connectSelectedDeviceButton"
+                        visible: !devDetailView.isConnectingThis
+                        darkMode: root.darkMode
+                        kind: "cta"
+                        iconGlyph: "play"
+                        iconSize: 16
+                        enabled: !devDetailView.isOfflineAccount
+                            && !(devDetailView.dev && devDetailView.dev.sameAccount && root.relayUnavailable)
+                        text: qsTr("连接")
+                        onClicked: root.connectToDeviceItem(devDetailView.dev)
+                    }
+
+                    PfButton {
+                        objectName: "openUnlockSettingsButton"
+                        visible: !devDetailView.isConnectingThis
+                        darkMode: root.darkMode
+                        kind: "glass"
+                        iconGlyph: "key"
+                        iconSize: 17
+                        text: qsTr("解锁设置")
+                        onClicked: root.openUnlockDialogFor(devDetailView.dev)
+                    }
+
+                    PfIconButton {
+                        id: moreActionsBtn
+                        objectName: "selectedDeviceMoreButton"
+                        visible: !devDetailView.isConnectingThis
+                        darkMode: root.darkMode
+                        size: "big"
+                        glassy: true
+                        glyph: "more"
+                        tooltipText: qsTr("更多")
+                        onClicked: root.openDeviceContextAt(
+                            devDetailView.dev,
+                            moreActionsBtn,
+                            moreActionsBtn.width - 220,
+                            moreActionsBtn.height + 8)
+                    }
+                }
+            }
+
+            // ─────────────────────────────────────────────────────
+            // View B: New Connection Form (newForm: 460px .glass.form)
+            // ─────────────────────────────────────────────────────
+            Item {
+                id: newFormView
+                objectName: "newConnectionFormView"
+                visible: root.selectedDevice === null && root.selectedKey !== "me"
+                anchors.centerIn: parent
+                width: Math.min(460, parent.width - 48)
+                height: formCol.implicitHeight + 56
+
+                PfGlass {
+                    anchors.fill: parent
+                    darkMode: root.darkMode
+                    mode: "backdrop"
+                    backdropSource: root.activeBackdrop
+                    glassRadius: theme.rForm
+                    shadowStrength: 0.52
+                }
+
+                ColumnLayout {
+                    id: formCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 28
+                    spacing: 0
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.bottomMargin: 20
+                        spacing: 12
+
+                        Text {
+                            text: qsTr("远控伙伴设备")
+                            color: theme.ink
+                            font.family: theme.uiFont
+                            font.pixelSize: theme.sizeCardTitle
+                            font.weight: Font.DemiBold
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        PfChip {
+                            visible: root.relayUnavailable
+                            darkMode: root.darkMode
+                            variant: "warn"
+                            showDot: true
+                            text: qsTr("仅 IP 直连")
+                        }
+
+                        PfSegmented {
+                            id: modeSeg
+                            objectName: "connectModeSegmented"
+                            visible: !root.relayUnavailable
+                            darkMode: root.darkMode
+                            currentValue: root.connectMode
+                            options: [
+                                { value: "code", label: qsTr("控制码"), objectName: "modeControlCodeTab" },
+                                { value: "ip",   label: qsTr("IP 直连"), objectName: "modeDirectIpTab" }
+                            ]
+                            onActivated: (val) => {
+                                root.connectMode = String(val)
+                                root.formErrorText = ""
+                                root.formErrorBadId = false
+                                root.formErrorBadPair = false
+                                targetField.text = ""
+                            }
+                        }
+                    }
+
+                    PfBanner {
+                        visible: root.relayUnavailable
+                        darkMode: root.darkMode
+                        kind: "warn"
+                        text: qsTr("中转服务器不可用，仅支持 IP 直连")
+                        Layout.fillWidth: true
+                        Layout.bottomMargin: 14
+                    }
+
+                    // Target ID or IP
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.bottomMargin: 14
+                        spacing: 7
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 4
+                            Layout.rightMargin: 2
+
+                            Text {
+                                text: root.effectiveIpMode ? qsTr("伙伴的 IP 地址") : qsTr("伙伴的控制码")
+                                color: theme.muted
+                                font.family: theme.uiFont
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            PfButton {
+                                objectName: "formAuthQuickLink"
+                                visible: !root.effectiveIpMode && !root.serverLoggedIn
+                                darkMode: root.darkMode
+                                kind: "link"
+                                text: root.hasServerConfig ? qsTr("登录") : qsTr("去设置")
+                                onClicked: {
+                                    if (root.hasServerConfig)
+                                        root.requestServerAuth("login")
+                                    else
+                                        root.requestNetworkSettings()
+                                }
+                            }
+                        }
+
+                        PfTextField {
+                            id: targetField
+                            objectName: "remoteTargetInput"
+                            Layout.fillWidth: true
+                            darkMode: root.darkMode
+                            iconGlyph: "monitor"
+                            tabularNums: true
+                            error: root.formErrorBadId
+                            enabled: !root.sessionStarting
+                            placeholderText: root.effectiveIpMode ? "192.168.1.10" : qsTr("输入 9 位控制码")
+                            maximumLength: root.effectiveIpMode ? 64 : 11
+                            onTextEdited: {
+                                root.formErrorText = ""
+                                root.formErrorBadId = false
+                                if (!root.effectiveIpMode) {
+                                    const formatted = root.groupDigits(text)
+                                    if (formatted !== text)
+                                        text = formatted
+                                }
+                            }
+                            onAccepted: pairField.forceInputFocus()
+                        }
+                    }
+
+                    // Pairing code
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.bottomMargin: 14
+                        spacing: 7
+
+                        Text {
+                            text: qsTr("伙伴的配对码")
+                            color: theme.muted
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                            Layout.leftMargin: 4
+                        }
+
+                        PfTextField {
+                            id: pairField
+                            objectName: "remotePairingInput"
+                            passwordToggleObjectName: "toggleRemotePairingEyeButton"
+                            Layout.fillWidth: true
+                            darkMode: root.darkMode
+                            iconGlyph: "key"
+                            passwordField: true
+                            tabularNums: true
+                            maximumLength: 9
+                            error: root.formErrorBadPair
+                            enabled: !root.sessionStarting
+                            placeholderText: qsTr("8 位配对码")
+                            onTextEdited: {
+                                root.formErrorText = ""
+                                root.formErrorBadPair = false
+                            }
+                            onAccepted: root.submitNewConnection()
+                        }
+
+                        Text {
+                            visible: !root.effectiveIpMode && root.serverLoggedIn
+                            text: qsTr("同账号设备可留空")
+                            color: theme.faint
+                            font.family: theme.uiFont
+                            font.pixelSize: 12
+                            Layout.leftMargin: 4
+                        }
+                    }
+
+                    PfBanner {
+                        objectName: "connectFormBanner"
+                        visible: root.formErrorText.length > 0
+                        darkMode: root.darkMode
+                        kind: "err"
+                        text: root.formErrorText
+                        Layout.fillWidth: true
+                        Layout.bottomMargin: 12
+                    }
+
+                    PfButton {
+                        objectName: "connectButton"
+                        darkMode: root.darkMode
+                        kind: "cta"
+                        wide: true
+                        Layout.topMargin: 6
+                        busy: root.sessionStarting
+                        enabled: !root.sessionStarting
+                            && (root.effectiveIpMode
+                                ? targetField.text.trim().length > 0
+                                : root.cleanDigits(targetField.text).length === 9)
+                        trailingGlyph: root.sessionStarting ? "" : "arrow"
+                        text: root.sessionStarting ? qsTr("正在连接…") : qsTr("连接")
+                        onClicked: root.submitNewConnection()
+                    }
+                }
+            }
+
+            // ─────────────────────────────────────────────────────
+            // View C: Local Host Detail (hostDetail: 620px .host)
+            // ─────────────────────────────────────────────────────
+            Flickable {
+                id: hostDetailFlick
+                objectName: "localHostDetailView"
+                visible: root.selectedDevice === null && root.selectedKey === "me"
+                anchors.fill: parent
+                contentWidth: width
+                contentHeight: Math.max(height, hostCenterWrap.implicitHeight + 56)
+                boundsBehavior: Flickable.StopAtBounds
+                clip: true
+
+                Item {
+                    id: hostCenterWrap
+                    width: hostDetailFlick.width
+                    height: Math.max(hostDetailFlick.height, hostCol.implicitHeight + 56)
+                    implicitHeight: hostCol.implicitHeight
+
+                    ColumnLayout {
+                        id: hostCol
+                        anchors.centerIn: parent
+                        width: Math.min(620, parent.width - 56)
+                        spacing: 0
+
+                        // .host-top
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.bottomMargin: 18
+                            spacing: 16
+
+                            Rectangle {
+                                width: 56
+                                height: 56
+                                radius: 18
+                                color: theme.field
+                                border.width: 1
+                                border.color: theme.hair
+
+                                HomeIcon {
+                                    anchors.centerIn: parent
+                                    width: 26
+                                    height: 26
+                                    glyph: "monitor"
+                                    ink: theme.ink
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+
+                                Text {
+                                    text: qsTr("本机")
+                                    color: theme.muted
+                                    font.family: theme.uiFont
+                                    font.pixelSize: 12
+                                }
+
+                                Text {
+                                    objectName: "hostDetailDeviceName"
+                                    text: root.backend && root.backend.localDeviceName
+                                        ? String(root.backend.localDeviceName)
+                                        : "Playfast PC"
+                                    color: theme.ink
+                                    font.family: theme.uiFont
+                                    font.pixelSize: theme.sizePageTitle
+                                    font.weight: Font.Bold
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                            }
+
+                            PfChip {
+                                objectName: "hostDetailStatusChip"
+                                darkMode: root.darkMode
+                                variant: root.localHostStatus.dot
+                                showDot: true
+                                dotPulse: root.localHostStatus.pulse
+                                text: root.localHostStatus.text
+                            }
+                        }
+
+                        // .glass.codebox
+                        Item {
+                            Layout.fillWidth: true
+                            implicitHeight: codeboxCol.implicitHeight + 44
+
+                            PfGlass {
+                                anchors.fill: parent
+                                darkMode: root.darkMode
+                                mode: "backdrop"
+                                backdropSource: root.activeBackdrop
+                                glassRadius: theme.rGlass
+                            }
+
+                            ColumnLayout {
+                                id: codeboxCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.topMargin: 22
+                                anchors.bottomMargin: 22
+                                anchors.leftMargin: 24
+                                anchors.rightMargin: 24
+                                spacing: 0
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.bottomMargin: 6
+                                    spacing: 6
+
+                                    Text {
+                                        text: qsTr("我的控制码")
+                                        color: theme.muted
+                                        font.family: theme.uiFont
+                                        font.pixelSize: 12
+                                    }
+
+                                    PfIconButton {
+                                        objectName: "copyControlCodeButton"
+                                        darkMode: root.darkMode
+                                        size: "sm"
+                                        iconSize: 15
+                                        glyph: root.hostCodeCopied ? "check" : "copy"
+                                        hasCustomInk: root.hostCodeCopied
+                                        customInk: theme.ok
+                                        tooltipText: qsTr("复制控制码")
+                                        onClicked: {
+                                            if (root.backend)
+                                                root.backend.copyText(String(root.backend.localDeviceId || ""))
+                                            root.hostCodeCopied = true
+                                            hostCopyTimer.restart()
+                                            root.showIdentityNote(qsTr("控制码已复制"), false)
+                                        }
+                                    }
+
+                                    Item { Layout.fillWidth: true }
+
+                                    Text {
+                                        objectName: "hostDirectIpLabel"
+                                        text: qsTr("IP 直连 · ") + root.localDirectAddress
+                                        color: theme.faint
+                                        font.family: theme.uiFont
+                                        font.pixelSize: 12
+                                        font.features: ({ "tnum": 1 })
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (root.backend)
+                                                    root.backend.copyText(root.localDirectAddress)
+                                                root.showIdentityNote(qsTr("本机 IP 已复制"), false)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    objectName: "localControlCodeText"
+                                    text: root.formattedLocalCode
+                                    color: theme.ink
+                                    font.family: theme.uiFont
+                                    font.pixelSize: theme.sizeHeroCode
+                                    font.weight: Font.DemiBold
+                                    font.features: ({ "tnum": 1 })
+                                }
+
+                                // .inset.pairrow
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 16
+                                    implicitHeight: pairRowInner.implicitHeight + 28
+                                    radius: theme.rMe
+                                    color: root.editingPairing ? theme.fieldFocus : theme.field
+                                    border.width: root.editingPairing ? 1.5 : 1.0
+                                    border.color: root.editingPairing ? theme.accent : theme.hair
+
+                                    RowLayout {
+                                        id: pairRowInner
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 18
+                                        anchors.rightMargin: 12
+                                        anchors.topMargin: 14
+                                        anchors.bottomMargin: 14
+                                        spacing: 10
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+
+                                            Text {
+                                                text: qsTr("配对码")
+                                                color: theme.muted
+                                                font.family: theme.uiFont
+                                                font.pixelSize: 12
+                                            }
+
+                                            Text {
+                                                objectName: "localPairingCodeText"
+                                                visible: !root.editingPairing
+                                                text: root.pairingRevealed ? root.formattedLocalPair : "●●●● ●●●●"
+                                                color: theme.ink
+                                                font.family: theme.uiFont
+                                                font.pixelSize: 20
+                                                font.weight: Font.DemiBold
+                                                font.letterSpacing: 3.0
+                                                font.features: ({ "tnum": 1 })
+                                            }
+
+                                            TextInput {
+                                                id: pairEditInput
+                                                objectName: "pairingInlineInput"
+                                                visible: root.editingPairing
+                                                Layout.fillWidth: true
+                                                color: theme.ink
+                                                selectionColor: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.35)
+                                                selectedTextColor: theme.ink
+                                                selectByMouse: true
+                                                maximumLength: 8
+                                                font.family: theme.monoFont
+                                                font.pixelSize: 20
+                                                font.weight: Font.DemiBold
+                                                font.letterSpacing: 4.0
+                                                font.capitalization: Font.AllUppercase
+                                                onAccepted: root.commitInlinePairEdit()
+                                                Keys.onEscapePressed: (event) => {
+                                                    event.accepted = true
+                                                    root.cancelInlinePairEdit(true)
+                                                }
+                                            }
+                                        }
+
+                                        PfButton {
+                                            objectName: "savePairingInlineButton"
+                                            visible: root.editingPairing
+                                            darkMode: root.darkMode
+                                            kind: "cta"
+                                            size: "mini"
+                                            text: qsTr("保存")
+                                            onClicked: root.commitInlinePairEdit()
+                                        }
+
+                                        RowLayout {
+                                            visible: !root.editingPairing
+                                            spacing: 4
+
+                                            PfIconButton {
+                                                objectName: "hostTogglePairingButton"
+                                                darkMode: root.darkMode
+                                                glyph: root.pairingRevealed ? "eye" : "eyeoff"
+                                                tooltipText: root.pairingRevealed ? qsTr("隐藏配对码") : qsTr("显示配对码")
+                                                onClicked: root.pairingRevealed = !root.pairingRevealed
+                                            }
+
+                                            PfIconButton {
+                                                objectName: "copyPairingCodeButton"
+                                                darkMode: root.darkMode
+                                                glyph: "copy"
+                                                tooltipText: qsTr("复制配对码")
+                                                onClicked: {
+                                                    if (root.backend)
+                                                        root.backend.copyText(String(root.backend.localAccessCode || ""))
+                                                    root.showIdentityNote(qsTr("配对码已复制"), false)
+                                                }
+                                            }
+
+                                            PfIconButton {
+                                                objectName: "hostRotatePairingButton"
+                                                darkMode: root.darkMode
+                                                glyph: "refresh"
+                                                tooltipText: qsTr("随机生成新配对码")
+                                                onClicked: {
+                                                    if (root.backend && root.backend.rotatePairingCode())
+                                                        root.showIdentityNote(qsTr("已生成新配对码"), false)
+                                                }
+                                            }
+
+                                            PfIconButton {
+                                                objectName: "editPairingButton"
+                                                darkMode: root.darkMode
+                                                glyph: "edit"
+                                                tooltipText: qsTr("编辑配对码")
+                                                onClicked: root.startInlinePairEdit()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    objectName: "localIdentityNote"
+                                    visible: root.identityNoteText.length > 0
+                                    text: root.identityNoteText
+                                    color: root.identityNoteWarn ? theme.warn : theme.ok
+                                    font.family: theme.uiFont
+                                    font.pixelSize: 12
+                                    Layout.topMargin: 10
+                                    Layout.leftMargin: 4
+                                }
+                            }
+                        }
+
+                        // 2-column .hgrid: 被控权限 & 系统服务
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 14
+                            spacing: 14
+
+                            // Left card: 被控权限
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                Layout.preferredWidth: 1
+                                implicitHeight: permCol.implicitHeight + 32
+
+                                PfGlass {
+                                    anchors.fill: parent
+                                    darkMode: root.darkMode
+                                    mode: "backdrop"
+                                    backdropSource: root.activeBackdrop
+                                    glassRadius: theme.rHcard
+                                }
+
+                                ColumnLayout {
+                                    id: permCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.topMargin: 16
+                                    anchors.bottomMargin: 16
+                                    anchors.leftMargin: 18
+                                    anchors.rightMargin: 18
+                                    spacing: 8
+
+                                    RowLayout {
+                                        spacing: 8
+                                        Layout.bottomMargin: 4
+
+                                        HomeIcon {
+                                            width: 16
+                                            height: 16
+                                            glyph: "shield"
+                                            ink: theme.ink
+                                        }
+
+                                        Text {
+                                            text: qsTr("被控权限")
+                                            color: theme.ink
+                                            font.family: theme.uiFont
+                                            font.pixelSize: 14
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Text {
+                                            text: qsTr("允许远程连接")
+                                            color: theme.muted
+                                            font.family: theme.uiFont
+                                            font.pixelSize: 12
+                                            Layout.fillWidth: true
+                                        }
+                                        PfSwitch {
+                                            objectName: "hostEnabledSwitch"
+                                            darkMode: root.darkMode
+                                            checked: root.hostEnabled
+                                            accessibleLabel: qsTr("允许远程连接")
+                                            onToggled: val => { if (root.backend) root.backend.hostEnabled = val }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        opacity: root.hostEnabled ? 1.0 : 0.45
+                                        Text {
+                                            text: qsTr("允许控制键盘鼠标")
+                                            color: theme.muted
+                                            font.family: theme.uiFont
+                                            font.pixelSize: 12
+                                            Layout.fillWidth: true
+                                        }
+                                        PfSwitch {
+                                            objectName: "allowRemoteInputSwitch"
+                                            darkMode: root.darkMode
+                                            enabled: root.hostEnabled
+                                            checked: Boolean(root.backend && root.backend.allowRemoteInput)
+                                            accessibleLabel: qsTr("允许控制键盘鼠标")
+                                            onToggled: val => { if (root.backend) root.backend.allowRemoteInput = val }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        opacity: root.hostEnabled ? 1.0 : 0.45
+                                        Text {
+                                            text: qsTr("共享系统声音")
+                                            color: theme.muted
+                                            font.family: theme.uiFont
+                                            font.pixelSize: 12
+                                            Layout.fillWidth: true
+                                        }
+                                        PfSwitch {
+                                            objectName: "shareAudioSwitch"
+                                            darkMode: root.darkMode
+                                            enabled: root.hostEnabled
+                                            checked: Boolean(root.backend && root.backend.shareAudio)
+                                            accessibleLabel: qsTr("共享系统声音")
+                                            onToggled: val => { if (root.backend) root.backend.shareAudio = val }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        opacity: root.hostEnabled ? 1.0 : 0.45
+                                        Text {
+                                            text: qsTr("同步剪贴板")
+                                            color: theme.muted
+                                            font.family: theme.uiFont
+                                            font.pixelSize: 12
+                                            Layout.fillWidth: true
+                                        }
+                                        PfSwitch {
+                                            objectName: "shareClipboardSwitch"
+                                            darkMode: root.darkMode
+                                            enabled: root.hostEnabled
+                                            checked: Boolean(root.backend && root.backend.shareClipboard)
+                                            accessibleLabel: qsTr("同步剪贴板")
+                                            onToggled: val => { if (root.backend) root.backend.shareClipboard = val }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Right card: 系统服务
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                Layout.preferredWidth: 1
+                                implicitHeight: svcCol.implicitHeight + 32
+
+                                PfGlass {
+                                    anchors.fill: parent
+                                    darkMode: root.darkMode
+                                    mode: "backdrop"
+                                    backdropSource: root.activeBackdrop
+                                    glassRadius: theme.rHcard
+                                }
+
+                                ColumnLayout {
+                                    id: svcCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.topMargin: 16
+                                    anchors.bottomMargin: 16
+                                    anchors.leftMargin: 18
+                                    anchors.rightMargin: 18
+                                    spacing: 10
+
+                                    RowLayout {
+                                        spacing: 8
+                                        HomeIcon {
+                                            width: 16
+                                            height: 16
+                                            glyph: "lock"
+                                            ink: theme.ink
+                                        }
+                                        Text {
+                                            text: qsTr("系统服务")
+                                            color: theme.ink
+                                            font.family: theme.uiFont
+                                            font.pixelSize: 14
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+
+                                    PfChip {
+                                        darkMode: root.darkMode
+                                        variant: Boolean(root.backend && root.backend.serviceManaged) ? "ok" : "neutral"
+                                        showDot: true
+                                        text: Boolean(root.backend && root.backend.serviceManaged) ? qsTr("运行中") : qsTr("未启用")
+                                    }
+
+                                    Text {
+                                        text: qsTr("支持管理员窗口与锁屏")
+                                        color: theme.muted
+                                        font.family: theme.uiFont
+                                        font.pixelSize: 12
+                                        lineHeight: 1.5
+                                        wrapMode: Text.Wrap
+                                        Layout.fillWidth: true
+                                    }
+
+                                    PfButton {
+                                        objectName: "hostServiceActionButton"
+                                        darkMode: root.darkMode
+                                        kind: Boolean(root.backend && root.backend.serviceManaged) ? "glass" : "cta"
+                                        size: "sm"
+                                        busy: Boolean(root.backend && root.backend.serviceActionBusy)
+                                        text: Boolean(root.backend && root.backend.serviceManaged) ? qsTr("管理") : qsTr("启用")
+                                        onClicked: {
+                                            if (!root.backend)
+                                                return
+                                            if (root.backend.serviceManaged) {
+                                                root.requestServiceSettings()
+                                            } else if (root.backend.serviceInstallState === "stopped") {
+                                                root.backend.startSystemService()
+                                            } else {
+                                                root.backend.installAndStartService()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // Device Context Menu (D.ctx)
+    // ═════════════════════════════════════════════════════════════
+    PfMenu {
+        id: deviceContextMenu
+        objectName: "deviceContextMenu"
+        darkMode: root.darkMode
+        menuWidth: 220
+
+        PfMenuItem {
+            objectName: "ctxUnlockItem"
+            darkMode: root.darkMode
+            iconGlyph: "key"
+            text: qsTr("解锁密码")
+            onTriggered: {
+                const target = root.contextDevice
+                deviceContextMenu.close()
+                root.openUnlockDialogFor(target)
+            }
+        }
+
+        PfMenuItem {
+            objectName: "ctxConnectItem"
+            darkMode: root.darkMode
+            iconGlyph: "play"
+            text: qsTr("连接")
+            shortcutText: "Enter"
+            enabled: Boolean(root.contextDevice
+                && !(root.contextDevice.sameAccount && (!root.contextDevice.online || root.relayUnavailable)))
+            onTriggered: {
+                const target = root.contextDevice
+                deviceContextMenu.close()
+                root.connectToDeviceItem(target)
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            Layout.topMargin: 4
+            Layout.bottomMargin: 4
+            height: 1
+            color: theme.hair
+        }
+
+        PfMenuItem {
+            objectName: "ctxDeleteItem"
+            darkMode: root.darkMode
+            iconGlyph: "trash"
+            danger: true
+            text: qsTr("删除设备")
+            shortcutText: "Del"
+            onTriggered: {
+                const target = root.contextDevice
+                deviceContextMenu.close()
+                root.openDeleteDialogFor(target)
+            }
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // Unlock Password Dialog (D.unlock: 460px)
+    // ═════════════════════════════════════════════════════════════
+    PfDialog {
+        id: unlockConfigDialog
+        objectName: "unlockConfigDialog"
+        darkMode: root.darkMode
+        dialogWidth: 460
+        backdropSource: root.activeBackdrop
+        title: qsTr("解锁密码 · ") + root.deviceDisplayName(root.unlockDevice)
+        description: qsTr("密码仅加密保存在本机。")
+
+        PfSegmented {
+            objectName: "unlockKindSegmented"
+            Layout.topMargin: 18
+            Layout.bottomMargin: 14
+            darkMode: root.darkMode
+            currentValue: root.unlockKind
+            options: [
+                { value: "password", label: qsTr("密码") },
+                { value: "pin",      label: "PIN" }
+            ]
+            onActivated: val => { root.unlockKind = String(val) }
+        }
+
+        PfTextField {
+            id: unlockSecretInput
+            objectName: "unlockSecretInput"
+            Layout.fillWidth: true
+            darkMode: root.darkMode
+            iconGlyph: "lock"
+            passwordField: true
+            error: root.unlockError.length > 0
+            placeholderText: Boolean(root.unlockDevice && root.unlockDevice.hasUnlockSecret)
+                ? qsTr("已保存，留空不修改")
+                : (root.unlockKind === "pin" ? qsTr("远端电脑的 PIN") : qsTr("远端电脑的登录密码"))
+            onTextEdited: root.unlockError = ""
+            onAccepted: saveUnlockBtn.clicked()
+        }
+
+        Text {
+            objectName: "unlockDialogErrorText"
+            visible: root.unlockError.length > 0
+            text: root.unlockError
+            color: theme.err
+            font.family: theme.uiFont
+            font.pixelSize: 12
+            Layout.topMargin: 6
+            Layout.leftMargin: 4
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.topMargin: 16
+            Layout.leftMargin: 2
+            Layout.rightMargin: 2
+
+            Text {
+                text: qsTr("锁屏时自动解锁")
+                color: theme.ink
+                font.family: theme.uiFont
+                font.pixelSize: 14
+                font.weight: Font.DemiBold
                 Layout.fillWidth: true
+            }
+
+            PfSwitch {
+                objectName: "unlockAutoSwitch"
+                darkMode: root.darkMode
+                checked: root.unlockAuto
+                accessibleLabel: qsTr("锁屏时自动解锁")
+                onToggled: val => { root.unlockAuto = val }
+            }
+        }
+
+        actionsData: [
+            PfButton {
+                objectName: "clearUnlockSecretButton"
+                visible: Boolean(root.unlockDevice && root.unlockDevice.hasUnlockSecret)
+                darkMode: root.darkMode
+                kind: "glass"
+                danger: true
+                size: "sm"
+                text: qsTr("清除")
+                onClicked: {
+                    if (root.backend && root.unlockDevice)
+                        root.backend.clearDeviceUnlockCredential(String(root.unlockDevice.deviceId))
+                    unlockConfigDialog.open = false
+                }
+            },
+            Item { Layout.fillWidth: true },
+            PfButton {
+                objectName: "cancelUnlockButton"
+                darkMode: root.darkMode
+                kind: "glass"
+                size: "sm"
+                text: qsTr("取消")
+                onClicked: unlockConfigDialog.open = false
+            },
+            PfButton {
+                id: saveUnlockBtn
+                objectName: "saveUnlockButton"
+                darkMode: root.darkMode
+                kind: "cta"
+                size: "sm"
+                text: qsTr("保存")
+                onClicked: {
+                    if (!root.unlockDevice || !root.backend)
+                        return
+                    const secret = unlockSecretInput.text
+                    const hasSaved = Boolean(root.unlockDevice.hasUnlockSecret)
+                    if (!secret.length && !hasSaved) {
+                        root.unlockError = qsTr("请输入密码")
+                        return
+                    }
+                    root.backend.saveDeviceUnlockCredential(
+                        String(root.unlockDevice.deviceId),
+                        secret,
+                        root.unlockKind,
+                        root.unlockAuto)
+                    unlockConfigDialog.open = false
+                }
+            }
+        ]
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // Delete Device Dialog (D.del: 420px)
+    // ═════════════════════════════════════════════════════════════
+    PfDialog {
+        id: deleteDeviceDialog
+        objectName: "deleteDeviceDialog"
+        darkMode: root.darkMode
+        dialogWidth: 420
+        backdropSource: root.activeBackdrop
+        title: qsTr("删除设备")
+        description: qsTr("将清除该设备的连接记录和配对码。")
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.topMargin: 16
+            implicitHeight: delSummaryRow.implicitHeight + 24
+            radius: 16
+            color: theme.field
+            border.width: 1
+            border.color: theme.hair
+
+            RowLayout {
+                id: delSummaryRow
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 14
                 spacing: 12
 
                 Rectangle {
-                    Layout.alignment: Qt.AlignVCenter
-                    implicitWidth: 36
-                    implicitHeight: 36
-                    radius: 10
-                    color: Qt.alpha(page.dangerFill, page.darkMode ? 0.16 : 0.11)
+                    width: 40
+                    height: 40
+                    radius: theme.rGly
+                    color: theme.field
+                    border.width: 1
+                    border.color: theme.hair
 
                     HomeIcon {
                         anchors.centerIn: parent
                         width: 18
                         height: 18
-                        glyph: "trash"
-                        ink: page.dangerInk
+                        glyph: root.platformGlyph(root.deleteTargetDevice ? root.deleteTargetDevice.platform : "")
+                        ink: theme.ink
                     }
                 }
 
-                Text {
-                    objectName: "deleteConfirmTitle"
-                    Layout.fillWidth: true
-                    Layout.alignment: Qt.AlignVCenter
-                    text: qsTr("删除设备")
-                    color: page.ink
-                    font.pixelSize: 17
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
-                }
-            }
-
-            Text {
-                objectName: "deleteConfirmMessage"
-                Layout.topMargin: 14
-                Layout.fillWidth: true
-                text: qsTr("确定要从“我的设备”中删除以下设备吗？删除后将不再保留该设备的连接记录和已保存的配对码。")
-                color: page.muted
-                font.pixelSize: 13
-                lineHeight: 1.4
-                wrapMode: Text.Wrap
-            }
-
-            Rectangle {
-                Layout.topMargin: 12
-                Layout.fillWidth: true
-                implicitHeight: summaryRow.implicitHeight + 20
-                radius: 10
-                color: page.inset
-                border.width: 1
-                border.color: page.line
-
-                RowLayout {
-                    id: summaryRow
-                    anchors.fill: parent
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 12
-                    anchors.topMargin: 10
-                    anchors.bottomMargin: 10
-                    spacing: 10
-
-                    Rectangle {
-                        Layout.alignment: Qt.AlignVCenter
-                        implicitWidth: 32
-                        implicitHeight: 32
-                        radius: 8
-                        color: page.well
-                        border.color: page.line
-
-                        HomeIcon {
-                            objectName: "deleteConfirmDeviceIcon"
-                            anchors.centerIn: parent
-                            width: 16
-                            height: 16
-                            glyph: page.platformGlyph(page.pendingDeletePlatform)
-                            ink: page.ink
-                        }
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignVCenter
-                        spacing: 2
-
-                        Text {
-                            objectName: "deleteConfirmDeviceName"
-                            Layout.fillWidth: true
-                            text: page.pendingDeleteHostName
-                            color: page.ink
-                            font.pixelSize: 14
-                            font.weight: Font.DemiBold
-                            elide: Text.ElideRight
-                        }
-
-                        Text {
-                            objectName: "deleteConfirmDeviceCode"
-                            Layout.fillWidth: true
-                            text: page.grouped(page.pendingDeleteDeviceId)
-                            color: page.muted
-                            font.pixelSize: 12
-                            font.letterSpacing: 0.4
-                            elide: Text.ElideRight
-                        }
-                    }
-                }
-            }
-
-            RowLayout {
-                Layout.topMargin: 18
-                Layout.fillWidth: true
-                spacing: 10
-
-                Item { Layout.fillWidth: true }
-
-                Button {
-                    id: cancelDeleteButton
-                    objectName: "cancelDeleteButton"
-                    implicitWidth: 84
-                    implicitHeight: 36
-                    hoverEnabled: true
-                    focusPolicy: Qt.TabFocus
-                    KeyNavigation.tab: confirmDeleteButton
-                    KeyNavigation.backtab: confirmDeleteButton
-                    text: qsTr("取消")
-                    contentItem: Text {
-                        text: cancelDeleteButton.text
-                        color: page.ink
-                        font.pixelSize: 13
-                        font.weight: Font.Medium
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 9
-                        color: cancelDeleteButton.down
-                               ? page.localButtonHover
-                               : (cancelDeleteButton.hovered ? page.inset : page.well)
-                        border.width: 1
-                        border.color: cancelDeleteButton.visualFocus ? page.accent : page.line
-                    }
-                    HoverHandler { cursorShape: Qt.PointingHandCursor }
-                    Keys.onReturnPressed: clicked()
-                    Keys.onEnterPressed: clicked()
-                    onClicked: deleteConfirmDialog.close()
-                }
-
-                Button {
-                    id: confirmDeleteButton
-                    objectName: "confirmDeleteButton"
-                    readonly property color fill: down
-                                                  ? page.dangerDown
-                                                  : (hovered ? page.dangerHover : page.dangerFill)
-                    implicitWidth: 84
-                    implicitHeight: 36
-                    hoverEnabled: true
-                    focusPolicy: Qt.TabFocus
-                    KeyNavigation.tab: cancelDeleteButton
-                    KeyNavigation.backtab: cancelDeleteButton
-                    text: qsTr("删除")
-                    contentItem: Text {
-                        text: confirmDeleteButton.text
-                        color: "#ffffff"
-                        font.pixelSize: 13
-                        font.weight: Font.DemiBold
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 9
-                        color: confirmDeleteButton.fill
-                        border.width: confirmDeleteButton.visualFocus ? 1 : 0
-                        border.color: page.ink
-                    }
-                    HoverHandler { cursorShape: Qt.PointingHandCursor }
-                    Keys.onReturnPressed: clicked()
-                    Keys.onEnterPressed: clicked()
-                    onClicked: page.confirmDeviceDeletion()
-                }
-            }
-        }
-    }
-
-    // 本地加密远程解锁凭据配置弹窗（Windows DPAPI 仅存本机，绝不上传或落被控端）
-    Popup {
-        id: unlockConfigDialog
-        objectName: "unlockConfigDialog"
-        parent: page
-        modal: true
-        dim: true
-        focus: true
-        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        width: Math.min(420, Math.max(300, page.width - 48))
-        x: Math.round((page.width - width) / 2)
-        y: Math.round((page.height - height) / 2)
-        padding: 20
-
-        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, page.darkMode ? 0.56 : 0.34) }
-
-        onClosed: {
-            unlockSecretInput.text = ""
-            page.unlockEditShowSecret = false
-            page.unlockEditFeedback = ""
-        }
-
-        background: Rectangle {
-            radius: 14
-            color: page.popupBg
-            border.width: 1
-            border.color: page.popupBorder
-        }
-
-        contentItem: ColumnLayout {
-            spacing: 12
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                HomeIcon { width: 18; height: 18; glyph: "key"; ink: page.accent }
-                Text {
-                    Layout.fillWidth: true
-                    text: qsTr("远程解锁设置 · %1").arg(page.unlockEditHostName)
-                    color: page.ink
-                    font.pixelSize: 16
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
-                }
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("密码仅通过 Windows DPAPI 加密保存在本机并强绑定该设备证书指纹，绝不保存在远端电脑。被控端需启用 SYSTEM 系统服务才能操作锁屏。")
-                color: page.muted
-                font.pixelSize: 12
-                lineHeight: 1.35
-                wrapMode: Text.Wrap
-            }
-
-            // 凭据类型：系统密码 / Windows PIN
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                Repeater {
-                    model: [
-                        { id: "password", label: qsTr("系统密码（输完回车）") },
-                        { id: "pin", label: qsTr("Windows PIN 码") }
-                    ]
-                    delegate: AbstractButton {
-                        id: kindChip
-                        required property var modelData
-                        readonly property bool selected: page.unlockEditKind === modelData.id
-                        objectName: "unlockKind-" + modelData.id
-                        Layout.fillWidth: true
-                        implicitHeight: 34
-                        hoverEnabled: true
-                        background: Rectangle {
-                            radius: 8
-                            color: kindChip.selected ? Qt.alpha(page.accent, page.darkMode ? 0.22 : 0.12) : page.well
-                            border.width: kindChip.selected ? 1.5 : 1
-                            border.color: kindChip.selected ? page.accent : page.line
-                        }
-                        contentItem: Text {
-                            text: kindChip.modelData.label
-                            color: kindChip.selected ? page.accent : page.ink
-                            font.pixelSize: 12
-                            font.weight: kindChip.selected ? Font.DemiBold : Font.Normal
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        HoverHandler { cursorShape: Qt.PointingHandCursor }
-                        onClicked: page.unlockEditKind = kindChip.modelData.id
-                    }
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 6
-                RemoteTextField {
-                    id: unlockSecretInput
-                    objectName: "unlockSecretInput"
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 40
-                    font.pixelSize: 14
-                    maximumLength: 128
-                    placeholderText: page.unlockEditHasSecret
-                        ? qsTr("已保存（留空保持不变，或输入新密码/PIN）")
-                        : (page.unlockEditKind === "pin" ? qsTr("输入远端 Windows PIN 码") : qsTr("输入远端 Windows 登录密码"))
-                    echoMode: page.unlockEditShowSecret ? TextInput.Normal : TextInput.Password
-                    passwordMaskDelay: 0
-                    inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
-                }
-                ToolButton {
-                    implicitWidth: 36
-                    implicitHeight: 40
-                    hoverEnabled: true
-                    contentItem: Item {
-                        HomeIcon {
-                            anchors.centerIn: parent
-                            width: 16
-                            height: 16
-                            glyph: page.unlockEditShowSecret ? "eye" : "eye-off"
-                            ink: page.muted
-                        }
-                    }
-                    background: Rectangle {
-                        radius: 9
-                        color: parent.hovered ? page.inset : page.well
-                        border.color: page.line
-                    }
-                    onClicked: page.unlockEditShowSecret = !page.unlockEditShowSecret
-                }
-            }
-
-            // 自动解锁开关（默认开启）
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 2
-                    Text { text: qsTr("连上锁屏时自动解锁"); color: page.ink; font.pixelSize: 13; font.weight: Font.Medium }
-                    Text { text: qsTr("每次锁屏仅自动尝试 1 次，失败立即停止防账号锁定"); color: page.muted; font.pixelSize: 11 }
-                }
-                Switch {
-                    id: autoUnlockSwitch
-                    objectName: "autoUnlockSwitch"
-                    checked: page.unlockEditAutoUnlock
-                    onToggled: page.unlockEditAutoUnlock = checked
-                }
-            }
 
-            Text {
-                visible: page.unlockEditFeedback.length > 0
-                Layout.fillWidth: true
-                text: page.unlockEditFeedback
-                color: page.warning
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.topMargin: 4
-                spacing: 8
-
-                Button {
-                    objectName: "clearUnlockSecretButton"
-                    visible: page.unlockEditHasSecret
-                    implicitHeight: 34
-                    text: qsTr("清除已保存")
-                    contentItem: Text {
-                        text: parent.text
-                        color: page.dangerInk
-                        font.pixelSize: 12
-                        font.weight: Font.Medium
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 8
-                        color: parent.hovered ? Qt.alpha(page.dangerFill, 0.14) : "transparent"
-                        border.color: Qt.alpha(page.dangerInk, 0.45)
-                    }
-                    onClicked: {
-                        if (typeof page.backend.clearDeviceUnlockCredential === "function")
-                            page.backend.clearDeviceUnlockCredential(page.unlockEditDeviceId)
-                        unlockConfigDialog.close()
-                    }
-                }
-
-                Item { Layout.fillWidth: true }
-
-                Button {
-                    implicitWidth: 72
-                    implicitHeight: 34
-                    text: qsTr("取消")
-                    contentItem: Text {
-                        text: parent.text
-                        color: page.ink
-                        font.pixelSize: 13
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 8
-                        color: parent.hovered ? page.inset : page.well
-                        border.color: page.line
-                    }
-                    onClicked: unlockConfigDialog.close()
-                }
-
-                Button {
-                    objectName: "saveUnlockSecretButton"
-                    implicitWidth: 80
-                    implicitHeight: 34
-                    text: qsTr("保存")
-                    contentItem: Text {
-                        text: parent.text
-                        color: page.contrastingInk(page.accent)
-                        font.pixelSize: 13
+                    Text {
+                        text: root.deviceDisplayName(root.deleteTargetDevice)
+                        color: theme.ink
+                        font.family: theme.uiFont
+                        font.pixelSize: 14
                         font.weight: Font.DemiBold
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
                     }
-                    background: Rectangle {
-                        radius: 8
-                        color: page.accent
-                    }
-                    onClicked: {
-                        const sec = unlockSecretInput.text
-                        if (!sec.length && !page.unlockEditHasSecret) {
-                            page.unlockEditFeedback = qsTr("请输入解锁密码或 PIN 码")
-                            return
-                        }
-                        if (typeof page.backend.saveDeviceUnlockCredential === "function") {
-                            const ok = page.backend.saveDeviceUnlockCredential(
-                                page.unlockEditDeviceId, sec, page.unlockEditKind, page.unlockEditAutoUnlock)
-                            if (!ok) {
-                                page.unlockEditFeedback = qsTr("密码格式无效（不能为空或超过 128 字节）")
-                                return
-                            }
-                        }
-                        unlockConfigDialog.close()
+
+                    Text {
+                        text: root.deleteTargetDevice ? root.groupDigits(root.deleteTargetDevice.deviceId) : ""
+                        color: theme.muted
+                        font.family: theme.uiFont
+                        font.pixelSize: 12
+                        font.features: ({ "tnum": 1 })
                     }
                 }
             }
         }
+
+        actionsData: [
+            Item { Layout.fillWidth: true },
+            PfButton {
+                objectName: "cancelDeleteDeviceButton"
+                darkMode: root.darkMode
+                kind: "glass"
+                size: "sm"
+                text: qsTr("取消")
+                onClicked: deleteDeviceDialog.open = false
+            },
+            PfButton {
+                objectName: "confirmDeleteDeviceButton"
+                darkMode: root.darkMode
+                kind: "cta"
+                danger: true
+                size: "sm"
+                text: qsTr("删除")
+                onClicked: {
+                    if (root.backend && root.deleteTargetDevice) {
+                        const delId = String(root.deleteTargetDevice.deviceId)
+                        root.backend.removeDevice(delId)
+                        if (root.selectedKey === "dev:" + delId)
+                            root.userChoseView = false
+                    }
+                    deleteDeviceDialog.open = false
+                    root.syncDefaultSelection()
+                }
+            }
+        ]
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // Pairing Code Expired Dialog (D.pairExpired: 440px)
+    // ═════════════════════════════════════════════════════════════
+    PfDialog {
+        id: pairExpiredDialog
+        objectName: "pairExpiredDialog"
+        darkMode: root.darkMode
+        dialogWidth: 440
+        backdropSource: root.activeBackdrop
+        open: root.pairExpiredId.length > 0
+        title: qsTr("配对码已失效")
+        description: qsTr("请重新输入。")
+        onOpenChanged: {
+            if (open) {
+                expiredPairInput.text = ""
+                Qt.callLater(() => expiredPairInput.forceInputFocus())
+            }
+        }
+        onClosed: {
+            if (root.backend && typeof root.backend.dismissPairExpired === "function")
+                root.backend.dismissPairExpired()
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.topMargin: 16
+            Layout.bottomMargin: 14
+            implicitHeight: expSummaryRow.implicitHeight + 24
+            radius: 16
+            color: theme.field
+            border.width: 1
+            border.color: theme.hair
+
+            RowLayout {
+                id: expSummaryRow
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 14
+                spacing: 12
+
+                Rectangle {
+                    width: 40
+                    height: 40
+                    radius: theme.rGly
+                    color: theme.field
+                    border.width: 1
+                    border.color: theme.hair
+
+                    HomeIcon {
+                        anchors.centerIn: parent
+                        width: 18
+                        height: 18
+                        glyph: root.platformGlyph(root.pairExpiredDevice ? root.pairExpiredDevice.platform : "")
+                        ink: theme.ink
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    Text {
+                        text: root.deviceDisplayName(root.pairExpiredDevice)
+                        color: theme.ink
+                        font.family: theme.uiFont
+                        font.pixelSize: 14
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+
+                    Text {
+                        text: root.groupDigits(root.pairExpiredId)
+                        color: theme.muted
+                        font.family: theme.uiFont
+                        font.pixelSize: 12
+                        font.features: ({ "tnum": 1 })
+                    }
+                }
+            }
+        }
+
+        PfTextField {
+            id: expiredPairInput
+            objectName: "pairExpiredInput"
+            Layout.fillWidth: true
+            darkMode: root.darkMode
+            iconGlyph: "key"
+            tabularNums: true
+            maximumLength: 9
+            placeholderText: qsTr("8 位配对码")
+            onAccepted: reconnectExpiredBtn.clicked()
+        }
+
+        actionsData: [
+            Item { Layout.fillWidth: true },
+            PfButton {
+                objectName: "cancelPairExpiredButton"
+                darkMode: root.darkMode
+                kind: "glass"
+                size: "sm"
+                text: qsTr("取消")
+                onClicked: {
+                    if (root.backend && typeof root.backend.dismissPairExpired === "function")
+                        root.backend.dismissPairExpired()
+                }
+            },
+            PfButton {
+                id: reconnectExpiredBtn
+                objectName: "confirmPairExpiredButton"
+                darkMode: root.darkMode
+                kind: "cta"
+                size: "sm"
+                enabled: root.cleanAlphaNum(expiredPairInput.text).length === 8
+                text: qsTr("连接")
+                onClicked: {
+                    const cleanCode = root.cleanAlphaNum(expiredPairInput.text)
+                    if (cleanCode.length === 8 && root.backend)
+                        root.backend.updateDevicePairingCodeAndReconnect(root.pairExpiredId, cleanCode)
+                }
+            }
+        ]
     }
 }

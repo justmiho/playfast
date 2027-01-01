@@ -171,11 +171,25 @@ int main()
               "https://api.openai.com/v1");
         CHECK(clean_ascii_field("sk\xE2\x80\x93test\xE2\x80\x94" "123\xE2\x80\x8B") == "sk-test-123");
 
+        CHECK(clamp_context_max_tokens(0) == kDefaultContextMaxTokens);
+        CHECK(clamp_context_max_tokens(-5) == kDefaultContextMaxTokens);
+        CHECK(clamp_context_max_tokens(4096) == kMinContextMaxTokens);
+        CHECK(clamp_context_max_tokens(204800) == 204800);
+        CHECK(clamp_context_max_tokens(262144) == 262144);
+        CHECK(clamp_context_max_tokens(9999999) == kMaxContextMaxTokens);
+
+        AgentSettingsData cfg_def;
+        const std::string def_payload = build_remote_config_payload_json(cfg_def, "k", "", true);
+        auto def_pj = pf::json::parse(def_payload);
+        CHECK(def_pj.has_value());
+        CHECK(def_pj->find("playfast")->get_int("context_max_tokens") == 131072);
+
         AgentSettingsData cfg;
         cfg.dialect = "gemini_live";
         cfg.capture_max_edge = 100;
         cfg.capture_jpeg_quality = 999;
         cfg.max_steps_per_task = 240;
+        cfg.context_max_tokens = 262144;
         cfg.click_hover_ms = 35;
         cfg.click_hold_ms = 50;
         cfg.remote_esc_stop = true;
@@ -186,8 +200,24 @@ int main()
         CHECK(pj->find("capture")->get_int("max_edge") == 640);
         CHECK(pj->find("capture")->get_int("jpeg_quality") == 95);
         CHECK(pj->find("playfast")->get_int("max_steps_per_task") == 240);
+        CHECK(pj->find("playfast")->get_int("context_max_tokens") == 262144);
         CHECK(pj->find("playfast")->get_int("click_hold_ms") == 50);
         CHECK(pj->find("playfast")->get_bool("remote_esc_stop") == true);
+
+        const std::string patch_ctx = build_playfast_patch_json(160, 30, 45, false, true, 204800);
+        auto patch_pj = pf::json::parse(patch_ctx);
+        CHECK(patch_pj.has_value());
+        CHECK(patch_pj->find("playfast")->get_int("context_max_tokens") == 204800);
+
+        const std::string norm_keep = normalize_agent_settings_envelope_json(R"({"contextMaxTokens":262144})");
+        auto norm_keep_pj = pf::json::parse(norm_keep);
+        CHECK(norm_keep_pj.has_value());
+        CHECK(norm_keep_pj->get_int("contextMaxTokens") == 262144);
+
+        const std::string norm_low = normalize_agent_settings_envelope_json(R"({"contextMaxTokens":2048})");
+        auto norm_low_pj = pf::json::parse(norm_low);
+        CHECK(norm_low_pj.has_value());
+        CHECK(norm_low_pj->get_int("contextMaxTokens") == kMinContextMaxTokens);
 
         CHECK(sanitize_model_display_text(R"(string="true">我啥都能干点儿)") == "我啥都能干点儿");
         CHECK(sanitize_model_display_text(
@@ -285,20 +315,23 @@ int main()
         CHECK(tr.state().awaiting_voice_deadline_ms == 2500 + expected_asr_timeout);
 
         const std::string home_qml = read_utf8_file(repo_root / "app" / "HomePage.qml");
+        const std::string theme_qml = read_utf8_file(repo_root / "app" / "Theme.qml");
         CHECK(!home_qml.empty());
-        const std::string home_qml_lower = to_lower_str(home_qml);
-        const auto *tokens = contract->find("tokens");
-        CHECK(tokens != nullptr && tokens->is_object());
-        const auto *dark_tokens = tokens->find("dark");
-        const auto *light_tokens = tokens->find("light");
-        CHECK(dark_tokens != nullptr && light_tokens != nullptr);
-        const char *shared_keys[] = {"panel",   "inset",   "well",       "line",      "ink",      "muted",
-                                     "success", "caution", "warning",    "dangerFill","dangerInk"};
-        for (const char *key : shared_keys) {
-            const std::string dhex = to_lower_str(dark_tokens->get_string(key));
-            const std::string lhex = to_lower_str(light_tokens->get_string(key));
-            CHECK(!dhex.empty() && home_qml_lower.find(dhex) != std::string::npos);
-            CHECK(!lhex.empty() && home_qml_lower.find(lhex) != std::string::npos);
+        CHECK(!theme_qml.empty());
+        const std::string theme_qml_lower = to_lower_str(theme_qml);
+        const auto *lg = contract->find("liquid_glass");
+        CHECK(lg != nullptr && lg->is_object());
+        const auto *dark_lg = lg->find("dark");
+        const auto *light_lg = lg->find("light");
+        CHECK(dark_lg != nullptr && light_lg != nullptr);
+        const char *lg_keys[] = {"page",   "wall",   "ink",    "muted",  "faint",  "g1",     "g2",
+                                 "gs1",    "gs2",    "field",  "rimA",   "accent", "ok",     "warn",
+                                 "err",    "errFill","info",   "hair",   "scrim",  "menuBg", "crystalA"};
+        for (const char *key : lg_keys) {
+            const std::string dhex = to_lower_str(dark_lg->get_string(key));
+            const std::string lhex = to_lower_str(light_lg->get_string(key));
+            CHECK(!dhex.empty() && theme_qml_lower.find(dhex) != std::string::npos);
+            CHECK(!lhex.empty() && theme_qml_lower.find(lhex) != std::string::npos);
         }
 
         const auto *core_terms = contract->find("core_terms");
@@ -320,10 +353,27 @@ int main()
 
         const std::string toolbar_qml = read_utf8_file(repo_root / "app" / "RemoteToolbar.qml");
         CHECK(!toolbar_qml.empty());
-        const std::string good_expr = "latencyMs < " + std::to_string(thresholds->get_int("latency_good_below_ms"));
-        const std::string warn_expr = "latencyMs < " + std::to_string(thresholds->get_int("latency_warn_below_ms"));
-        CHECK(toolbar_qml.find(good_expr) != std::string::npos);
-        CHECK(toolbar_qml.find(warn_expr) != std::string::npos);
+        const std::string good_prop =
+            "latencyGoodBelowMs: " + std::to_string(thresholds->get_int("latency_good_below_ms"));
+        const std::string warn_prop =
+            "latencyWarnBelowMs: " + std::to_string(thresholds->get_int("latency_warn_below_ms"));
+        CHECK(theme_qml.find(good_prop) != std::string::npos);
+        CHECK(theme_qml.find(warn_prop) != std::string::npos);
+        CHECK(toolbar_qml.find("theme.latencyColor(bar.latencyMs)") != std::string::npos);
+
+        CHECK(thresholds->get_int("server_default_port") == 36881);
+        CHECK(thresholds->get_int("server_default_https_port") == 443);
+        const std::string auth_dlg_qml = read_utf8_file(repo_root / "app" / "ServerAuthDialog.qml");
+        const std::string main_qml = read_utf8_file(repo_root / "app" / "Main.qml");
+        CHECK(!auth_dlg_qml.empty() && !main_qml.empty());
+        const auto *auth_terms = contract->find("server_auth_terms");
+        CHECK(auth_terms != nullptr && auth_terms->is_array());
+        for (const auto &t : auth_terms->as_array()) {
+            const std::string term = t.as_string();
+            CHECK(!term.empty()
+                  && (settings_qml.find(term) != std::string::npos || home_qml.find(term) != std::string::npos
+                      || auth_dlg_qml.find(term) != std::string::npos || main_qml.find(term) != std::string::npos));
+        }
 
         // Stream resolution mode & bitrate contract parity
         CHECK(static_cast<uint32_t>(thresholds->get_int("stream_min_bitrate_kbps")) == kStreamMinBitrateKbps);
@@ -349,12 +399,51 @@ int main()
             const std::string d = v.as_string();
             CHECK(normalize_dialect(d) == d);
         }
+        const auto *tfs = contract->find("agent_thinking_formats");
+        CHECK(tfs != nullptr && tfs->is_array());
+        for (const auto &v : tfs->as_array()) {
+            const std::string tf = v.as_string();
+            CHECK(normalize_thinking_format(tf) == tf);
+        }
+        const auto *all_efforts = contract->find("agent_reasoning_efforts");
+        CHECK(all_efforts != nullptr && all_efforts->is_array());
+        for (const auto &v : all_efforts->as_array()) {
+            const std::string ef = v.as_string();
+            CHECK(normalize_fast_reasoning_effort(ef) == ef);
+            CHECK(normalize_slow_reasoning_effort(ef) == ef);
+        }
         const auto *efforts = contract->find("slow_reasoning_efforts");
         CHECK(efforts != nullptr && efforts->is_array());
         for (const auto &v : efforts->as_array()) {
             const std::string ef = v.as_string();
             CHECK(normalize_slow_reasoning_effort(ef) == ef);
         }
+
+        CHECK(normalize_agent_settings_envelope_json(R"({"contextMaxTokens":2147483648})")
+                  .find(R"("contextMaxTokens":1048576)")
+              != std::string::npos);
+        CHECK(normalize_agent_settings_envelope_json(R"({"contextMaxTokens":4294967296})")
+                  .find(R"("contextMaxTokens":1048576)")
+              != std::string::npos);
+        CHECK(sanitize_model_display_text("正在点击<｜DSML|invoke name=\"click\">按钮") == "正在点击按钮");
+        CHECK(sanitize_model_display_text("正在点击按钮<｜｜DSML｜｜ invoke name=\"click") == "正在点击按钮");
+
+        const std::string agent_settings_qml = read_utf8_file(repo_root / "app" / "AgentSettingsPanel.qml");
+        CHECK(!agent_settings_qml.empty());
+        CHECK(agent_settings_qml.find("打开记忆文件") != std::string::npos);
+        CHECK(toolbar_qml.find("隐私屏") != std::string::npos);
+        CHECK(thresholds->get_int("agent_min_context_tokens") == kMinContextMaxTokens);
+        CHECK(thresholds->get_int("agent_max_context_tokens") == kMaxContextMaxTokens);
+        CHECK(thresholds->get_int("agent_default_context_tokens") == kDefaultContextMaxTokens);
+        const auto *ctx_presets = contract->find("agent_context_window_presets_tokens");
+        CHECK(ctx_presets != nullptr && ctx_presets->is_array() && !ctx_presets->as_array().empty());
+        for (const auto &pv : ctx_presets->as_array()) {
+            const int64_t pk = pv.as_int() / 1024;
+            CHECK(agent_settings_qml.find(std::to_string(pk)) != std::string::npos);
+        }
+        CHECK(theme_qml_lower.find("#ff05070c") != std::string::npos);
+        CHECK(theme_qml_lower.find("#ffeef1f8") != std::string::npos);
+        CHECK(settings_qml.find("Theme") != std::string::npos);
     }
 #endif
 
@@ -680,6 +769,8 @@ int main()
         CHECK(dp->get_string("token") == "plain-fast-k");
         const auto *pf_node = dp->find("playfast");
         CHECK(pf_node != nullptr && pf_node->get_bool("playbook_enabled") == true);
+        const auto *fast_node = pf_node->find("fast_llm");
+        CHECK(fast_node != nullptr && fast_node->get_string("reasoning_effort") == "disabled");
         const auto *slow_node = pf_node->find("slow_llm");
         CHECK(slow_node != nullptr && slow_node->get_bool("enabled") == true);
         CHECK(slow_node->get_string("url") == "https://openrouter.ai/api/v1");
@@ -687,6 +778,30 @@ int main()
         CHECK(slow_node->get_string("token") == "plain-slow-k");
         CHECK(slow_node->get_string("reasoning_effort") == "high");
         CHECK(dual_payload.find("ENC_UNUSED") == std::string::npos);
+
+        // Verify model thinking capability inference (forced-thinking GLM-5.3 vs disable-capable DeepSeek Flash vs non-thinking Qwen2.5-VL)
+        const auto prof_ds = infer_model_thinking_profile("tencent-deepseek-v4.1-flash-1214", "deepseek", "auto", "https://aihub.example.com/v1");
+        CHECK(prof_ds.supports_thinking && prof_ds.supports_disable && prof_ds.resolved_format == "deepseek");
+        const auto prof_glm53 = infer_model_thinking_profile("glm-5.3-flash", "deepseek", "auto", "https://open.bigmodel.cn/api/paas/v4");
+        CHECK(prof_glm53.supports_thinking && !prof_glm53.supports_disable);
+        const auto prof_q25 = infer_model_thinking_profile("qwen2.5-vl-72b", "deepseek", "auto", "https://dashscope.aliyuncs.com/compatible-mode/v1");
+        CHECK(!prof_q25.supports_thinking);
+        // LAN / local proxy forwarding proprietary cloud models must use vendor profile rather than `vllm`,
+        // while open-weights LAN models resolve to `vllm` 1:1 with Python `llm_dialect.py`.
+        const auto prof_lan_vllm = infer_model_thinking_profile("qwen-fast", "deepseek", "auto", "http://192.168.1.50:8000/v1");
+        CHECK(prof_lan_vllm.resolved_format == "vllm" && prof_lan_vllm.supports_thinking);
+        const auto prof_lan_gpt4o = infer_model_thinking_profile("gpt-4o", "deepseek", "auto", "http://192.168.1.50:3000/v1");
+        CHECK(prof_lan_gpt4o.resolved_format == "none" && !prof_lan_gpt4o.supports_thinking);
+        const auto prof_local_glm53 = infer_model_thinking_profile("glm-5.3-flash", "deepseek", "auto", "http://127.0.0.1:3000/v1");
+        CHECK(prof_local_glm53.resolved_format == "openai" && !prof_local_glm53.supports_disable);
+        // Effort snapping ensures switching models never leaves a dangling unselected effort
+        CHECK(snap_effort_to_profile("disabled", prof_glm53, false) == "low");
+        CHECK(snap_effort_to_profile("medium", prof_ds, false) == "low");
+        CHECK(snap_effort_to_profile("medium", prof_ds, true) == "high");
+        const auto prof_k25 = infer_model_thinking_profile("kimi-k2.5", "deepseek", "auto", "https://api.moonshot.cn/v1");
+        CHECK(snap_effort_to_profile("low", prof_k25, true) == "default");
+        CHECK(build_openai_models_url("https://api.openai.com/v1/responses") == "https://api.openai.com/v1/models");
+        CHECK(build_openai_models_url("https://api.anthropic.com/v1/messages") == "https://api.anthropic.com/v1/models");
 
         // Selecting a Realtime / Gemini Live primary model auto-collapses Slow Brain!
         multi.fast_provider_id = "ch_live";
@@ -905,6 +1020,101 @@ int main()
             CHECK(fx_cur.size() == 1);
             CHECK(r.state().playbook_toast_id.empty());
         }
+    }
+
+    // 10. Server gateway bundle parser & email/username/password/code validation
+    {
+        const auto b1 = parse_server_bundle_input("pf.example.com");
+        CHECK(b1.ok && b1.use_tls && b1.host == "pf.example.com" && b1.port == 443
+              && b1.normalized_address == "pf.example.com");
+
+        const auto b2 = parse_server_bundle_input("https://pf.example.com:8443#inv=pfi-abcd-1234");
+        CHECK(b2.ok && b2.use_tls);
+        CHECK(b2.host == "pf.example.com" && b2.port == 8443);
+        CHECK(b2.normalized_address == "pf.example.com:8443");
+        CHECK(b2.invite_code == "PFI-ABCD-1234");
+
+        const auto b_loop = parse_server_bundle_input("http://127.0.0.1:36882");
+        CHECK(b_loop.ok && !b_loop.use_tls && b_loop.host == "127.0.0.1" && b_loop.port == 36882
+              && b_loop.normalized_address == "http://127.0.0.1:36882");
+
+        const auto b_legacy = parse_server_bundle_input("pfk_0123456789abcdef0123456789abcdef@pf.example.com");
+        CHECK(!b_legacy.ok);
+
+        std::string canonical_email;
+        CHECK(is_valid_account_email_input("  Alice.Dev+1@Gmail.COM ", canonical_email)
+              && canonical_email == "alice.dev+1@gmail.com");
+        CHECK(!is_valid_account_email_input("alice_no_domain", canonical_email));
+        CHECK(!is_valid_account_email_input("alice@nodot", canonical_email));
+
+        std::string canonical;
+        CHECK(is_valid_account_username_input("  Alice@Example.com ", canonical) && canonical == "alice@example.com");
+        CHECK(is_valid_account_username_input("  admin ", canonical) && canonical == "admin");
+        CHECK(!is_valid_account_username_input("ab", canonical));
+        CHECK(!is_valid_account_username_input("_alice", canonical));
+
+        std::string code6;
+        CHECK(is_valid_email_verification_code_input(" 482910 ", code6) && code6 == "482910");
+        CHECK(!is_valid_email_verification_code_input("12345", code6));
+        CHECK(!is_valid_email_verification_code_input("12a456", code6));
+
+        CHECK(is_valid_account_password_input("StrongPass#2026"));
+        CHECK(!is_valid_account_password_input("short7"));
+        CHECK(!is_valid_account_password_input("bad\npass123"));
+
+        CHECK(build_server_web_portal_url("pf.example.com") == "https://pf.example.com/");
+        CHECK(build_server_web_portal_url("pf.example.com#inv=PFI-1234-5678") == "https://pf.example.com/");
+        CHECK(build_server_web_portal_url("http://127.0.0.1:36882") == "http://127.0.0.1:36882/");
+        CHECK(build_server_web_portal_url("").empty());
+    }
+
+    // 11. Shared UI state helpers (device search, input block messages, relay status, connection stage, goal round)
+    {
+        CHECK(device_matches_query("612970771", "AlpsPC", ""));
+        CHECK(device_matches_query("612970771", "AlpsPC", "alps"));
+        CHECK(device_matches_query("612970771", "AlpsPC", "612 970"));
+        CHECK(device_matches_query("612 970 771", "AlpsPC", "612970"));
+        CHECK(device_matches_query("905112348", "家里台式机", "台式"));
+        CHECK(!device_matches_query("612970771", "AlpsPC", "macbook"));
+
+        CHECK(format_input_block_message(false, kInputBlockElevated, 0).empty());
+        CHECK(format_input_block_message(true, kInputBlockNone, 0).empty());
+        CHECK(format_input_block_message(true, kInputBlockLocalUser, 4200).find("5s") != std::string::npos);
+        CHECK(format_input_block_message(true, kInputBlockLocalUser, 0).find("1s") != std::string::npos);
+        CHECK(format_input_block_message(true, kInputBlockViewOnly, 0).find("仅观看") != std::string::npos);
+        CHECK(format_input_block_message(true, kInputBlockElevated, 0).find("UIPI") != std::string::npos);
+        CHECK(format_input_block_message(true, kInputBlockDesktopInaccessible, 0).find("锁屏") != std::string::npos);
+        CHECK(format_input_block_message(true, 99, 0).find("暂停") != std::string::npos);
+
+        CHECK(compute_relay_status(false, false, false) == "unconfigured");
+        CHECK(compute_relay_status(false, true, true) == "unconfigured");
+        CHECK(compute_relay_status(true, false, false) == "connecting");
+        CHECK(compute_relay_status(true, true, false) == "online");
+        CHECK(compute_relay_status(true, true, true) == "online");
+        CHECK(compute_relay_status(true, false, true) == "unavailable");
+
+        CHECK(compute_connection_stage(false, false, false) == "idle");
+        CHECK(compute_connection_stage(true, false, false) == "connecting");
+        CHECK(compute_connection_stage(true, true, false) == "loading_frame");
+        CHECK(compute_connection_stage(true, true, true) == "connected");
+
+        AgentReducerOptions gopts;
+        gopts.require_local_config = false;
+        AgentProtocolReducer gr(gopts);
+        gr.on_tunnel_message(5, R"({"available":true})", 100);
+        gr.on_tunnel_message(
+            1, R"({"type":"goal.updated","data":{"text":"检查渲染队列","state":"running","round":2}})", 200);
+        CHECK(gr.state().goal_text == "检查渲染队列");
+        CHECK(gr.state().goal_state == "running");
+        CHECK(gr.state().goal_round == 2);
+        auto dumped = pf::json::parse(gr.dump_state_json());
+        CHECK(dumped.has_value() && dumped->get_int("goalRound", 0) == 2);
+        gr.reset(false);
+        CHECK(gr.state().goal_round == 2);
+        CHECK(gr.state().goal_state == "paused");
+        gr.clear_goal();
+        CHECK(gr.state().goal_round == 0);
+        CHECK(gr.state().goal_text.empty());
     }
 
     std::puts("client_common_test: PASS");

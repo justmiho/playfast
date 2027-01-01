@@ -38,6 +38,7 @@
 #if defined(_WIN32)
 #  include "win/clipboard_monitor.h"
 #  include "win/d3d11_util.h"
+#  include "win/file_transfer_win.h"
 #  include "win/hw_decoder.h"
 #elif defined(__ANDROID__)
 #  include "android/mediacodec_decoder.h"
@@ -50,6 +51,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -192,6 +194,9 @@ public:
     ~RemoteSession() override
     {
 #if defined(_WIN32)
+        if (remote_pull_coord_) {
+            remote_pull_coord_->shutdown();
+        }
         clipboard_monitor_.stop();
 #endif
         stop_.store(true);
@@ -315,10 +320,15 @@ public:
             }
         }
 #if defined(_WIN32)
+        remote_pull_coord_ = std::make_shared<RemotePullCoordinator>(
+            [this](const net::FilePullRequestMsg &req) { return queue_file_pull_request(req); });
         if (params_.enable_clipboard && params_.attach_system_clipboard) {
             std::string clip_err;
-            if (!clipboard_monitor_.start([this](const std::string &utf8) { queue_clipboard_send(utf8); }, false,
-                                          clip_err)) {
+            if (!clipboard_monitor_.start_extended(
+                    [this](const std::string &utf8) { queue_clipboard_send(utf8); },
+                    [this](std::vector<uint8_t> png) { queue_clipboard_png_send(std::move(png)); },
+                    [this](const std::vector<std::wstring> &paths) { queue_clipboard_files_send(paths); },
+                    false, clip_err)) {
                 log(PF_LOG_WARNING, "session: clipboard monitor unavailable (%s); continuing without local sync",
                     clip_err.c_str());
             }
@@ -754,6 +764,102 @@ public:
         return PF_OK;
     }
 
+    pf_result set_privacy_screen(bool enabled) override
+    {
+        if (!connected_.load(std::memory_order_acquire)) {
+            return PF_ERR_CONNECTION;
+        }
+        if (!privacy_screen_supported_.load(std::memory_order_acquire)) {
+            return PF_ERR_UNSUPPORTED;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+            pending_set_privacy_ = net::SetPrivacyScreenMsg{enabled};
+        }
+        return PF_OK;
+    }
+
+    pf_result send_dropped_paths(const std::vector<std::string> &utf8_paths) override
+    {
+#if defined(_WIN32)
+        if (utf8_paths.empty()) {
+            return PF_ERR_INVALID_ARGUMENT;
+        }
+        if (!connected_.load(std::memory_order_acquire)) {
+            return PF_ERR_CONNECTION;
+        }
+        std::vector<LocalResolvedFileEntry> entries;
+        uint64_t total_bytes = 0;
+        if (!build_transfer_entries_from_utf8_paths(utf8_paths, entries, total_bytes) || entries.empty()) {
+            return PF_ERR_NOT_FOUND;
+        }
+
+        uint64_t batch_id = 0;
+        {
+            const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+            if (pending_bulk_streams_.size() + entries.size() > kMaxQueuedBulkStreams) {
+                return PF_ERR_BUSY;
+            }
+            batch_id = ++next_drop_batch_id_;
+        }
+        {
+            const std::lock_guard<std::mutex> xlock(xfer_mutex_);
+            if (!xfer_active_) {
+                xfer_active_ = true;
+                xfer_files_done_ = 0;
+                xfer_files_total_ = static_cast<uint32_t>(entries.size());
+                xfer_bytes_sent_ = 0;
+                xfer_bytes_total_ = total_bytes;
+            } else {
+                xfer_files_total_ += static_cast<uint32_t>(entries.size());
+                xfer_bytes_total_ += total_bytes;
+            }
+            sync_xfer_atomics_locked();
+        }
+
+        std::vector<net::BulkChunkPullFn> batch_pulls;
+        batch_pulls.reserve(entries.size());
+        const auto batch_count = static_cast<uint32_t>(entries.size());
+        for (uint32_t i = 0; i < batch_count; ++i) {
+            const auto &ent = entries[i];
+            net::BulkStreamHeader hdr{};
+            hdr.kind = net::BulkStreamKind::dropped_file;
+            hdr.batch_id = batch_id;
+            hdr.file_index = i;
+            hdr.batch_total_files = batch_count;
+            hdr.total_batch_bytes = total_bytes;
+            hdr.payload_bytes = ent.meta.is_dir ? 0ull : ent.meta.size_bytes;
+            hdr.mtime_unix_sec = ent.meta.mtime_unix_sec;
+            hdr.is_dir = ent.meta.is_dir;
+            hdr.rel_path_utf8 = ent.meta.rel_path_utf8;
+
+            auto inner = make_bulk_file_reader_pull_fn(
+                net::encode_bulk_dropped_file_header(hdr), ent.local_full_path, ent.meta.is_dir, hdr.payload_bytes,
+                [this](uint64_t delta) { on_drop_bytes_sent(delta); });
+            auto settled = std::make_shared<bool>(false);
+            batch_pulls.emplace_back([this, fn = std::move(inner), settled](std::vector<uint8_t> &chunk,
+                                                                            bool &eof) mutable -> bool {
+                const bool ok = fn(chunk, eof);
+                if ((!ok || eof) && !*settled) {
+                    *settled = true;
+                    on_drop_entry_finished();
+                }
+                return ok;
+            });
+        }
+        {
+            const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+            for (auto &fn : batch_pulls) {
+                pending_bulk_streams_.push_back(std::move(fn));
+            }
+        }
+        return PF_OK;
+#else
+        (void)utf8_paths;
+        return PF_ERR_UNSUPPORTED;
+#endif
+    }
+
     void stats(pf_session_stats &out) const override
     {
         out.connected = connected_.load() ? 1u : 0u;
@@ -790,6 +896,13 @@ public:
         out.remote_can_unlock = remote_can_unlock_.load(std::memory_order_acquire) ? 1u : 0u;
         out.unlock_result_serial = unlock_result_serial_.load(std::memory_order_acquire);
         out.unlock_result_status = unlock_result_status_.load(std::memory_order_acquire);
+        out.privacy_screen_supported = privacy_screen_supported_.load(std::memory_order_acquire) ? 1u : 0u;
+        out.privacy_screen_enabled = privacy_screen_enabled_.load(std::memory_order_acquire) ? 1u : 0u;
+        out.transfer_active = transfer_active_.load(std::memory_order_acquire) ? 1u : 0u;
+        out.transfer_progress_permille = transfer_progress_permille_.load(std::memory_order_acquire);
+        out.transfer_files_done = transfer_files_done_.load(std::memory_order_acquire);
+        out.transfer_files_total = transfer_files_total_.load(std::memory_order_acquire);
+        out.transfer_completed_serial = transfer_completed_serial_.load(std::memory_order_acquire);
 
         {
             const std::lock_guard<std::mutex> lock(input_state_mutex_);
@@ -883,6 +996,36 @@ private:
         active_unlock_req_id_.store(0, std::memory_order_release);
         remote_locked_.store(false, std::memory_order_release);
         remote_can_unlock_.store(false, std::memory_order_release);
+        privacy_screen_supported_.store(false, std::memory_order_release);
+        privacy_screen_enabled_.store(false, std::memory_order_release);
+        {
+            const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+            pending_set_privacy_.reset();
+#if defined(_WIN32)
+            pending_file_manifest_tx_.reset();
+            pending_pull_requests_tx_.clear();
+            pending_bulk_streams_.clear();
+#endif
+        }
+#if defined(_WIN32)
+        {
+            const std::lock_guard<std::mutex> xlock(xfer_mutex_);
+            xfer_active_ = false;
+            xfer_files_done_ = 0;
+            xfer_files_total_ = 0;
+            xfer_bytes_sent_ = 0;
+            xfer_bytes_total_ = 0;
+            sync_xfer_atomics_locked();
+        }
+        if (remote_pull_coord_) {
+            remote_pull_coord_->shutdown();
+            remote_pull_coord_ = std::make_shared<RemotePullCoordinator>(
+                [this](const net::FilePullRequestMsg &req) { return queue_file_pull_request(req); });
+        }
+        local_file_manifests_.clear();
+        inbound_bulk_demux_.clear();
+        rx_png_streams_.clear();
+#endif
     }
 
     // 接收线程：立刻擦除当前会话的双向媒体加密状态并暂停输入通道、重置音频缓冲与待发解锁请求/锁屏态。
@@ -1077,7 +1220,234 @@ private:
         unlock_result_serial_.fetch_add(1, std::memory_order_release);
     }
 
-    bool has_pending_control_tx() const
+    void on_privacy_state(const net::PrivacyStateMsg &msg)
+    {
+        privacy_screen_supported_.store(msg.supported, std::memory_order_release);
+        privacy_screen_enabled_.store(msg.supported && msg.enabled, std::memory_order_release);
+    }
+
+#if defined(_WIN32)
+    void sync_xfer_atomics_locked()
+    {
+        transfer_active_.store(xfer_active_, std::memory_order_release);
+        transfer_files_done_.store(xfer_files_done_, std::memory_order_release);
+        transfer_files_total_.store(xfer_files_total_, std::memory_order_release);
+        uint32_t pct = 0;
+        if (xfer_bytes_total_ > 0) {
+            pct = static_cast<uint32_t>(
+                std::clamp<uint64_t>((xfer_bytes_sent_ * 1000ull) / xfer_bytes_total_, 0ull, 1000ull));
+        } else if (xfer_files_total_ > 0) {
+            pct = static_cast<uint32_t>(
+                std::clamp<uint64_t>((static_cast<uint64_t>(xfer_files_done_) * 1000ull) / xfer_files_total_, 0ull,
+                                     1000ull));
+        }
+        transfer_progress_permille_.store(pct, std::memory_order_release);
+    }
+
+    void on_drop_bytes_sent(uint64_t delta)
+    {
+        const std::lock_guard<std::mutex> xlock(xfer_mutex_);
+        if (!xfer_active_) {
+            return;
+        }
+        xfer_bytes_sent_ = std::min(xfer_bytes_total_, xfer_bytes_sent_ + delta);
+        sync_xfer_atomics_locked();
+    }
+
+    void on_drop_entry_finished()
+    {
+        const std::lock_guard<std::mutex> xlock(xfer_mutex_);
+        if (!xfer_active_) {
+            return;
+        }
+        if (xfer_files_done_ < xfer_files_total_) {
+            ++xfer_files_done_;
+        }
+        if (xfer_files_done_ >= xfer_files_total_) {
+            xfer_bytes_sent_ = xfer_bytes_total_;
+            sync_xfer_atomics_locked();
+            xfer_active_ = false;
+            transfer_active_.store(false, std::memory_order_release);
+            transfer_progress_permille_.store(1000u, std::memory_order_release);
+            transfer_completed_serial_.fetch_add(1, std::memory_order_release);
+        } else {
+            sync_xfer_atomics_locked();
+        }
+    }
+
+    void queue_clipboard_png_send(std::vector<uint8_t> png_bytes)
+    {
+        if (!params_.enable_clipboard || !connected_.load(std::memory_order_acquire) || png_bytes.empty()
+            || png_bytes.size() > net::kMaxClipboardPngBytes) {
+            return;
+        }
+        std::vector<uint8_t> hdr = net::encode_bulk_clipboard_png_header(png_bytes.size());
+        if (hdr.empty()) {
+            return;
+        }
+        auto pull_fn = make_bulk_memory_pull_fn(std::move(hdr), std::move(png_bytes));
+        {
+            const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+            if (pending_bulk_streams_.size() >= kMaxQueuedBulkStreams) {
+                return;
+            }
+            pending_bulk_streams_.push_back(std::move(pull_fn));
+        }
+        clipboard_sent_.fetch_add(1);
+    }
+
+    void queue_clipboard_files_send(const std::vector<std::wstring> &local_paths)
+    {
+        if (!params_.enable_clipboard || !connected_.load(std::memory_order_acquire) || local_paths.empty()) {
+            return;
+        }
+        std::vector<LocalResolvedFileEntry> entries;
+        uint64_t total_bytes = 0;
+        if (!build_transfer_entries_from_wpaths(local_paths, entries, total_bytes) || entries.empty()) {
+            return;
+        }
+        net::FileClipboardManifestMsg manifest{};
+        if (local_file_manifests_.register_entries(entries, manifest) == 0) {
+            return;
+        }
+        const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+        pending_file_manifest_tx_ = std::move(manifest);
+    }
+
+    bool queue_file_pull_request(const net::FilePullRequestMsg &req)
+    {
+        if (!params_.enable_clipboard || !connected_.load(std::memory_order_acquire) || req.request_id == 0
+            || req.manifest_id == 0) {
+            return false;
+        }
+        const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+        if (pending_pull_requests_tx_.size() >= kMaxQueuedBulkStreams) {
+            return false;
+        }
+        pending_pull_requests_tx_.push_back(req);
+        return true;
+    }
+
+    void on_file_clipboard_manifest(const net::FileClipboardManifestMsg &msg)
+    {
+        if (!params_.enable_clipboard || !params_.attach_system_clipboard || msg.manifest_id == 0
+            || msg.entries.empty() || msg.entries.size() > net::kMaxFileManifestEntries) {
+            return;
+        }
+        if (clipboard_monitor_.running() && remote_pull_coord_) {
+            clipboard_monitor_.set_remote_file_manifest(msg, remote_pull_coord_);
+        }
+    }
+
+    void on_file_pull_request(const net::FilePullRequestMsg &req)
+    {
+        if (req.request_id == 0 || req.manifest_id == 0) {
+            return;
+        }
+        net::BulkStreamHeader hdr{};
+        hdr.kind = net::BulkStreamKind::pulled_file;
+        hdr.request_id = req.request_id;
+        hdr.manifest_id = req.manifest_id;
+        hdr.entry_index = req.entry_index;
+
+        LocalResolvedFileEntry resolved{};
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        bool ok =
+            params_.enable_clipboard && local_file_manifests_.resolve_entry(req.manifest_id, req.entry_index, resolved);
+        if (ok && !resolved.meta.is_dir) {
+            if (!GetFileAttributesExW(resolved.local_full_path.c_str(), GetFileExInfoStandard, &fad)
+                || (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                ok = false;
+            } else {
+                resolved.meta.size_bytes =
+                    (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+            }
+        }
+
+        net::BulkChunkPullFn pull_fn;
+        if (!ok) {
+            hdr.status = 1;
+            hdr.payload_bytes = 0;
+            pull_fn = make_bulk_memory_pull_fn(net::encode_bulk_pulled_file_header(hdr), {});
+        } else {
+            hdr.status = 0;
+            hdr.payload_bytes = resolved.meta.is_dir ? 0ull : resolved.meta.size_bytes;
+            pull_fn = make_bulk_file_reader_pull_fn(net::encode_bulk_pulled_file_header(hdr), resolved.local_full_path,
+                                                    resolved.meta.is_dir, hdr.payload_bytes);
+        }
+        const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+        if (pending_bulk_streams_.size() < kMaxQueuedBulkStreams) {
+            pending_bulk_streams_.push_back(std::move(pull_fn));
+        }
+    }
+
+    void on_bulk_stream_data(int64_t stream_id, const uint8_t *data, size_t len, bool fin)
+    {
+        inbound_bulk_demux_.on_data(
+            stream_id, data, len, fin,
+            [this](int64_t sid, const net::BulkStreamHeader &hdr) -> bool {
+                if (hdr.kind == net::BulkStreamKind::clipboard_png) {
+                    if (!params_.enable_clipboard || !params_.attach_system_clipboard || hdr.payload_bytes == 0
+                        || hdr.payload_bytes > net::kMaxClipboardPngBytes || rx_png_streams_.size() >= 4) {
+                        return false;
+                    }
+                    auto &buf = rx_png_streams_[sid];
+                    buf.clear();
+                    buf.reserve(static_cast<size_t>(std::min<uint64_t>(hdr.payload_bytes, 4u * 1024u * 1024u)));
+                    return true;
+                }
+                if (hdr.kind == net::BulkStreamKind::pulled_file) {
+                    if (!params_.enable_clipboard || !remote_pull_coord_) {
+                        return false;
+                    }
+                    remote_pull_coord_->on_remote_pull_header(sid, hdr);
+                    return true;
+                }
+                return false;
+            },
+            [this](int64_t sid, const net::BulkStreamHeader &hdr, const uint8_t *chunk, size_t chunk_len,
+                   bool is_fin) {
+                if (hdr.kind == net::BulkStreamKind::clipboard_png) {
+                    auto it = rx_png_streams_.find(sid);
+                    if (it == rx_png_streams_.end()) {
+                        return;
+                    }
+                    if (chunk_len > 0 && chunk != nullptr) {
+                        if (it->second.size() + chunk_len > hdr.payload_bytes) {
+                            rx_png_streams_.erase(it);
+                            return;
+                        }
+                        it->second.insert(it->second.end(), chunk, chunk + chunk_len);
+                    }
+                    if (is_fin) {
+                        std::vector<uint8_t> completed = std::move(it->second);
+                        rx_png_streams_.erase(it);
+                        if (completed.size() == hdr.payload_bytes && clipboard_monitor_.running()) {
+                            clipboard_received_.fetch_add(1);
+                            clipboard_monitor_.set_remote_png(std::move(completed));
+                        }
+                    }
+                } else if (hdr.kind == net::BulkStreamKind::pulled_file) {
+                    if (remote_pull_coord_) {
+                        remote_pull_coord_->on_remote_pull_data(sid, chunk, chunk_len, is_fin);
+                    }
+                }
+            });
+    }
+
+    void on_bulk_stream_closed(int64_t stream_id, bool aborted)
+    {
+        inbound_bulk_demux_.on_closed(stream_id, aborted, [this](int64_t sid) {
+            rx_png_streams_.erase(sid);
+            if (remote_pull_coord_) {
+                remote_pull_coord_->on_remote_stream_closed(sid, true);
+            }
+        });
+    }
+#endif
+
+    bool has_pending_control_tx(bool can_open_bulk) const
     {
 #if defined(PF_HAS_AGENT_SESSION)
         if (!agent_tx_.empty()) {
@@ -1087,7 +1457,12 @@ private:
         const std::lock_guard<std::mutex> lock(control_tx_mutex_);
         return pending_select_display_.has_value() || pending_select_format_.has_value()
             || pending_set_bitrate_.has_value() || pending_set_display_mode_.has_value()
-            || pending_unlock_req_.has_value() || pending_clipboard_tx_.has_value();
+            || pending_unlock_req_.has_value() || pending_set_privacy_.has_value()
+#if defined(_WIN32)
+            || pending_file_manifest_tx_.has_value() || !pending_pull_requests_tx_.empty()
+            || (can_open_bulk && !pending_bulk_streams_.empty())
+#endif
+            || pending_clipboard_tx_.has_value();
     }
 
     bool has_pending_view_size_tx() const
@@ -1161,6 +1536,19 @@ private:
             qcfg.on_display_modes = [this](const net::DisplayModesMsg &msg) { on_display_modes(msg); };
             qcfg.on_lock_state = [this](const net::LockStateMsg &msg) { on_lock_state(msg); };
             qcfg.on_unlock_result = [this](const net::UnlockResultMsg &msg) { on_unlock_result(msg); };
+            qcfg.on_privacy_state = [this](const net::PrivacyStateMsg &msg) { on_privacy_state(msg); };
+#if defined(_WIN32)
+            qcfg.on_file_clipboard_manifest = [this](const net::FileClipboardManifestMsg &msg) {
+                on_file_clipboard_manifest(msg);
+            };
+            qcfg.on_file_pull_request = [this](const net::FilePullRequestMsg &msg) { on_file_pull_request(msg); };
+            qcfg.on_bulk_stream_data = [this](int64_t sid, const uint8_t *d, size_t l, bool fin) {
+                on_bulk_stream_data(sid, d, l, fin);
+            };
+            qcfg.on_bulk_stream_closed = [this](int64_t sid, bool aborted) { on_bulk_stream_closed(sid, aborted); };
+            inbound_bulk_demux_.clear();
+            rx_png_streams_.clear();
+#endif
             cursor_rx_cache_.reset();
             reset_remote_input_state();
             reset_unlock_state();
@@ -1304,7 +1692,12 @@ private:
                 std::optional<net::SetBitrateMsg> set_br;
                 std::optional<net::SetDisplayModeMsg> set_dm;
                 std::optional<net::UnlockRequestMsg> unlock_req;
+                std::optional<net::SetPrivacyScreenMsg> set_priv;
                 std::optional<std::string> clip_text;
+#if defined(_WIN32)
+                std::optional<net::FileClipboardManifestMsg> file_manifest_tx;
+                std::deque<net::FilePullRequestMsg> pull_reqs_tx;
+#endif
                 {
                     const std::lock_guard<std::mutex> lock(control_tx_mutex_);
                     if (pending_select_display_.has_value()) {
@@ -1332,10 +1725,21 @@ private:
                         unlock_req = std::move(pending_unlock_req_);
                         pending_unlock_req_.reset();
                     }
+                    if (pending_set_privacy_.has_value()) {
+                        set_priv = pending_set_privacy_;
+                        pending_set_privacy_.reset();
+                    }
                     if (pending_clipboard_tx_.has_value() && !quic_client->has_pending_tx()) {
                         clip_text = std::move(pending_clipboard_tx_);
                         pending_clipboard_tx_.reset();
                     }
+#if defined(_WIN32)
+                    if (pending_file_manifest_tx_.has_value()) {
+                        file_manifest_tx = std::move(pending_file_manifest_tx_);
+                        pending_file_manifest_tx_.reset();
+                    }
+                    pull_reqs_tx.swap(pending_pull_requests_tx_);
+#endif
                 }
                 if (select_disp.has_value()) {
                     quic_client->send_select_display(net::SelectDisplayMsg{*select_disp}, ts_ns, send_quic);
@@ -1374,6 +1778,9 @@ private:
                         unlock_req->secret_utf8.clear();
                     }
                 }
+                if (set_priv.has_value()) {
+                    quic_client->send_set_privacy_screen(*set_priv, ts_ns, send_quic);
+                }
                 if (clip_text.has_value()) {
                     net::ClipboardMsg msg{};
                     msg.format = net::ClipboardFormat::utf8_text;
@@ -1382,6 +1789,37 @@ private:
                         clipboard_sent_.fetch_add(1);
                     }
                 }
+#if defined(_WIN32)
+                if (file_manifest_tx.has_value()) {
+                    if (quic_client->send_file_clipboard_manifest(*file_manifest_tx, ts_ns, send_quic)) {
+                        clipboard_sent_.fetch_add(1);
+                    }
+                }
+                for (auto it = pull_reqs_tx.begin(); it != pull_reqs_tx.end(); ++it) {
+                    if (!quic_client->send_file_pull_request(*it, ts_ns, send_quic)) {
+                        const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+                        for (auto rit = pull_reqs_tx.end(); rit != it;) {
+                            --rit;
+                            pending_pull_requests_tx_.push_front(*rit);
+                        }
+                        break;
+                    }
+                }
+                while (quic_client->can_open_bulk_uni_stream()) {
+                    net::BulkChunkPullFn next_pull;
+                    {
+                        const std::lock_guard<std::mutex> lock(control_tx_mutex_);
+                        if (pending_bulk_streams_.empty()) {
+                            break;
+                        }
+                        next_pull = std::move(pending_bulk_streams_.front());
+                        pending_bulk_streams_.pop_front();
+                    }
+                    if (quic_client->open_bulk_uni_stream(std::move(next_pull), ts_ns, send_quic) < 0) {
+                        break;
+                    }
+                }
+#endif
 #if defined(PF_HAS_AGENT_SESSION)
                 agent::TunnelMessage agent_msg;
                 int sent_agent = 0;
@@ -1412,7 +1850,8 @@ private:
                 if (input_pending) {
                     wait_ms = std::min<int64_t>(wait_ms, 5);
                 }
-                if ((quic_client && quic_client->has_pending_tx()) || has_pending_control_tx()) {
+                const bool can_open_bulk = (quic_client != nullptr && quic_client->can_open_bulk_uni_stream());
+                if ((quic_client && quic_client->has_pending_tx()) || has_pending_control_tx(can_open_bulk)) {
                     wait_ms = 1;
                 } else if (has_pending_view_size_tx()) {
                     const int64_t due_us = last_view_size_tx_us + kMinViewSizeTxIntervalUs;
@@ -1985,7 +2424,15 @@ private:
     std::optional<net::SetBitrateMsg> pending_set_bitrate_;
     std::optional<net::SetDisplayModeMsg> pending_set_display_mode_;
     std::optional<net::UnlockRequestMsg> pending_unlock_req_;
+    std::optional<net::SetPrivacyScreenMsg> pending_set_privacy_;
     std::optional<std::string> pending_clipboard_tx_;
+#if defined(_WIN32)
+    static constexpr size_t kMaxQueuedBulkStreams = 1024;
+    uint64_t next_drop_batch_id_ = 0;
+    std::optional<net::FileClipboardManifestMsg> pending_file_manifest_tx_;
+    std::deque<net::FilePullRequestMsg> pending_pull_requests_tx_;
+    std::deque<net::BulkChunkPullFn> pending_bulk_streams_;
+#endif
 
     mutable std::mutex clipboard_rx_mutex_;
     uint64_t clipboard_rx_serial_ = 0;
@@ -1993,6 +2440,16 @@ private:
 
 #if defined(_WIN32)
     ClipboardMonitor clipboard_monitor_;
+    LocalFileManifestRegistry local_file_manifests_;
+    std::shared_ptr<RemotePullCoordinator> remote_pull_coord_;
+    net::InboundBulkStreamDemux inbound_bulk_demux_;
+    std::map<int64_t, std::vector<uint8_t>> rx_png_streams_;
+    mutable std::mutex xfer_mutex_;
+    bool xfer_active_ = false;
+    uint32_t xfer_files_done_ = 0;
+    uint32_t xfer_files_total_ = 0;
+    uint64_t xfer_bytes_sent_ = 0;
+    uint64_t xfer_bytes_total_ = 0;
 #endif
 
     std::thread receive_thread_;
@@ -2031,6 +2488,13 @@ private:
     std::atomic<bool> remote_can_unlock_{false};
     std::atomic<uint32_t> unlock_result_serial_{0};
     std::atomic<uint32_t> unlock_result_status_{PF_UNLOCK_STATUS_NONE};
+    std::atomic<bool> privacy_screen_supported_{false};
+    std::atomic<bool> privacy_screen_enabled_{false};
+    std::atomic<bool> transfer_active_{false};
+    std::atomic<uint32_t> transfer_progress_permille_{0};
+    std::atomic<uint32_t> transfer_files_done_{0};
+    std::atomic<uint32_t> transfer_files_total_{0};
+    std::atomic<uint32_t> transfer_completed_serial_{0};
     std::atomic<uint32_t> active_unlock_req_id_{0};
     uint32_t next_unlock_req_id_ = 0;
     std::atomic<bool> nack_disabled_{false};
@@ -2196,6 +2660,16 @@ public:
                                   size_t &out_byte_len) override
     {
         return client_->poll_clipboard_text(last_serial, out_serial, out_utf8, capacity, out_byte_len);
+    }
+
+    pf_result set_privacy_screen(bool enabled) override
+    {
+        return client_->set_privacy_screen(enabled);
+    }
+
+    pf_result send_dropped_paths(const std::vector<std::string> &utf8_paths) override
+    {
+        return client_->send_dropped_paths(utf8_paths);
     }
 
     pf_result agent_send(uint32_t kind, const uint8_t *data, size_t size) override

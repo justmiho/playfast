@@ -4,6 +4,8 @@
 #include "DeviceHistory.h"
 #include "LocalAgentBridge.h"
 #include "PackageManager.h"
+#include "ServerSettings.h"
+#include "net/server_account_client.h"
 
 #include <QList>
 #include <QObject>
@@ -12,6 +14,7 @@
 #include <QRect>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 #include <QtQml/qqmlregistration.h>
 
 #include <atomic>
@@ -43,12 +46,32 @@ class SessionLauncher : public QObject
     Q_PROPERTY(QString remoteSessionLabel READ remoteSessionLabel NOTIFY remoteSessionChanged)
     Q_PROPERTY(QString remoteSessionPlatform READ remoteSessionPlatform NOTIFY remoteSessionChanged)
     Q_PROPERTY(QString remoteSessionStatus READ remoteSessionStatus NOTIFY remoteSessionChanged)
+    Q_PROPERTY(QString connectionStage READ connectionStage NOTIFY remoteSessionChanged)
     Q_PROPERTY(QString remoteSessionStats READ remoteSessionStats NOTIFY remoteSessionChanged)
+    Q_PROPERTY(bool remoteInputBlocked READ remoteInputBlocked NOTIFY remoteInputBlockChanged)
+    Q_PROPERTY(int remoteInputBlockReason READ remoteInputBlockReason NOTIFY remoteInputBlockChanged)
+    Q_PROPERTY(int remoteInputBlockRemainingMs READ remoteInputBlockRemainingMs NOTIFY remoteInputBlockChanged)
+    Q_PROPERTY(QString remoteInputBlockText READ remoteInputBlockText NOTIFY remoteInputBlockChanged)
+    Q_PROPERTY(QString remoteSessionNotice READ remoteSessionNotice NOTIFY remoteSessionNoticeChanged)
+    Q_PROPERTY(QString remoteNetworkNotice READ remoteNetworkNotice NOTIFY remoteNetworkNoticeChanged)
+    Q_PROPERTY(QString lastSessionErrorDeviceId READ lastSessionErrorDeviceId NOTIFY lastSessionErrorChanged)
+    Q_PROPERTY(QString lastSessionErrorCategory READ lastSessionErrorCategory NOTIFY lastSessionErrorChanged)
+    Q_PROPERTY(QString lastSessionErrorMessage READ lastSessionErrorMessage NOTIFY lastSessionErrorChanged)
+    Q_PROPERTY(QString pairExpiredDeviceId READ pairExpiredDeviceId NOTIFY pairExpiredChanged)
+    Q_PROPERTY(QString lastDisconnectDeviceId READ lastDisconnectDeviceId NOTIFY lastDisconnectChanged)
+    Q_PROPERTY(QString lastDisconnectReason READ lastDisconnectReason NOTIFY lastDisconnectChanged)
     Q_PROPERTY(bool remoteViewportVisible READ remoteViewportVisible WRITE setRemoteViewportVisible NOTIFY remoteSessionChanged)
     Q_PROPERTY(bool remoteMouseLocked READ remoteMouseLocked NOTIFY remoteSessionChanged)
     Q_PROPERTY(bool remoteAudioActive READ remoteAudioActive NOTIFY remoteSessionChanged)
     Q_PROPERTY(bool remoteAudioMuted READ remoteAudioMuted NOTIFY remoteSessionChanged)
     Q_PROPERTY(bool remoteSystemKeysGrabbed READ remoteSystemKeysGrabbed NOTIFY remoteSessionChanged)
+    Q_PROPERTY(bool remotePrivacySupported READ remotePrivacySupported NOTIFY remoteSessionChanged)
+    Q_PROPERTY(bool remotePrivacyEnabled READ remotePrivacyEnabled NOTIFY remoteSessionChanged)
+    Q_PROPERTY(bool remoteTransferActive READ remoteTransferActive NOTIFY remoteTransferChanged)
+    Q_PROPERTY(int remoteTransferProgressPermille READ remoteTransferProgressPermille NOTIFY remoteTransferChanged)
+    Q_PROPERTY(int remoteTransferFilesDone READ remoteTransferFilesDone NOTIFY remoteTransferChanged)
+    Q_PROPERTY(int remoteTransferFilesTotal READ remoteTransferFilesTotal NOTIFY remoteTransferChanged)
+    Q_PROPERTY(QString remoteTransferStatusText READ remoteTransferStatusText NOTIFY remoteTransferChanged)
     Q_PROPERTY(int remoteVideoWidth READ remoteVideoWidth NOTIFY remoteTelemetryChanged)
     Q_PROPERTY(int remoteVideoHeight READ remoteVideoHeight NOTIFY remoteTelemetryChanged)
     Q_PROPERTY(int remotePhysicalWidth READ remotePhysicalWidth NOTIFY remoteDisplaysChanged)
@@ -106,6 +129,9 @@ class SessionLauncher : public QObject
     Q_PROPERTY(QString updateAvailableVersion READ updateAvailableVersion NOTIFY updateCheckChanged)
     Q_PROPERTY(QString localDeviceName READ localDeviceName CONSTANT)
     Q_PROPERTY(QVariantList recentDevices READ recentDevices NOTIFY recentDevicesChanged)
+    Q_PROPERTY(QString deviceSearchQuery READ deviceSearchQuery WRITE setDeviceSearchQuery NOTIFY deviceSearchQueryChanged)
+    Q_PROPERTY(QVariantList filteredAccountDevices READ filteredAccountDevices NOTIFY filteredDevicesChanged)
+    Q_PROPERTY(QVariantList filteredRecentDevices READ filteredRecentDevices NOTIFY filteredDevicesChanged)
     Q_PROPERTY(QString localDeviceId READ localDeviceId NOTIFY identityChanged)
     Q_PROPERTY(QString localAccessCode READ localAccessCode NOTIFY identityChanged)
     Q_PROPERTY(QString localCertFingerprint READ localCertFingerprint NOTIFY identityChanged)
@@ -127,8 +153,25 @@ class SessionLauncher : public QObject
     Q_PROPERTY(QString serverAddress READ serverAddress NOTIFY serverConfigChanged)
     Q_PROPERTY(QString serverKey READ serverKey NOTIFY serverConfigChanged)
     Q_PROPERTY(bool hasServerConfig READ hasServerConfig NOTIFY serverConfigChanged)
+    Q_PROPERTY(bool serverLoggedIn READ serverLoggedIn NOTIFY serverConfigChanged)
+    Q_PROPERTY(QString serverUsername READ serverUsername NOTIFY serverConfigChanged)
+    Q_PROPERTY(QString serverRole READ serverRole NOTIFY serverConfigChanged)
+    Q_PROPERTY(bool serverAuthBusy READ serverAuthBusy NOTIFY serverConfigChanged)
+    Q_PROPERTY(QString serverAuthError READ serverAuthError NOTIFY serverConfigChanged)
+    Q_PROPERTY(QString probedServerRegMode READ probedServerRegMode NOTIFY serverProbeChanged)
+    Q_PROPERTY(QString probedServerAddress READ probedServerAddress NOTIFY serverProbeChanged)
+    Q_PROPERTY(bool probedEmailVerify READ probedEmailVerify NOTIFY serverProbeChanged)
+    Q_PROPERTY(QString serverProbeError READ serverProbeError NOTIFY serverProbeChanged)
+    Q_PROPERTY(bool serverProbeBusy READ serverProbeBusy NOTIFY serverProbeChanged)
+    Q_PROPERTY(bool emailCodeSending READ emailCodeSending NOTIFY emailCodeStateChanged)
+    Q_PROPERTY(int emailCodeCooldown READ emailCodeCooldown NOTIFY emailCodeStateChanged)
+    Q_PROPERTY(QString emailCodeNotice READ emailCodeNotice NOTIFY emailCodeStateChanged)
+    Q_PROPERTY(int accountOnlineDeviceCount READ accountOnlineDeviceCount NOTIFY recentDevicesChanged)
+    Q_PROPERTY(int accountTotalDeviceCount READ accountTotalDeviceCount NOTIFY recentDevicesChanged)
     Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY themeModeChanged)
     Q_PROPERTY(bool signalingOnline READ signalingOnline NOTIFY hostStatusChanged)
+    Q_PROPERTY(QString relayStatus READ relayStatus NOTIFY relayStatusChanged)
+    Q_PROPERTY(bool relayUnavailable READ relayUnavailable NOTIFY relayStatusChanged)
 
     Q_PROPERTY(QString hostState READ hostState NOTIFY hostStatusChanged)
     Q_PROPERTY(int hostPort READ hostPort NOTIFY hostStatusChanged)
@@ -146,7 +189,10 @@ class SessionLauncher : public QObject
     Q_PROPERTY(bool serviceOnboardingVisible READ serviceOnboardingVisible NOTIFY serviceStateChanged)
     Q_PROPERTY(bool agentSupported READ agentSupported CONSTANT)
     Q_PROPERTY(QObject *agent READ agent NOTIFY activeAgentChanged)
+    Q_PROPERTY(QObject *localAgent READ localAgent CONSTANT)
     Q_PROPERTY(bool agentBarEnabled READ agentBarEnabled WRITE setAgentBarEnabled NOTIFY activeAgentChanged)
+    Q_PROPERTY(bool agentBarShouldShow READ agentBarShouldShow NOTIFY activeAgentChanged)
+    Q_PROPERTY(bool agentSuppressedByRemoteControl READ agentSuppressedByRemoteControl NOTIFY activeAgentChanged)
     Q_PROPERTY(bool agentInRemoteMode READ agentInRemoteMode NOTIFY activeAgentChanged)
     Q_PROPERTY(QString activeAgentTargetLabel READ activeAgentTargetLabel NOTIFY activeAgentChanged)
     Q_PROPERTY(QRect localAgentOverlayRect READ localAgentOverlayRect NOTIFY localAgentOverlayRectChanged)
@@ -172,13 +218,33 @@ public:
     QString remoteSessionLabel() const { return m_remoteSessionLabel; }
     QString remoteSessionPlatform() const { return m_remoteSessionPlatform; }
     QString remoteSessionStatus() const { return m_remoteSessionStatus; }
+    QString connectionStage() const;
     QString remoteSessionStats() const { return m_remoteSessionStats; }
+    bool remoteInputBlocked() const { return m_remoteInputBlocked; }
+    int remoteInputBlockReason() const { return m_remoteInputBlockReason; }
+    int remoteInputBlockRemainingMs() const { return m_remoteInputBlockRemainingMs; }
+    QString remoteInputBlockText() const { return m_remoteInputBlockText; }
+    QString remoteSessionNotice() const { return m_remoteSessionNotice; }
+    QString remoteNetworkNotice() const { return m_remoteNetworkNotice; }
+    QString lastSessionErrorDeviceId() const { return m_lastSessionErrorDeviceId; }
+    QString lastSessionErrorCategory() const { return m_lastSessionErrorCategory; }
+    QString lastSessionErrorMessage() const { return m_lastSessionErrorMessage; }
+    QString pairExpiredDeviceId() const { return m_pairExpiredDeviceId; }
+    QString lastDisconnectDeviceId() const { return m_lastDisconnectDeviceId; }
+    QString lastDisconnectReason() const { return m_lastDisconnectReason; }
     bool remoteViewportVisible() const { return m_remoteViewportVisible; }
     void setRemoteViewportVisible(bool visible);
     bool remoteMouseLocked() const { return m_remoteMouseLocked; }
     bool remoteAudioActive() const { return m_remoteAudioActive; }
     bool remoteAudioMuted() const { return m_remoteAudioMuted; }
     bool remoteSystemKeysGrabbed() const { return m_remoteSystemKeysGrabbed; }
+    bool remotePrivacySupported() const { return m_remotePrivacySupported; }
+    bool remotePrivacyEnabled() const { return m_remotePrivacyEnabled; }
+    bool remoteTransferActive() const { return m_remoteTransferActive; }
+    int remoteTransferProgressPermille() const { return m_remoteTransferProgressPermille; }
+    int remoteTransferFilesDone() const { return m_remoteTransferFilesDone; }
+    int remoteTransferFilesTotal() const { return m_remoteTransferFilesTotal; }
+    QString remoteTransferStatusText() const { return m_remoteTransferStatusText; }
     int remoteVideoWidth() const { return m_remoteVideoWidth; }
     int remoteVideoHeight() const { return m_remoteVideoHeight; }
     int remotePhysicalWidth() const { return m_remotePhysicalWidth > 0 ? m_remotePhysicalWidth : m_remoteVideoWidth; }
@@ -237,7 +303,11 @@ public:
     double updateProgress() const;
     QString updateAvailableVersion() const;
     QString localDeviceName() const;
-    QVariantList recentDevices() const { return m_history.model(); }
+    QVariantList recentDevices() const;
+    QString deviceSearchQuery() const { return m_deviceSearchQuery; }
+    void setDeviceSearchQuery(const QString &query);
+    QVariantList filteredAccountDevices() const;
+    QVariantList filteredRecentDevices() const;
     QString localDeviceId() const { return m_localDeviceId; }
     QString localAccessCode() const { return m_localAccessCode; }
     QString localCertFingerprint() const { return m_localCertFingerprint; }
@@ -278,12 +348,29 @@ public:
     bool forceRelay() const { return m_forceRelay; }
     void setForceRelay(bool force);
 
-    QString serverAddress() const { return m_serverAddress; }
-    QString serverKey() const { return m_serverKey; }
+    QString serverAddress() const;
+    QString serverKey() const { return QString(); }
     bool hasServerConfig() const;
+    bool serverLoggedIn() const { return m_account.isLoggedIn(); }
+    QString serverUsername() const { return m_account.username; }
+    QString serverRole() const { return m_account.role; }
+    bool serverAuthBusy() const { return m_serverAuthBusy; }
+    QString serverAuthError() const { return m_serverAuthError; }
+    QString probedServerRegMode() const { return m_probedServerRegMode; }
+    QString probedServerAddress() const { return m_probedServerAddress; }
+    bool probedEmailVerify() const { return m_probedEmailVerify; }
+    QString serverProbeError() const { return m_serverProbeError; }
+    bool serverProbeBusy() const { return m_serverProbeBusy; }
+    bool emailCodeSending() const { return m_emailCodeSending; }
+    int emailCodeCooldown() const { return m_emailCodeCooldown; }
+    QString emailCodeNotice() const { return m_emailCodeNotice; }
+    int accountOnlineDeviceCount() const;
+    int accountTotalDeviceCount() const;
     QString themeMode() const { return m_themeMode; }
     void setThemeMode(const QString &mode);
     bool signalingOnline() const { return m_signalingOnline; }
+    QString relayStatus() const;
+    bool relayUnavailable() const;
 
     QString hostState() const { return m_hostState; }
     int hostPort() const { return m_hostPort; }
@@ -301,8 +388,11 @@ public:
     bool serviceOnboardingVisible() const;
     bool agentSupported() const;
     QObject *agent() const;
+    QObject *localAgent() const { return reinterpret_cast<QObject *>(m_localAgent); }
     bool agentBarEnabled() const { return m_agentBarEnabled; }
     Q_INVOKABLE void setAgentBarEnabled(bool enabled);
+    bool agentBarShouldShow() const;
+    bool agentSuppressedByRemoteControl() const;
     bool agentInRemoteMode() const;
     QString activeAgentTargetLabel() const;
     QRect localAgentOverlayRect() const;
@@ -317,6 +407,12 @@ public:
     Q_INVOKABLE void connectTo(const QString &host, const QString &accessCode);
     Q_INVOKABLE void reconnectDevice(const QString &deviceId);
     Q_INVOKABLE bool removeDevice(const QString &deviceId);
+    Q_INVOKABLE bool deviceMatchesQuery(const QString &deviceId, const QString &hostName, const QString &query) const;
+    Q_INVOKABLE void clearLastSessionError();
+    Q_INVOKABLE void dismissPairExpired();
+    Q_INVOKABLE void updateDevicePairingCodeAndReconnect(const QString &deviceId, const QString &newCode);
+    Q_INVOKABLE void clearLastDisconnect();
+    Q_INVOKABLE void clearRemoteSessionNotice();
     Q_INVOKABLE void updateRemoteViewportRect(qreal x, qreal y, qreal width, qreal height);
     Q_INVOKABLE void focusRemoteSession();
     Q_INVOKABLE void closeRemoteSession();
@@ -341,12 +437,29 @@ public:
     Q_INVOKABLE void toggleRemoteAudioMute();
     Q_INVOKABLE void setRemoteSystemKeysGrabbed(bool grabbed);
     Q_INVOKABLE void toggleRemoteSystemKeysGrab();
+    Q_INVOKABLE void setRemotePrivacyScreen(bool enabled);
+    Q_INVOKABLE void toggleRemotePrivacyScreen();
+    Q_INVOKABLE void sendRemoteDroppedUrls(const QList<QUrl> &urls);
     Q_INVOKABLE void toggleRemoteRelativeMouse();
     Q_INVOKABLE void resizeWindowToRemoteOneToOne(qreal topChromeHeight, qreal sideInset, qreal bottomInset);
     Q_INVOKABLE bool updatePairingCode(const QString &code);
     Q_INVOKABLE bool rotatePairingCode();
     Q_INVOKABLE bool saveLocalIdentity(const QString &deviceId, const QString &accessCode);
-    Q_INVOKABLE QString saveServerConfig(const QString &address, const QString &key);
+    Q_INVOKABLE QString saveServerConfig(const QString &address, const QString &key = QString());
+    Q_INVOKABLE void loginServerAccount(const QString &serverInput, const QString &username, const QString &password);
+    Q_INVOKABLE void registerServerAccount(const QString &serverInput, const QString &username,
+                                           const QString &password, const QString &inviteCode,
+                                           const QString &emailCode = QString());
+    Q_INVOKABLE void sendServerEmailCode(const QString &serverInput, const QString &email,
+                                         const QString &inviteCode = QString());
+    Q_INVOKABLE void logoutServerAccount();
+    Q_INVOKABLE void deleteServerAccount(const QString &currentPassword);
+    Q_INVOKABLE void refreshAccountDevices();
+    Q_INVOKABLE void probeServerPublicInfo(const QString &serverInput);
+    Q_INVOKABLE void clearServerAuthError();
+    Q_INVOKABLE QString serverWebPortalUrl(const QString &serverInput = QString()) const;
+    Q_INVOKABLE void openServerWebPortal(const QString &serverInput = QString()) const;
+    Q_INVOKABLE QVariantMap parseServerBundle(const QString &rawInput) const;
     Q_INVOKABLE void refreshLocalAddresses();
     Q_INVOKABLE void restartLocalHost();
     Q_INVOKABLE void disconnectCurrentPeer();
@@ -374,6 +487,8 @@ public:
     Q_INVOKABLE void resetAgentBarPosition();
     Q_INVOKABLE QRect screenBoundsForPoint(int x, int y) const;
     Q_INVOKABLE QPoint clampAgentBarPosition(int pillX, int pillY, int barWidth, int barHeight) const;
+    Q_INVOKABLE QString localPlaybookFilePath() const;
+    Q_INVOKABLE bool openLocalPlaybookFile() const;
 
 signals:
     void hostWindowChanged();
@@ -381,6 +496,15 @@ signals:
     void localAgentOverlayRectChanged();
     void agentBarPosChanged();
     void recentDevicesChanged();
+    void deviceSearchQueryChanged();
+    void filteredDevicesChanged();
+    void relayStatusChanged();
+    void remoteInputBlockChanged();
+    void remoteSessionNoticeChanged();
+    void remoteNetworkNoticeChanged();
+    void lastSessionErrorChanged();
+    void pairExpiredChanged();
+    void lastDisconnectChanged();
     void sessionAuthenticated(const QString &deviceId);
     void activeSessionsChanged();
     void remoteSessionChanged();
@@ -391,6 +515,7 @@ signals:
     void remoteUnlockChanged();
     void remoteFormatChanged();
     void remoteConnectionChanged();
+    void remoteTransferChanged();
     void remoteSessionStarted();
     void remoteSessionClosed();
     void toggleFullscreenRequested();
@@ -400,6 +525,8 @@ signals:
     void hostConfigChanged();
     void sessionOptionsChanged();
     void serverConfigChanged();
+    void serverProbeChanged();
+    void emailCodeStateChanged();
     void themeModeChanged();
     void updateCheckChanged();
     void quitRequested();
@@ -420,6 +547,7 @@ private:
     AgentController *m_localAgent = nullptr;
     LocalAgentBridge *m_localAgentBridge = nullptr;
     PackageManager *m_packages = nullptr;
+    void pollDesktopFocusAndTopmost();
     void syncUnifiedAgentState();
     void syncMainWindowCaptureExclusion();
     void startSession(const QString &target, const QString &code, const QString &fingerprint,
@@ -437,6 +565,13 @@ private:
     void parseRemoteDisplayModesLine(const QByteArray &payload);
     void parseRemoteLockStateLine(const QByteArray &payload);
     void parseRemoteUnlockResultLine(const QByteArray &payload);
+    void parseRemoteInputBlockedLine(const QByteArray &payload);
+    void showRemoteSessionNotice(const QString &text, int ttlMs = 2500);
+    void showRemoteNetworkNotice(const QString &text, int ttlMs = 3500);
+    void syncRelayTimeoutWatchdog();
+    void setLastSessionError(const QString &deviceId, const QString &category, const QString &message);
+    void setLastDisconnect(const QString &deviceId, const QString &reason);
+    void setPairExpiredDevice(const QString &deviceId);
     void sendUnlockPayload(const QString &plainSecret, const QString &unlockKind, bool sendSas);
     void maybeAutoUnlockRemote();
     void parseRemoteToolbarLine(const QByteArray &payload);
@@ -445,6 +580,11 @@ private:
     void reloadIdentity();
     void startLocalHost();
     void stopLocalHost();
+    void authenticateServerAsync(const QString &serverInput, const QString &username, const QString &password,
+                                 const QString &inviteCode, const QString &emailCode, bool isRegister);
+    void startAccountWatchLoop(bool verifyExistingSession);
+    void stopAccountWatchLoop();
+    void triggerHostAccountEnrollmentAsync();
     void handleHostStdout();
     void handleHostStderr();
     void parseHostIpcLine(const QString &line);
@@ -476,10 +616,47 @@ private:
     int m_defaultBitrateKbps = 20000;
     bool m_preferChroma444 = false;
     bool m_forceRelay = false;
-    QString m_serverAddress;
-    QString m_serverKey;
+    ServerSettings::AccountConfig m_account{};
+    bool m_serverAuthBusy = false;
+    QString m_serverAuthError;
+    QString m_probedServerRegMode;
+    QString m_probedServerAddress;
+    bool m_probedEmailVerify = false;
+    QString m_serverProbeError;
+    bool m_serverProbeBusy = false;
+    uint64_t m_serverProbeSeq = 0;
+    bool m_emailCodeSending = false;
+    int m_emailCodeCooldown = 0;
+    QString m_emailCodeNotice;
+    QTimer *m_emailCodeCooldownTimer = nullptr;
+    std::vector<pf::net::ServerAccountDeviceItem> m_accountDevices;
+    struct AccountWatchToken {
+        std::atomic<bool> stop{false};
+    };
+    std::shared_ptr<AccountWatchToken> m_accountWatchToken;
     QString m_themeMode = QStringLiteral("system");
     bool m_signalingOnline = false;
+    bool m_relayTimedOut = false;
+    QTimer *m_relayTimeoutTimer = nullptr;
+    QString m_deviceSearchQuery;
+    bool m_remoteInputBlocked = false;
+    int m_remoteInputBlockReason = 0;
+    int m_remoteInputBlockRemainingMs = 0;
+    QString m_remoteInputBlockText;
+    QString m_remoteSessionNotice;
+    QTimer *m_remoteSessionNoticeTimer = nullptr;
+    QString m_remoteNetworkNotice;
+    QTimer *m_remoteNetworkNoticeTimer = nullptr;
+    QString m_lastSessionErrorDeviceId;
+    QString m_lastSessionErrorCategory;
+    QString m_lastSessionErrorMessage;
+    QString m_pairExpiredDeviceId;
+    QString m_lastDisconnectDeviceId;
+    QString m_lastDisconnectReason;
+#if defined(_WIN32)
+    void *m_ipChangeHandle = nullptr;
+    qint64 m_lastIpChangeNotifyMs = 0;
+#endif
     QString m_hostState = QStringLiteral("stopped");
     int m_hostPort = 36880;
     QString m_hostPeer;
@@ -517,6 +694,14 @@ private:
     bool m_remoteAudioActive = true;
     bool m_remoteAudioMuted = false;
     bool m_remoteSystemKeysGrabbed = true;
+    bool m_remotePrivacySupported = false;
+    bool m_remotePrivacyEnabled = false;
+    bool m_remoteTransferActive = false;
+    int m_remoteTransferProgressPermille = 0;
+    int m_remoteTransferFilesDone = 0;
+    int m_remoteTransferFilesTotal = 0;
+    uint m_lastRemoteTransferSeq = 0;
+    QString m_remoteTransferStatusText;
     bool m_remoteViewportVisible = false;
     bool m_hasRemoteViewportRect = false;
     QRect m_remoteViewportRect;
@@ -571,6 +756,8 @@ private:
 
     QTimer *m_servicePollTimer = nullptr;
     QTimer *m_remoteUnlockTimeoutTimer = nullptr;
+    QTimer *m_remoteTransferToastTimer = nullptr;
+    QTimer *m_foregroundPollTimer = nullptr;
     bool m_windowHiddenInTray = false;
     bool m_windowMinimized = false;
     bool m_agentBarEnabled = false;
@@ -578,10 +765,12 @@ private:
     int m_agentBarPosX = 0;
     int m_agentBarPosY = 0;
     bool m_agentBarCompactOrb = false;
+    bool m_remoteContextFocused = false;
     bool m_lastAgentInRemoteMode = false;
     bool m_lastHostInboundConnected = false;
     bool m_localAgentConnected = false;
     bool m_hostWindowExcludedApplied = false;
+    quintptr m_lastPolledForegroundHwnd = 0;
     quintptr m_prevExternalForegroundHwnd = 0;
     std::shared_ptr<std::atomic<bool>> m_alive;
     std::shared_ptr<std::mutex> m_postMutex;

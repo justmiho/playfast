@@ -108,8 +108,9 @@ class GoalSupervisorPlugin(BridgePlugin):
                 return ActionCommand(verb="goal_set", args={"text": gtxt}, raw=line)
             return None
 
+        dsml_pat = getattr(parser_mod, "_DSML", r"(?:｜｜DSML｜｜|\|\|DSML\|\||[｜|]DSML[｜|])")
         dsml_param_re = re.compile(
-            r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+            rf'<{dsml_pat}\s*parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</{dsml_pat}\s*parameter\s*>',
             re.DOTALL,
         )
 
@@ -277,13 +278,6 @@ class GoalSupervisorPlugin(BridgePlugin):
         bridge._goal_block_reason = ""
         if bridge.session is not None and not bridge.session.runtime.is_idle:
             bridge._goal_replacing_turn = True
-        if is_continuation and bridge.session is not None:
-            mem = getattr(bridge.session.runtime, "memory", None)
-            if mem is not None and hasattr(mem, "prune_old_images"):
-                try:
-                    mem.prune_old_images(keep_recent_frames=3)
-                except Exception:
-                    pass
         bridge._reset_roi_state()
         await bridge.upload_fresh_baseline()
         bridge.live_event.set()
@@ -564,6 +558,3 @@ class GoalSupervisorPlugin(BridgePlugin):
             return True, True, None
 
         return False, False, None
-
-    def should_stream_screen(self, bridge: Any) -> bool:
-        return bool(getattr(bridge, "goal_text", "") and getattr(bridge, "goal_state", "") == "running")
