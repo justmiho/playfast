@@ -226,9 +226,9 @@ jobs:
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.3.13750724" >> "${GITHUB_ENV}"
 
-      - name: Cache vcpkg arm64-android static dependencies
+      - name: Restore cached vcpkg arm64-android static dependencies
         id: cache-android-deps
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: out/cache/vcpkg-android/arm64-android
           key: android-vcpkg-arm64-${{ hashFiles('android/vcpkg.json') }}
@@ -258,6 +258,13 @@ jobs:
             --x-install-root="${GITHUB_WORKSPACE}/out/cache/vcpkg-android"
 
           rm -rf "${GITHUB_WORKSPACE}/out/cache/vcpkg-android/vcpkg"
+
+      - name: Save vcpkg arm64-android static dependencies cache immediately
+        if: steps.cache-android-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out/cache/vcpkg-android/arm64-android
+          key: ${{ steps.cache-android-deps.outputs.cache-primary-key }}
 
       - name: Prepare Android release keystore
         env:
@@ -305,9 +312,12 @@ jobs:
           )"
 
           chmod +x android/gradlew
+          KOTLIN_PERSIST_DIR="${GITHUB_WORKSPACE}/out/build/android/kotlin-persistent"
+          mkdir -p "${KOTLIN_PERSIST_DIR}/sessions" "${GITHUB_WORKSPACE}/out/build/android/gradle-project-cache"
           GRADLE_ARGS=(
             "--no-daemon"
             "--project-cache-dir" "${GITHUB_WORKSPACE}/out/build/android/gradle-project-cache"
+            "-Pkotlin.project.persistent.dir=${KOTLIN_PERSIST_DIR}"
             "-PPF_VERSION_NAME=${VERSION}"
             "-PPF_VERSION_CODE=${VERSION_CODE}"
           )

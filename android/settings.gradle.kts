@@ -21,3 +21,12 @@ dependencyResolutionManagement {
 
 rootProject.name = "playfast-android"
 include(":app")
+
+val pfKotlinPersistentDir = settingsDir.parentFile.resolve("out/build/android/kotlin-persistent").apply {
+    resolve("sessions").mkdirs()
+}
+gradle.beforeProject {
+    if (!extensions.extraProperties.has("kotlin.project.persistent.dir")) {
+        extensions.extraProperties.set("kotlin.project.persistent.dir", pfKotlinPersistentDir.absolutePath)
+    }
+}

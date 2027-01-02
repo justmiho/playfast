@@ -152,12 +152,15 @@ if (Test-Path $gradleUserHome) {
     $env:GRADLE_USER_HOME = $gradleUserHome
 }
 $gradleProjectCache = Join-Path $repoRoot "out\build\android\gradle-project-cache"
+$kotlinPersistentDir = Join-Path $repoRoot "out\build\android\kotlin-persistent"
 New-Item -ItemType Directory -Force -Path $gradleProjectCache | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $kotlinPersistentDir "sessions") | Out-Null
 
 $gradleArgs = @(
     "--no-daemon",
     "--project-cache-dir",
     $gradleProjectCache,
+    "-Pkotlin.project.persistent.dir=$kotlinPersistentDir",
     "-PPF_VERSION_NAME=$Version",
     "-PPF_VERSION_CODE=$effectiveVersionCode"
 )

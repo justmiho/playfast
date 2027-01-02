@@ -38,13 +38,15 @@ if (Test-Path $gradleUserHome) {
     $env:GRADLE_USER_HOME = $gradleUserHome
 }
 $gradleProjectCache = Join-Path $repoRoot 'out\build\android\gradle-project-cache'
+$kotlinPersistentDir = Join-Path $repoRoot 'out\build\android\kotlin-persistent'
 New-Item -ItemType Directory -Force -Path $gradleProjectCache | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $kotlinPersistentDir 'sessions') | Out-Null
 
 Write-Host "==> [check-all] Step 2/2: Android host-JNI + UiParityContractTest (out/build/android)..." -ForegroundColor Cyan
 $androidDir = Join-Path $repoRoot 'android'
 Push-Location $androidDir
 try {
-    & (Join-Path $androidDir 'gradlew.bat') --no-daemon --project-cache-dir $gradleProjectCache ':app:testDebugUnitTest'
+    & (Join-Path $androidDir 'gradlew.bat') --no-daemon --project-cache-dir $gradleProjectCache "-Pkotlin.project.persistent.dir=$kotlinPersistentDir" ':app:testDebugUnitTest'
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
