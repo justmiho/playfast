@@ -22,7 +22,7 @@ struct MiniSkydivePaths {
     bool valid() const noexcept { return !python_exe.empty() && !bridge_script.empty() && !upstream_src.empty(); }
 };
 
-// Locate Python, integrations/miniskydive/host_bridge.py, and unmodified upstream third_party/miniskydive/src.
+// Locate Python, agent/miniskydive/host_bridge.py, and unmodified upstream third_party/miniskydive/src.
 MiniSkydivePaths locate_miniskydive_runtime();
 
 // Manages the on-demand upstream MiniSkydive child process on the controlled Windows host.

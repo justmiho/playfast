@@ -1,7 +1,12 @@
 package com.playfast.android.ui.components
 
 import android.graphics.BlurMaskFilter
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.graphics.Shader
+import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +19,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -26,23 +37,80 @@ import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asAndroidPath
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.playfast.android.ui.theme.LocalPlayfastGlass
+import com.playfast.android.ui.theme.PlayfastGlassTokens
 
 /**
- * 会话内叠加玻璃修饰器（overlay 模式：docs/design-system.md §2 禁止在 HWC SurfaceView 之上执行模糊）：
- * - 使用 ClipOp.Difference 仅在轮廓外部绘制柔化环境阴影与可选外发光光环；
- * - 自动跟随深/浅色主题渲染半透明渐变底色与 160° 高光描边。
+ * 远控会话实时毛玻璃背景采样上下文（docs/design-system.md §2 方案 1）：
+ * - API 31+ 下，由 `SessionScreen` 将 `TextureView` 视频层录制到 `blurredLayer`
+ *   （GPU `BlurEffect(44dp)` + `ColorMatrix` 饱和度 `1.85` + 乘法亮度 `0.68`），
+ *   各浮层按自身屏幕坐标偏移实时采样并叠加极薄纯白折射高光，零脏底色、零乳白雾面；
+ * - API < 31 或无采样源时，自动回退纯净极夜高不透明底色 `overlayFallbackA/B`。
+ */
+@Immutable
+data class SessionBackdropState(
+    val blurredLayer: GraphicsLayer?,
+    val sourceRootOffset: Offset = Offset.Zero,
+    val frameTick: Int = 0,
+)
+
+val LocalSessionBackdrop = compositionLocalOf<SessionBackdropState?> { null }
+
+@RequiresApi(Build.VERSION_CODES.S)
+fun buildNdFrostedRenderEffect(
+    blurPx: Float,
+    saturate: Float,
+    brightness: Float,
+): RenderEffect {
+    val safeBlur = blurPx.coerceAtLeast(1f)
+    val blurEffect = android.graphics.RenderEffect.createBlurEffect(
+        safeBlur,
+        safeBlur,
+        Shader.TileMode.CLAMP,
+    )
+    val satMatrix = ColorMatrix().apply { setSaturation(saturate) }
+    val scaleMatrix = ColorMatrix().apply { setScale(brightness, brightness, brightness, 1f) }
+    val combined = ColorMatrix().apply { setConcat(scaleMatrix, satMatrix) }
+    val colorEffect = android.graphics.RenderEffect.createColorFilterEffect(
+        ColorMatrixColorFilter(combined),
+    )
+    // outer(inner(src)) -> 先高斯模糊消除文字边缘，再提饱和并乘法减光压住亮底
+    return android.graphics.RenderEffect.createChainEffect(colorEffect, blurEffect).asComposeRenderEffect()
+}
+
+fun TextStyle.sessionOverlayShadow(g: PlayfastGlassTokens): TextStyle = copy(
+    shadow = Shadow(
+        color = g.overlayTextShadow,
+        offset = Offset(0f, 2f),
+        blurRadius = 4f,
+    ),
+)
+
+/**
+ * 会话内液态毛玻璃修饰器（严格执行 docs/design-system.md §2 方案 1）：
+ * - 外部绘制柔和环境落影与可选状态呼吸光环；
+ * - 内部裁剪轮廓后优先采样实时 GPU 乘法减光模糊纹理 `LocalSessionBackdrop`；
+ * - 叠加极薄纯白折射渐变（`overlayA -> overlayB` / `crystalA -> crystalB`）与 1dp 斜向高光描边。
  */
 fun Modifier.frostedGlass(
     shape: Shape,
@@ -54,8 +122,18 @@ fun Modifier.frostedGlass(
     cornerRadiusDp: Dp = 24.dp,
 ): Modifier = composed {
     val g = LocalPlayfastGlass.current
+    val backdrop = LocalSessionBackdrop.current
+    val blurredLayer = backdrop?.blurredLayer
+    val hasLiveBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && blurredLayer != null
+    var posInRoot by remember { mutableStateOf(Offset.Zero) }
+
     val baseBrush = when {
         tintOverride != null -> Brush.linearGradient(listOf(tintOverride, tintOverride))
+        !hasLiveBlur -> Brush.linearGradient(
+            colors = listOf(g.overlayFallbackA, g.overlayFallbackB),
+            start = Offset.Zero,
+            end = Offset.Infinite,
+        )
         crystal -> Brush.linearGradient(
             colors = listOf(g.crA, g.crB),
             start = Offset.Zero,
@@ -72,7 +150,7 @@ fun Modifier.frostedGlass(
             end = Offset.Infinite,
         )
     }
-    val smokeColor = if (crystal && tintOverride == null) g.crSmoke else Color.Transparent
+    val smokeColor = if (hasLiveBlur && crystal && tintOverride == null) g.crSmoke else Color.Transparent
     val rimBrush = borderBrush ?: Brush.linearGradient(
         colors = listOf(g.rimA, g.rimB, g.rimC),
         start = Offset.Zero,
@@ -80,6 +158,9 @@ fun Modifier.frostedGlass(
     )
 
     this
+        .onGloballyPositioned { coords ->
+            posInRoot = coords.positionInRoot()
+        }
         .drawBehind {
             val outline = shape.createOutline(size, layoutDirection, this)
             val outerPath = Path().apply {
@@ -92,7 +173,7 @@ fun Modifier.frostedGlass(
             val shadowBlurPx = if (strong || crystal) 20.dp.toPx() else 14.dp.toPx()
             val shadowOffsetY = if (strong || crystal) 7.dp.toPx() else 5.dp.toPx()
             val shadowAlpha = if (g.isDark) (if (strong) 0.45f else 0.35f) else (if (strong) 0.24f else 0.18f)
-            val shadowColor = Color.Black.copy(alpha = shadowAlpha).toArgb()
+            val shadowColor = g.shadowTint.copy(alpha = shadowAlpha).toArgb()
 
             runCatching {
                 val androidPath = outerPath.asAndroidPath()
@@ -129,6 +210,25 @@ fun Modifier.frostedGlass(
             }
         }
         .clip(shape)
+        .then(
+            if (hasLiveBlur) {
+                val activeBackdrop = checkNotNull(backdrop)
+                val activeBlurredLayer = checkNotNull(blurredLayer)
+                Modifier.drawBehind {
+                    // 读取 frameTick 以随视频帧更新触发重绘，零重组开销
+                    val tick = activeBackdrop.frameTick
+                    if (tick >= 0) {
+                        val dx = activeBackdrop.sourceRootOffset.x - posInRoot.x
+                        val dy = activeBackdrop.sourceRootOffset.y - posInRoot.y
+                        translate(left = dx, top = dy) {
+                            drawLayer(activeBlurredLayer)
+                        }
+                    }
+                }
+            } else {
+                Modifier
+            },
+        )
         .then(if (smokeColor != Color.Transparent) Modifier.background(smokeColor) else Modifier)
         .background(baseBrush)
         .border(width = 1.dp, brush = rimBrush, shape = shape)
@@ -185,8 +285,10 @@ fun FrostedGridTile(
         Text(
             text = label,
             color = contentColor,
-            fontSize = g.type.label,
-            fontWeight = FontWeight.SemiBold,
+            style = TextStyle(
+                fontSize = g.type.label,
+                fontWeight = FontWeight.SemiBold,
+            ).sessionOverlayShadow(g),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -209,7 +311,7 @@ fun FrostedSessionChip(
     val bg = if (active) g.sessionTileActiveBg else g.sessionChipBg
     val border = if (active) g.sessionTileActiveBorder else g.sessionChipBorder
     val ink = when {
-        accentHighlight -> if (g.isDark) Color(0xFF8FC0FF) else g.accent
+        accentHighlight -> g.activeHighlightInk
         active -> g.sessionTileActiveInk
         else -> g.sessionInk
     }
@@ -227,8 +329,10 @@ fun FrostedSessionChip(
         Text(
             text = label,
             color = ink,
-            fontSize = g.type.caption,
-            fontWeight = FontWeight.SemiBold,
+            style = TextStyle(
+                fontSize = g.type.caption,
+                fontWeight = FontWeight.SemiBold,
+            ).sessionOverlayShadow(g),
             maxLines = 1,
         )
     }
@@ -247,9 +351,9 @@ fun FrostedKeyPill(
 ) {
     val g = LocalPlayfastGlass.current
     val pillShape = RoundedCornerShape(g.radii.pill)
-    val bgColor = if (active) Color(0xD10A84FF) else Color(0xA81E222E)
-    val borderColor = if (active) Color(0xB38CC8FF) else Color(0x29FFFFFF)
-    val textColor = if (active) Color.White else Color(0xFFF5F7FB)
+    val bgColor = if (active) g.sessionPillActiveBg else g.sessionPillIdleBg
+    val borderColor = if (active) g.sessionPillActiveBorder else g.sessionPillIdleBorder
+    val textColor = if (active) g.onAccent else g.sessionInk
 
     Box(
         modifier = modifier
@@ -265,9 +369,11 @@ fun FrostedKeyPill(
         Text(
             text = label,
             color = textColor,
-            fontSize = g.type.micro,
-            fontWeight = FontWeight.SemiBold,
-            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+            style = TextStyle(
+                fontSize = g.type.micro,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+            ).sessionOverlayShadow(g),
             maxLines = 1,
         )
     }

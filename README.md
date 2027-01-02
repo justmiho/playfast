@@ -23,18 +23,15 @@
 
 | 目录 | 产物 / 模块 | 说明 |
 |---|---|---|
-| `launcher/` | `playfast` | 统一轻量启动器，按首参数子命令动态加载对应角色模块 |
-| `app/` | `playfast_ui` | Qt 6 Quick 桌面主界面 + 原生 Win32 系统托盘与服务/会话管理（无 `Qt6::Widgets` 依赖） |
-| `host/` | `playfast_host` | 独立被控端模块（屏幕/音频采集、硬件编码、加密传输、键鼠注入、剪贴板） |
-| `session/` | `playfast_session` | 独立远程控制会话模块（SDL3 输入/光标/音频 + 原生图形 API 零拷贝上屏） |
-| `service/` | `playfast_service` | Windows `NT AUTHORITY\SYSTEM` 后台服务、安全桌面 Worker 与 Named Pipe IPC |
-| `server/` | `playfast-server` | 独立跨平台信令与高并发 4B 裸 UDP 中继服务端（无 Qt/SDL/FFmpeg/D3D11 依赖） |
 | `core/` | `playfast_core` | 核心静态库，对外暴露纯 C ABI（`core/include/playfast/core.h`） |
-| `tools/` | `playfast-*` | 硬件能力探测（`probe`）、参考帧失效验证（`refprobe`）、延迟标尺（`ticker`）、中继压测（`relay_bench`） |
-| `android/` | `com.playfast.android` | 独立 Android 控制端工程（Kotlin + Jetpack Compose + NDK `AMediaCodec` 纯硬解零拷贝 + `AAudio`） |
-| `packaging/` | `release.ps1` | 全平台统一打包发布脚本（Windows 双形态/数据包 + Android 正式签名 APK + 统一 `manifest.json`） |
-| `tests/` | 测试套件 | C/C++ 单元与集成测试、真 GPU 管线测试、QML UI 测试与多进程/弱网脚本 |
-| `vcpkg-overlay/` | overlay ports | 仓库内置的 vcpkg 自定义端口（`libvpl`） |
+| `agent/` | `playfast_agent` + `miniskydive/` | AI 加密隧道库与无侵入 MiniSkydive 宿主桥接/插件层 |
+| `desktop/` | `playfast` + 角色 DLL + `playfast-setup` | 桌面端全套模块归拢（`launcher` / `app` / `host` / `session` / `service` / `installer`） |
+| `android/` | `com.playfast.android` | 独立 Android 控制端工程（构建输出统一重定向至 `out/build/android`） |
+| `server/` | `playfast-server` | 独立跨平台账号网关、信令与高并发 4B 裸 UDP 中继服务端 |
+| `scripts/` | 门禁与发布脚本 | `check-all.ps1`、`gen_ui_theme.py` 及 `scripts/packaging/` 全平台统一打包发布脚本 |
+| `cmake/` | CMake 模块与 overlay | 编译期配置模块与 `cmake/vcpkg-overlay/ports` 自定义端口（`libvpl`） |
+| `tests/` | 测试与探测套件 | C/C++ 单元与集成测试、QML UI 测试、Python 桥接测试及 `tests/tools/` 硬件探测压测工具 |
+| `out/` | 集中输出根（未入库） | `out/cache/`（工具链与依赖缓存）、`out/build/`（各端编译中间物）、`out/dist/`（成品交付包） |
 
 ## 构建指南
 
@@ -75,18 +72,18 @@ ctest --preset release
 ### 仅构建独立服务端（Linux VPS 推荐）
 
 ```bash
-cmake -B build-server -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLAYFAST_SERVER_ONLY=ON
-cmake --build build-server
+cmake -B out/build/server -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLAYFAST_SERVER_ONLY=ON
+cmake --build out/build/server
 ```
 
 ### 打包与多端发布
 
 ```powershell
-# 一键打包 Windows + Android 到 build\dist\0.1.0\ 并合并生成统一 manifest.json
-.\packaging\release.ps1 -Version 0.1.0
+# 一键打包全平台产物到 out\dist\0.1.0\ 并合并生成统一 manifest.json
+.\scripts\packaging\release.ps1 -Version 0.1.0
 
 # 打包并发布到 GitHub Releases（强校验 Android 正式签名并排除 debug APK）
-.\packaging\release.ps1 -Version 0.1.0 -Publish
+.\scripts\packaging\release.ps1 -Version 0.1.0 -Publish
 ```
 
 ## 运行与命令行速查

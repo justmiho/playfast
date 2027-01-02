@@ -30,6 +30,9 @@ std::string ascii_lower_trimmed(std::string_view raw)
 std::string normalize_resolution_mode(std::string_view raw)
 {
     const std::string s = ascii_lower_trimmed(raw);
+    if (s == "match_device" || s == "match_local" || s == "device") {
+        return "match_device";
+    }
     if (s == "adaptive" || s == "window" || s == "auto") {
         return "adaptive";
     }
@@ -69,7 +72,7 @@ StreamViewTarget compute_effective_view_size(std::string_view resolution_mode, u
                                              uint32_t viewport_h, uint32_t remote_phys_w, uint32_t remote_phys_h)
 {
     const std::string mode = normalize_resolution_mode(resolution_mode);
-    if (mode == "native") {
+    if (mode == "native" || mode == "match_device") {
         return {0u, 0u};
     }
     if (mode == "adaptive") {

@@ -68,33 +68,33 @@ endif()
 
 if(NOT PLAYFAST_SERVER_ONLY)
     if(WIN32 AND PLAYFAST_BUILD_SERVICE)
-        add_subdirectory(service)
+        add_subdirectory(desktop/service)
     endif()
 
     if(PLAYFAST_BUILD_HOST)
-        add_subdirectory(host)
+        add_subdirectory(desktop/host)
     endif()
 
     if(PLAYFAST_BUILD_SESSION)
-        add_subdirectory(session)
+        add_subdirectory(desktop/session)
     endif()
 
     if(PLAYFAST_BUILD_APP)
-        add_subdirectory(app)
+        add_subdirectory(desktop/app)
     endif()
 
     # 唯一面向用户的可执行文件：playfast（Windows: playfast.exe），按子命令动态加载角色模块。
-    add_subdirectory(launcher)
+    add_subdirectory(desktop/launcher)
 
     if(WIN32 AND PLAYFAST_BUILD_INSTALLER)
-        add_subdirectory(installer)
+        add_subdirectory(desktop/installer)
     endif()
 
     if(PLAYFAST_BUILD_TOOLS AND WIN32)
-        add_subdirectory(tools/probe)
-        add_subdirectory(tools/refprobe)
-        add_subdirectory(tools/ticker)
-        add_subdirectory(tools/relay_bench)
+        add_subdirectory(tests/tools/probe)
+        add_subdirectory(tests/tools/refprobe)
+        add_subdirectory(tests/tools/ticker)
+        add_subdirectory(tests/tools/relay_bench)
     endif()
 
     if(PLAYFAST_BUILD_TESTS)

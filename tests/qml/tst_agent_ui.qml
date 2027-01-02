@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtTest
-import "../../app" as Client
+import "../../desktop/app" as Client
 
 Item {
     id: stage
@@ -363,20 +363,20 @@ Item {
             const goalToggleBtn = findChild(win, "agentGoalToggleBtn")
             verify(goalInput !== null && goalInput.visible)
 
-            // Type goal and commit -> displays "进行的目标"
+            // Type goal and commit -> displays "进行中"
             goalInput.text = "帮我打完这把云顶之弈排位"
             win.commitGoalEdit(true)
             wait(20)
             verify(!win.editingGoal)
             verify(goalBar.visible)
             compare(agent.goalText, "帮我打完这把云顶之弈排位")
-            compare(goalStatus.text, "进行的目标")
+            compare(goalStatus.text, "进行中")
 
-            // Pause goal -> displays "暂停的目标"
+            // Pause goal -> displays "已暂停"
             mouseClick(goalToggleBtn)
             wait(20)
             compare(agent.goalState, "paused")
-            compare(goalStatus.text, "暂停的目标")
+            compare(goalStatus.text, "已暂停")
 
             // Delete goal -> disappears completely ("删了就没有了")
             mouseClick(goalDelBtn)
@@ -428,19 +428,17 @@ Item {
             compare(agent.sentTexts.length, 1)
             compare(agent.sentTexts[0], "打开记事本")
 
-            // Reply card visibility & "你说：" vs "✦ AI：" role differentiation
+            // Reply card visibility & crystal glass clean text rendering
             const replyArea = findChild(win, "agentReplyTextArea")
             agent.replyRole = "ai"
             agent.replyText = "已完成测试回复"
             verify(win.showReplyCard)
             verify(replyArea !== null)
-            compare(replyArea.text, "✦ AI：已完成测试回复")
-            compare(replyArea.color, Qt.color("#64D2FF"))
+            compare(replyArea.text, "已完成测试回复")
 
             agent.replyRole = "user"
             agent.replyText = "打开记事本"
-            compare(replyArea.text, "你说：打开记事本")
-            compare(replyArea.color, Qt.color("#F5F5F7"))
+            compare(replyArea.text, "打开记事本")
 
             // Playbook undo toast appears cleanly when auto-learned & 1-click undo clears it
             const pbToast = findChild(win, "agentPlaybookToast")
@@ -489,15 +487,15 @@ Item {
             const capPill = findChild(capWin, "agentCaptionPill")
             verify(capLbl !== null && capPill !== null)
             compare(capLbl.text, "正在点击按钮")
-            compare(capPill.defaultBottomMargin, 84)
-            const yWithoutGoal = capPill.targetY
+            compare(capWin.defaultBottomMargin, 86)
+            const yWithoutGoal = capWin.targetY
 
             agent.captionRole = "user"
             agent.captionText = "开始排队"
             agent.goalBarShown = true
             compare(capLbl.text, "开始排队")
-            compare(capPill.defaultBottomMargin, 128)
-            verify(capPill.targetY < yWithoutGoal)
+            compare(capWin.defaultBottomMargin, 132)
+            verify(capWin.targetY < yWithoutGoal)
             capWin.close()
 
             // History window renders tasks and has both WS_SYSMENU titlebar close + in-window close button
@@ -509,7 +507,7 @@ Item {
             hist.show()
             wait(40)
             const closeBtn = findChild(hist, "agentHistoryCloseBtn")
-            verify(closeBtn !== null && closeBtn.visible && closeBtn.width >= 50)
+            verify(closeBtn !== null && closeBtn.visible && closeBtn.width >= 28)
             mouseClick(closeBtn)
             wait(20)
             verify(!hist.visible)
@@ -519,8 +517,7 @@ Item {
             verify(panel !== null)
             waitForRendering(panel)
             const card = findChild(panel, "agentSettingsCard")
-            verify(card !== null)
-            compare(card.color, Qt.color("#19191c"))
+            verify(card !== null && card.visible)
 
             // Verify DSH-style Fast/Slow Dual-Brain selector & Realtime auto-collapse!
             const slowSection = findChild(panel, "agentSlowBrainSection")
@@ -528,34 +525,40 @@ Item {
             verify(slowSection !== null && slowSection.visible, "Slow brain section must be visible in HTTP VLM mode")
             verify(rtHint !== null && !rtHint.visible)
 
-            const slowCustomPill = findChild(panel, "slowPoolItem-ch_or/claude-sonnet-4")
-            verify(slowCustomPill !== null)
-            mouseClick(slowCustomPill)
+            function selectDropdownOption(selectorName, itemName) {
+                const sel = findChild(panel, selectorName)
+                verify(sel !== null, selectorName)
+                mouseClick(sel)
+                tryVerify(() => sel.dropdownOpen)
+                waitForRendering(sel.popupContent)
+                const opt = findChild(sel.popupContent, itemName)
+                verify(opt !== null, itemName)
+                sel.ensureOptionVisible(opt)
+                waitForRendering(sel.popupContent)
+                mouseClick(opt)
+                tryVerify(() => !sel.dropdownOpen)
+            }
+
+            selectDropdownOption("agentSlowBrainSelector", "slowPoolItem-ch_or/claude-sonnet-4")
             compare(agent.slowMode, "custom")
             compare(agent.slowProviderId, "ch_or")
             compare(agent.slowModel, "claude-sonnet-4")
 
             // Symmetrical Fast & Slow effort selectors both allow user-chosen thinking levels independently!
-            const fastLowPill = findChild(panel, "fastEffortItem-low")
-            const slowMaxPill = findChild(panel, "slowEffortItem-max")
-            verify(fastLowPill !== null && slowMaxPill !== null)
-            mouseClick(fastLowPill)
-            mouseClick(slowMaxPill)
+            selectDropdownOption("agentFastEffortSelector", "fastEffortItem-low")
+            selectDropdownOption("agentSlowEffortSelector", "slowEffortItem-max")
             compare(agent.fastReasoningEffort, "low")
             compare(agent.slowReasoningEffort, "max")
 
             // Switching Fast Brain to Gemini Live channel automatically collapses Slow Brain section!
-            const liveFastPill = findChild(panel, "fastPoolItem-ch_live/gemini-2.0-flash-live-001")
-            verify(liveFastPill !== null)
-            mouseClick(liveFastPill)
+            selectDropdownOption("agentFastBrainSelector", "fastPoolItem-ch_live/gemini-2.0-flash-live-001")
             wait(20)
             verify(agent.fastIsRealtime)
             verify(!slowSection.visible, "Slow brain section must auto-collapse when Fast Brain is Realtime/Live")
             verify(rtHint.visible, "Realtime single-brain hint must show when Fast Brain is Realtime/Live")
 
             // Switch back to HTTP VLM fast model and verify Playbook controls
-            const vlmFastPill = findChild(panel, "fastPoolItem-ch_default/qwen-vl-fast")
-            mouseClick(vlmFastPill)
+            selectDropdownOption("agentFastBrainSelector", "fastPoolItem-ch_default/qwen-vl-fast")
             wait(20)
             verify(slowSection.visible)
             const pbClearBtn = findChild(panel, "agentPlaybookClearBtn")
@@ -618,8 +621,10 @@ Item {
             agent.fastSupportsDisable = false
             agent.fastReasoningEffort = "disabled"
             wait(20)
-            const snappedFastLow = findChild(panel, "fastEffortItem-low")
-            verify(snappedFastLow !== null && snappedFastLow.selectedEff, "Forced-thinking model must highlight snapped 'low' pill")
+            const fastEffSel = findChild(panel, "agentFastEffortSelector")
+            verify(fastEffSel !== null)
+            const snappedFastLow = findChild(fastEffSel.popupContent, "fastEffortItem-low")
+            verify(snappedFastLow !== null && snappedFastLow.selectedEff, "Forced-thinking model must highlight snapped 'low' option")
         }
 
         function test_unifiedLocalAndRemoteTargetSwitch() {
@@ -642,10 +647,7 @@ Item {
             wait(40)
             verify((win.flags & Qt.WindowStaysOnTopHint) !== 0, "Remote mode must remain permanently topmost")
             compare(lastExcluded, true)
-            const badge = findChild(win, "agentTargetBadge")
-            verify(badge !== null)
-            verify(badge.visible, "Remote mode must show target badge")
-            verify(badge.children[0].text.indexOf("X86") >= 0)
+            compare(win.targetLabel, "X86")
 
             const draft = findChild(win, "agentDraftInput")
             draft.text = "打开远端浏览器"
@@ -656,9 +658,9 @@ Item {
 
             // Switch seamlessly to local desktop mode (hides redundant local badge for minimalist bar)
             win.localDesktopMode = true
+            win.targetLabel = ""
             wait(40)
             verify((win.flags & Qt.WindowStaysOnTopHint) !== 0, "Local desktop mode must stay on top")
-            verify(!badge.visible, "Local mode must hide redundant target badge")
             compare(lastExcluded, true)
 
             draft.text = "打开计算器"
@@ -792,7 +794,7 @@ Item {
             compare(win.pillX, 300)
             compare(win.pillY, 80)
             compare(win.expandUpward, false)
-            compare(pill.y, 0)
+            compare(pill.y, win.shadowPad)
             verify(goal.y > pill.y + pill.height, "Goal bar must flip below pillBar in upper half")
             verify(reply.y > goal.y + goal.height, "Reply card must flip below goalBar in upper half")
 

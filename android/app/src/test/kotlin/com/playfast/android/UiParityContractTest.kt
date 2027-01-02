@@ -10,6 +10,7 @@ import com.playfast.android.ui.PlatformCapabilities
 import com.playfast.android.ui.components.ControlCodeVisualTransformation
 import com.playfast.android.ui.components.normalizePlatformKey
 import com.playfast.android.ui.session.TouchInputEngine
+import com.playfast.android.ui.session.pickBestMatchingDisplayMode
 import com.playfast.android.ui.theme.DarkGlassTokens
 import com.playfast.android.ui.theme.DarkLiquidGlassPalette
 import com.playfast.android.ui.theme.DarkPlayfastPalette
@@ -17,6 +18,10 @@ import com.playfast.android.ui.theme.LightGlassTokens
 import com.playfast.android.ui.theme.LightLiquidGlassPalette
 import com.playfast.android.ui.theme.LightPlayfastPalette
 import com.playfast.android.ui.theme.LiquidGlassPalette
+import com.playfast.android.ui.theme.PfCaptionTokens
+import com.playfast.android.ui.theme.PfControlRuleTokens
+import com.playfast.android.ui.theme.PfGlassOptics
+import com.playfast.android.ui.theme.PfMobileTabBarTokens
 import com.playfast.android.ui.theme.PfMotion
 import com.playfast.android.ui.theme.PfRadii
 import com.playfast.android.ui.theme.PlayfastPalette
@@ -97,10 +102,12 @@ class UiParityContractTest {
             "rimC" to palette.rimC,
             "hi" to palette.hi,
             "shadow" to palette.shadow,
+            "shadowTint" to palette.shadowTint,
             "accent" to palette.accent,
             "accentTop" to palette.accentTop,
             "accent2" to palette.accent2,
             "onAccent" to palette.onAccent,
+            "onSecondary" to palette.onSecondary,
             "ok" to palette.ok,
             "warn" to palette.warn,
             "err" to palette.err,
@@ -110,12 +117,18 @@ class UiParityContractTest {
             "hair" to palette.hair,
             "ring" to palette.ring,
             "scrim" to palette.scrim,
+            "menuA" to palette.menuA,
+            "menuB" to palette.menuB,
             "menuBg" to palette.menuBg,
             "tipBg" to palette.tipBg,
             "sbarTop" to palette.sbarTop,
             "sbarBot" to palette.sbarBot,
             "overlayA" to palette.overlayA,
             "overlayB" to palette.overlayB,
+            "overlayFallbackA" to palette.overlayFallbackA,
+            "overlayFallbackB" to palette.overlayFallbackB,
+            "overlayInk" to palette.overlayInk,
+            "overlayTextShadow" to palette.overlayTextShadow,
             "lockbarA" to palette.lockbarA,
             "lockbarB" to palette.lockbarB,
             "lockbarInk" to palette.lockbarInk,
@@ -128,6 +141,55 @@ class UiParityContractTest {
             "orbBgA" to palette.orbBgA,
             "orbBgB" to palette.orbBgB,
             "brainPurple" to palette.brainPurple,
+            "activeHighlightInk" to palette.activeHighlightInk,
+            "sessionTileBg" to palette.sessionTileBg,
+            "sessionTileBorder" to palette.sessionTileBorder,
+            "sessionTileActiveBg" to palette.sessionTileActiveBg,
+            "sessionTileActiveBorder" to palette.sessionTileActiveBorder,
+            "sessionTileActiveInk" to palette.sessionTileActiveInk,
+            "sessionTileDangerBg" to palette.sessionTileDangerBg,
+            "sessionTileDangerBorder" to palette.sessionTileDangerBorder,
+            "sessionTileDangerInk" to palette.sessionTileDangerInk,
+            "sessionChipBg" to palette.sessionChipBg,
+            "sessionChipBorder" to palette.sessionChipBorder,
+            "sessionPillActiveBg" to palette.sessionPillActiveBg,
+            "sessionPillActiveBorder" to palette.sessionPillActiveBorder,
+            "sessionPillIdleBg" to palette.sessionPillIdleBg,
+            "sessionPillIdleBorder" to palette.sessionPillIdleBorder,
+            "goalCyan" to palette.goalCyan,
+            "goalAmber" to palette.goalAmber,
+            "avatarStart" to palette.avatarStart,
+            "avatarEnd" to palette.avatarEnd,
+            "brandSparkTop" to palette.brandSparkTop,
+            "toastInfoBg" to palette.toastInfoBg,
+            "toastInfoBorder" to palette.toastInfoBorder,
+            "toastOkBg" to palette.toastOkBg,
+            "toastOkBorder" to palette.toastOkBorder,
+            "toastWarnBg" to palette.toastWarnBg,
+            "toastWarnBorder" to palette.toastWarnBorder,
+            "aiCursorRipple" to palette.aiCursorRipple,
+            "aiCursorRing" to palette.aiCursorRing,
+            "aiCursorBadgeA" to palette.aiCursorBadgeA,
+            "aiCursorBadgeB" to palette.aiCursorBadgeB,
+            "aiCursorBadgeInk" to palette.aiCursorBadgeInk,
+            "aiOrbRecBg" to palette.aiOrbRecBg,
+            "aiOrbGoalRunBg" to palette.aiOrbGoalRunBg,
+            "aiOrbGoalPausedBg" to palette.aiOrbGoalPausedBg,
+            "aiOrbRecAccent" to palette.aiOrbRecAccent,
+            "aiOrbBusyInk" to palette.aiOrbBusyInk,
+            "aiOrbCometMid" to palette.aiOrbCometMid,
+            "aiStopFill" to palette.aiStopFill,
+            "aiStateOff" to palette.aiStateOff,
+            "aiStateAsr" to palette.aiStateAsr,
+            "aiStateExec" to palette.aiStateExec,
+            "aiStateListen" to palette.aiStateListen,
+            "aiStateIdle" to palette.aiStateIdle,
+            "themeThumbLightA" to palette.themeThumbLightA,
+            "themeThumbLightB" to palette.themeThumbLightB,
+            "themeThumbLightC" to palette.themeThumbLightC,
+            "themeThumbDarkA" to palette.themeThumbDarkA,
+            "themeThumbDarkB" to palette.themeThumbDarkB,
+            "themeThumbDarkC" to palette.themeThumbDarkC,
         )
         for ((key, color) in actual) {
             val expectedHex = expectedObj.getString(key)
@@ -194,6 +256,36 @@ class UiParityContractTest {
         assertEquals(motion.getInt("normal_ms"), PfMotion.NormalMs)
         assertEquals(motion.getInt("pop_ms"), PfMotion.PopMs)
         assertEquals(motion.getInt("spring_ms"), PfMotion.SpringMs)
+
+        // v2 Caption dual-color tokens (User mint green vs AI ice blue vs Warn amber)
+        val caption = lg.getJSONObject("caption")
+        assertEquals(parseHexColorArgb(caption.getString("user_ink")), PfCaptionTokens.UserInk.value.shr(32).toLong() and 0xFFFFFFFFL)
+        assertEquals(parseHexColorArgb(caption.getString("user_prev_ink")), PfCaptionTokens.UserPrevInk.value.shr(32).toLong() and 0xFFFFFFFFL)
+        assertEquals(parseHexColorArgb(caption.getString("user_dot")), PfCaptionTokens.UserDot.value.shr(32).toLong() and 0xFFFFFFFFL)
+        assertEquals(parseHexColorArgb(caption.getString("ai_ink")), PfCaptionTokens.AiInk.value.shr(32).toLong() and 0xFFFFFFFFL)
+        assertEquals(parseHexColorArgb(caption.getString("ai_dot")), PfCaptionTokens.AiDot.value.shr(32).toLong() and 0xFFFFFFFFL)
+        assertEquals(parseHexColorArgb(caption.getString("warn_ink")), PfCaptionTokens.WarnInk.value.shr(32).toLong() and 0xFFFFFFFFL)
+        assertEquals(parseHexColorArgb(caption.getString("warn_dot")), PfCaptionTokens.WarnDot.value.shr(32).toLong() and 0xFFFFFFFFL)
+
+        // v2 Option 1 (方案 1) ND Multiplicative Frosted Glass optics & mobile TabBar / control rules
+        val blur = lg.getJSONObject("blur")
+        assertEquals(blur.getInt("session_overlay_blur_px").toFloat(), PfGlassOptics.SessionOverlayBlur.value, 0.01f)
+        assertEquals(blur.getDouble("dark_overlay_saturate").toFloat(), PfGlassOptics.DarkOverlaySaturate, 0.001f)
+        assertEquals(blur.getDouble("dark_overlay_brightness").toFloat(), PfGlassOptics.DarkOverlayBrightness, 0.001f)
+        assertEquals(blur.getDouble("dark_menu_brightness").toFloat(), PfGlassOptics.DarkMenuBrightness, 0.001f)
+        assertEquals(0x00FFFFFFL, DarkLiquidGlassPalette.sheen.value.shr(32).toLong() and 0xFFFFFFFFL)
+
+        val tabbar = lg.getJSONObject("mobile_tabbar")
+        assertEquals(tabbar.getBoolean("icon_only"), PfMobileTabBarTokens.IconOnly)
+        assertEquals(tabbar.getBoolean("show_labels"), PfMobileTabBarTokens.ShowLabels)
+        assertEquals(tabbar.getInt("icon_size_dp").toFloat(), PfMobileTabBarTokens.IconSize.value, 0.01f)
+
+        val rules = lg.getJSONObject("control_rules")
+        assertEquals(rules.getInt("segmented_max_options"), PfControlRuleTokens.SegmentedMaxOptions)
+        assertEquals(rules.getInt("select_min_options"), PfControlRuleTokens.SelectMinOptions)
+        assertEquals(rules.getInt("fetch_model_list_max_height_dp").toFloat(), PfControlRuleTokens.FetchModelListMaxHeight.value, 0.01f)
+        assertEquals(rules.getBoolean("ai_unsaved_leave_prompt"), PfControlRuleTokens.AiUnsavedLeavePrompt)
+        assertEquals(rules.getBoolean("ai_expand_auto_focus"), PfControlRuleTokens.AiExpandAutoFocus)
 
         val thresholds = contract.getJSONObject("thresholds")
         val goodBelow = thresholds.getLong("latency_good_below_ms")
@@ -361,6 +453,26 @@ class UiParityContractTest {
             }
         }
 
+        // v2 Zero-bare-color & v2 UX architecture red lines across ALL Kotlin UI files (except generated Tokens.kt)
+        val uiDir = File(repoRoot, "android/app/src/main/kotlin/com/playfast/android/ui")
+        val bareColorRegex = Regex("""Color\s*\(\s*0x[0-9A-Fa-f]+""")
+        val hexColorRegex = Regex("""#[0-9A-Fa-f]{6,8}\b""")
+        val ktFiles = uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" && it.name != "Tokens.kt" }.toList()
+        assertTrue("Expected Kotlin UI files under ${uiDir.path}", ktFiles.isNotEmpty())
+        for (kt in ktFiles) {
+            val text = kt.readText(Charsets.UTF_8)
+            assertFalse("${kt.name} must not hardcode Color(0x...) outside Tokens.kt", bareColorRegex.containsMatchIn(text))
+            assertFalse("${kt.name} must not hardcode #RRGGBB/#AARRGGBB hex strings outside Tokens.kt", hexColorRegex.containsMatchIn(text))
+        }
+        assertTrue("SessionScreen.kt must use TextureView for AspectFit + GPU RenderEffect frosted sampling", sessionSrc.contains("RemoteTouchTextureView"))
+        assertFalse("SessionScreen.kt must not use legacy SurfaceView", sessionSrc.contains("RemoteTouchSurfaceView"))
+        assertTrue("AgentSettingsContent.kt must implement unsaved changes dialog", agentSettingsSrc.contains("有未保存的修改"))
+        assertTrue("PfComponents.kt must implement PfSelect dropdown", componentsSrc.contains("fun <T> PfSelect("))
+
+        val prototypeHtml = File(repoRoot, "docs/design/playfast_c_full_prototype.html").readText(Charsets.UTF_8)
+        assertFalse("Prototype HTML must retain ONLY Option 1 (no GLASS_MODES toggle)", prototypeHtml.contains("GLASS_MODES"))
+        assertFalse("Prototype HTML must retain ONLY Option 1 (no data-glass attribute)", prototypeHtml.contains("data-glass"))
+
         // ControlCodeVisualTransformation 3-digit grouping & offset round-trip
         val vt = ControlCodeVisualTransformation()
         val transformed = vt.filter(AnnotatedString("612970771"))
@@ -439,6 +551,7 @@ class UiParityContractTest {
         }
 
         assertEquals(0 to 0, PlayfastClientNative.computeEffectiveViewPair("native", 1280, 720, 2560, 1440))
+        assertEquals(0 to 0, PlayfastClientNative.computeEffectiveViewPair("match_device", 1280, 720, 2560, 1440))
         assertEquals(1280 to 720, PlayfastClientNative.computeEffectiveViewPair("adaptive", 1280, 720, 2560, 1440))
         assertEquals(1920 to 1080, PlayfastClientNative.computeEffectiveViewPair("cap_1080p", 1280, 720, 2560, 1440))
         assertEquals(1080 to 1920, PlayfastClientNative.computeEffectiveViewPair("cap_1080p", 1280, 720, 1440, 2560))
@@ -673,5 +786,16 @@ class UiParityContractTest {
         assertEquals("connecting", PlayfastClientNative.computeConnectionStageStr(true, false, false))
         assertEquals("loading_frame", PlayfastClientNative.computeConnectionStageStr(true, true, false))
         assertEquals("connected", PlayfastClientNative.computeConnectionStageStr(true, true, true))
+
+        // match_device display mode selection parity (exact match vs closest aspect-ratio fallback)
+        val sampleModes = listOf(
+            DisplayModeItem(1920, 1080, 60),
+            DisplayModeItem(2560, 1080, 60),
+            DisplayModeItem(2560, 1440, 144),
+            DisplayModeItem(3840, 2160, 60),
+        )
+        assertEquals(DisplayModeItem(2560, 1440, 144), pickBestMatchingDisplayMode(sampleModes, 2560, 1440))
+        // 2400x1080 (20:9 phone) picks 2560x1080 (21:9 ultrawide) rather than stretching 16:9
+        assertEquals(DisplayModeItem(2560, 1080, 60), pickBestMatchingDisplayMode(sampleModes, 2400, 1080))
     }
 }

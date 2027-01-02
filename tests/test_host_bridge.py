@@ -1,4 +1,4 @@
-"""End-to-end integration test for integrations/miniskydive/host_bridge.py against unmodified upstream."""
+"""End-to-end integration test for agent/miniskydive/host_bridge.py against unmodified upstream."""
 from __future__ import annotations
 
 import atexit
@@ -38,7 +38,7 @@ def recv_frame(proc: subprocess.Popen[bytes]) -> tuple[int, dict]:
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
-    bridge = root / "integrations" / "miniskydive" / "host_bridge.py"
+    bridge = root / "agent" / "miniskydive" / "host_bridge.py"
     upstream = root / "third_party" / "miniskydive" / "src"
 
     sub_tmp = tempfile.TemporaryDirectory(prefix="pf_bridge_sub_")
@@ -620,10 +620,16 @@ def main() -> int:
                 win_prompt = prompts_mod.build_system_prompt("windows", coord_space="pixel")
                 assert "long_press" not in win_prompt, "Prompt bloat: long_press should NOT be in System Prompt"
                 assert "triple_click" not in win_prompt, "Prompt bloat: triple_click should NOT be in System Prompt"
+                assert "right_click" not in win_prompt, "Redundant verb: right_click should NOT be in System Prompt"
                 assert "click X Y [left|right|middle] [MS]" in win_prompt
                 assert "drag X1 Y1 X2 Y2 [left|right|middle]" in win_prompt
                 assert "mouse_down" not in win_prompt, "Prompt bloat: mouse_down should NOT be in System Prompt"
                 assert "mouse_up" not in win_prompt, "Prompt bloat: mouse_up should NOT be in System Prompt"
+
+                import skydive_agent.llm.realtime_bridge as realtime_mod
+                rt_prompt = realtime_mod.build_realtime_system_prompt()
+                assert "right_click" not in rt_prompt, "Redundant verb: right_click should NOT be in Realtime Prompt"
+                assert "click X Y [left|right|middle] [MS]" in rt_prompt
 
                 # When no goal is active, `format_goal_state_note` must add 0 characters of context noise!
                 assert b_inst.goal_text == ""
@@ -643,7 +649,11 @@ def main() -> int:
                 assert parsed_dsml_drag.args == {"x1": 400, "y1": 385, "x2": 700, "y2": 520, "button": "right"}
 
                 timed_click = parse_action_line("click 512 288 right 160")
-                assert timed_click is not None and timed_click.args == {"x": 512, "y": 288, "button": "right", "ms": 160}
+                assert timed_click is not None and timed_click.verb == "click" and timed_click.args == {"x": 512, "y": 288, "button": "right", "ms": 160}
+                legacy_rc = parse_action_line("right_click 512 288")
+                assert legacy_rc is not None and legacy_rc.verb == "click" and legacy_rc.args == {"x": 512, "y": 288, "button": "right"}
+                legacy_rc_timed = parse_action_line("right_click 512 288 180")
+                assert legacy_rc_timed is not None and legacy_rc_timed.verb == "click" and legacy_rc_timed.args == {"x": 512, "y": 288, "button": "right", "ms": 180}
                 multi_drag = parse_action_line("drag 100 100 220 180 360 260 middle")
                 assert multi_drag is not None and multi_drag.args["button"] == "middle"
                 assert multi_drag.args["points"] == [[100, 100], [220, 180], [360, 260]]
@@ -1513,7 +1523,9 @@ def main() -> int:
         orig_clip_text: str | None = None
         had_orig_clip_text = False
         had_orig_clip_formats = False
-        if _clip_u32.OpenClipboard(None):
+        clipboard_accessible = bool(_clip_u32.OpenClipboard(None))
+        clipboard_open_err = 0 if clipboard_accessible else _ct.get_last_error()
+        if clipboard_accessible:
             try:
                 had_orig_clip_formats = _clip_u32.CountClipboardFormats() > 0
                 if _clip_u32.IsClipboardFormatAvailable(13):  # CF_UNICODETEXT
@@ -1530,7 +1542,12 @@ def main() -> int:
                 _clip_u32.CloseClipboard()
         try:
             test_clip_str = "Playfast剪贴板直粘测试_2026_<OK>"
-            assert active_os.paste_text_via_clipboard(test_clip_str) is True
+            if clipboard_accessible:
+                assert active_os.paste_text_via_clipboard(test_clip_str) is True
+            elif clipboard_open_err == 5:  # ERROR_ACCESS_DENIED (locked desktop / UI-restricted job)
+                assert active_os.paste_text_via_clipboard(test_clip_str) is False
+            else:
+                assert active_os.paste_text_via_clipboard(test_clip_str) is True
         finally:
             if had_orig_clip_text and orig_clip_text is not None:
                 active_os.paste_text_via_clipboard(orig_clip_text)

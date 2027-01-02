@@ -23,23 +23,23 @@ if(WIN32 AND TARGET playfast_ui)
     add_test(NAME qml_metaobject_test COMMAND qml_metaobject_test)
     set_tests_properties(qml_metaobject_test PROPERTIES TIMEOUT 30
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-    add_executable(device_history_test device_history_test.cpp ${PROJECT_SOURCE_DIR}/app/DeviceHistory.cpp)
-    target_include_directories(device_history_test PRIVATE ${PROJECT_SOURCE_DIR}/app ${PROJECT_SOURCE_DIR}/core/include)
+    add_executable(device_history_test device_history_test.cpp ${PROJECT_SOURCE_DIR}/desktop/app/DeviceHistory.cpp)
+    target_include_directories(device_history_test PRIVATE ${PROJECT_SOURCE_DIR}/desktop/app ${PROJECT_SOURCE_DIR}/core/include)
     target_link_libraries(device_history_test PRIVATE Qt6::Core playfast::client_common playfast::builtin_server crypt32)
     add_test(NAME device_history_test COMMAND device_history_test)
     set_tests_properties(device_history_test PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-    add_executable(agent_settings_test agent_settings_test.cpp ${PROJECT_SOURCE_DIR}/app/AgentSettings.cpp)
-    target_include_directories(agent_settings_test PRIVATE ${PROJECT_SOURCE_DIR}/app ${PROJECT_SOURCE_DIR}/core/include)
+    add_executable(agent_settings_test agent_settings_test.cpp ${PROJECT_SOURCE_DIR}/desktop/app/AgentSettings.cpp)
+    target_include_directories(agent_settings_test PRIVATE ${PROJECT_SOURCE_DIR}/desktop/app ${PROJECT_SOURCE_DIR}/core/include)
     target_link_libraries(agent_settings_test PRIVATE Qt6::Core playfast::client_common crypt32)
     add_test(NAME agent_settings_test COMMAND agent_settings_test)
     set_tests_properties(agent_settings_test PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     add_executable(auto_update_test
         auto_update_test.cpp
-        ${PROJECT_SOURCE_DIR}/app/PackageManager.h
-        ${PROJECT_SOURCE_DIR}/app/PackageManager.cpp
+        ${PROJECT_SOURCE_DIR}/desktop/app/PackageManager.h
+        ${PROJECT_SOURCE_DIR}/desktop/app/PackageManager.cpp
     )
     set_target_properties(auto_update_test PROPERTIES AUTOMOC ON)
-    target_include_directories(auto_update_test PRIVATE ${PROJECT_SOURCE_DIR}/app ${PROJECT_SOURCE_DIR}/core/include)
+    target_include_directories(auto_update_test PRIVATE ${PROJECT_SOURCE_DIR}/desktop/app ${PROJECT_SOURCE_DIR}/core/include)
     target_link_libraries(auto_update_test PRIVATE Qt6::Core playfast::client_common winhttp bcrypt shell32 advapi32 user32 ws2_32)
     add_dependencies(auto_update_test playfast)
     add_test(NAME auto_update_test COMMAND auto_update_test)
@@ -153,15 +153,15 @@ if(WIN32)
     # M4 硬件编码/解码与全显存 4:4:4 端到端管线测试（不依赖桌面解锁，直接在 GPU 显存纹理上测全链路与亚像素色度精度）。
     add_executable(m4_gpu_pipeline_test
         m4_gpu_pipeline_test.cpp
-        ${PROJECT_BINARY_DIR}/session/shaders/nv12_vs.h
-        ${PROJECT_BINARY_DIR}/session/shaders/nv12_ps.h
-        ${PROJECT_BINARY_DIR}/session/shaders/yuv444_ps.h
-        ${PROJECT_BINARY_DIR}/session/shaders/ayuv_ps.h
+        ${PROJECT_BINARY_DIR}/desktop/session/shaders/nv12_vs.h
+        ${PROJECT_BINARY_DIR}/desktop/session/shaders/nv12_ps.h
+        ${PROJECT_BINARY_DIR}/desktop/session/shaders/yuv444_ps.h
+        ${PROJECT_BINARY_DIR}/desktop/session/shaders/ayuv_ps.h
     )
     target_link_libraries(m4_gpu_pipeline_test PRIVATE playfast::core d3d11 dxgi)
     target_include_directories(m4_gpu_pipeline_test PRIVATE
         ${PROJECT_SOURCE_DIR}/core/src
-        ${PROJECT_BINARY_DIR}/session/shaders
+        ${PROJECT_BINARY_DIR}/desktop/session/shaders
     )
     add_dependencies(m4_gpu_pipeline_test playfast_session)
 

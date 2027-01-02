@@ -1,6 +1,6 @@
-# 两个进程的连通与 QUIC 控制面测试。用法：pwsh two_process.ps1 [-BuildDir build\dev-release] [-LanAddress 192.168.1.12]
+# 两个进程的连通与 QUIC 控制面测试。用法：pwsh two_process.ps1 [-BuildDir out\build\win-release] [-LanAddress 192.168.1.12]
 param(
-    [string]$BuildDir = (Join-Path $PSScriptRoot '..\build\dev'),
+    [string]$BuildDir = (Join-Path $PSScriptRoot '..\out\build\win-release'),
     [string]$LanAddress
 )
 $ErrorActionPreference = 'Stop'

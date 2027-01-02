@@ -1,6 +1,6 @@
 import QtQuick
 import QtTest
-import "../../app" as Client
+import "../../desktop/app" as Client
 
 Item {
     id: stage
@@ -135,8 +135,8 @@ Item {
             const fs = control("toolbarFullscreenButton")
 
             verify(res.x < lat.x)
-            verify(lat.x < disp.x)
-            verify(disp.x < codec.x)
+            verify(!disp.visible)
+            verify(lat.x < codec.x)
             verify(chroma444.visible)
             verify(codec.x < chroma444.x)
             verify(chroma444.x < conn.x)
@@ -145,9 +145,8 @@ Item {
 
             compare(control("toolbarResolutionText").text, "1920×1080")
             compare(control("toolbarLatencyText").text, "12 ms")
-            compare(control("toolbarDisplayText").text, "显示器 1")
             compare(control("toolbarCodecText").text, "HEVC")
-            compare(control("toolbarConnectionText").text, "P2P直连")
+            compare(control("toolbarConnectionText").text, "P2P 直连")
             compare(control("toolbarFullscreenText").text, "全屏")
             compare(control("toolbarFullscreenIcon").glyph, "fullscreen")
             verify(oneToOne.enabled)
@@ -158,9 +157,8 @@ Item {
             const chevron = control("toolbarDisplayChevron")
             const popup = control("toolbarDisplayPopup")
 
+            verify(!dispBtn.visible)
             verify(!chevron.visible)
-            mouseClick(dispBtn)
-            verify(!popup.visible)
 
             bar.displays = [
                 { index: 0, number: 1, width: 1920, height: 1080, primary: true, label: "显示器 1", resolution: "1920×1080" },
@@ -169,16 +167,20 @@ Item {
             bar.displayCount = 2
             waitForRendering(bar)
 
-            verify(chevron.visible)
+            verify(dispBtn.visible)
+            verify(!chevron.visible)
+            compare(control("toolbarDisplayText").text, "屏 1/2")
             mouseClick(dispBtn)
-            tryVerify(() => popup.visible)
-
-            const opt1 = findChild(popup.contentItem, "toolbarDisplayOption-1")
-            verify(opt1 !== null, "toolbarDisplayOption-1")
-            mouseClick(opt1)
-            tryVerify(() => !popup.visible)
+            verify(!popup.visible)
             compare(selectedDisplays.length, 1)
             compare(selectedDisplays[0], 1)
+
+            bar.activeDisplayIndex = 1
+            waitForRendering(bar)
+            compare(control("toolbarDisplayText").text, "屏 2/2")
+            mouseClick(dispBtn)
+            compare(selectedDisplays.length, 2)
+            compare(selectedDisplays[1], 0)
         }
 
         function test_codecDropdownSwitchesMutuallySupportedFormat() {
@@ -298,13 +300,13 @@ Item {
             const tip = control("toolbarResolutionToolTip")
             const oneToOne = control("toolbarOneToOneButton")
 
-            // 编码分辨率与被控端物理分辨率一致（或尚未上报物理分辨率）时，提示文案为默认“当前远程分辨率”
-            compare(tip.text, "当前远程分辨率")
+            // 编码分辨率与被控端物理分辨率一致（或尚未上报物理分辨率）时，提示文案为“分辨率”
+            compare(tip.text, "分辨率")
             bar.remotePhysicalWidth = 1920
             bar.remotePhysicalHeight = 1080
-            compare(tip.text, "当前远程分辨率")
+            compare(tip.text, "分辨率")
 
-            // 控制端小窗口触发降分辨率编码时，提示明确展示“当前编码分辨率”与“被控端物理分辨率”
+            // 控制端小窗口触发降分辨率编码时，提示明确展示编码分辨率与远端物理分辨率
             bar.remotePhysicalWidth = 2560
             bar.remotePhysicalHeight = 1440
             bar.remoteWidth = 1280
@@ -312,7 +314,7 @@ Item {
             bar.resolutionText = "1280×720"
             waitForRendering(bar)
             compare(control("toolbarResolutionText").text, "1280×720")
-            compare(tip.text, "当前编码分辨率 1280×720（被控端物理分辨率 2560×1440）")
+            compare(tip.text, "当前编码分辨率 1280×720 · 远端 2560×1440")
             verify(oneToOne.enabled)
         }
 
@@ -323,8 +325,8 @@ Item {
             const chevron = control("toolbarConnectionChevron")
             const popup = control("toolbarConnectionPopup")
 
-            // 1. 当前为 P2P 直连且允许强制中继：显示“P2P直连”及下拉箭头，仅弹出“强制中继”选项
-            compare(connText.text, "P2P直连")
+            // 1. 当前为 P2P 直连且允许强制中继：显示“P2P 直连”及下拉箭头，仅弹出“强制中继”选项
+            compare(connText.text, "P2P 直连")
             verify(chevron.visible)
             mouseClick(connBtn)
             tryVerify(() => popup.visible)
@@ -347,19 +349,19 @@ Item {
             bar.canForceRelay = false
             waitForRendering(bar)
             compare(connText.text, "切换中…")
-            compare(connTip.text, "正在切换为 UDP Relay 中继连接…")
+            compare(connTip.text, "正在切换至中继…")
             verify(!chevron.visible)
             mouseClick(connBtn)
             verify(!popup.visible)
 
-            // 3. 从 P2P 切到 UDP Relay 后（canRestoreDirect=true）：显示“UDP Relay”与下拉箭头，可“切回直连”
+            // 3. 从 P2P 切到中继后（canRestoreDirect=true）：显示“中继”与下拉箭头，可“切回直连”
             bar.connectionSwitching = false
             bar.connectionSwitchTarget = 0
             bar.connectionMode = 2
             bar.canForceRelay = false
             bar.canRestoreDirect = true
             waitForRendering(bar)
-            compare(connText.text, "UDP Relay")
+            compare(connText.text, "中继")
             verify(chevron.visible)
             mouseClick(connBtn)
             tryVerify(() => popup.visible)
@@ -381,24 +383,24 @@ Item {
             compare(connTip.text, "正在切回 P2P 直连…")
             verify(!chevron.visible)
 
-            // 5. 仅支持中继（canRestoreDirect=false）：只显示“UDP Relay”，无下拉菜单
+            // 5. 仅支持中继（canRestoreDirect=false）：只显示“中继”，无下拉菜单
             bar.connectionSwitching = false
             bar.connectionSwitchTarget = 0
             bar.connectionMode = 2
             bar.canForceRelay = false
             bar.canRestoreDirect = false
             waitForRendering(bar)
-            compare(connText.text, "UDP Relay")
+            compare(connText.text, "中继")
             verify(!chevron.visible)
             mouseClick(connBtn)
             verify(!popup.visible)
 
-            // 6. IP 直连模式：显示“IP直连”，无下拉菜单
+            // 6. IP 直连模式：显示“IP 直连”，无下拉菜单
             bar.connectionMode = 1
             bar.connectionDirectIp = true
             bar.canForceRelay = false
             waitForRendering(bar)
-            compare(connText.text, "IP直连")
+            compare(connText.text, "IP 直连")
             verify(!chevron.visible)
             mouseClick(connBtn)
             verify(!popup.visible)
@@ -432,7 +434,8 @@ Item {
             verify(sysKeysBtn.visible)
             verify(scBtn.visible)
             compare(control("toolbarMuteIcon").glyph, "volume")
-            compare(control("toolbarSysKeysIcon").glyph, "lock")
+            compare(control("toolbarSysKeysIcon").glyph, "kbd")
+            verify(sysKeysBtn.isActive)
 
             mouseClick(muteBtn)
             compare(muteToggleCount, 1)
@@ -444,7 +447,8 @@ Item {
             compare(sysKeysToggleCount, 1)
             bar.systemKeysGrabbed = false
             waitForRendering(bar)
-            compare(control("toolbarSysKeysIcon").glyph, "unlock")
+            compare(control("toolbarSysKeysIcon").glyph, "kbd")
+            verify(!sysKeysBtn.isActive)
 
             // 打开快捷键与实时控制浮层并验证菜单内开关
             mouseClick(scBtn)
@@ -475,7 +479,7 @@ Item {
             waitForRendering(bar)
             verify(privBtn.visible)
             verify(xferBadge.visible)
-            compare(control("toolbarPrivacyIcon").glyph, "eye")
+            compare(control("toolbarPrivacyIcon").glyph, "privacy")
             compare(control("toolbarTransferText").text, "正在发送文件 1/2 (55%)")
 
             mouseClick(privBtn)
@@ -556,13 +560,21 @@ Item {
             waitForRendering(bar)
 
             const fixedModeBtn = findChild(brPopup.contentItem, "toolbarBitrateMode-fixed")
-            const preset35 = findChild(brPopup.contentItem, "toolbarBitratePreset-35000")
-            verify(fixedModeBtn !== null && preset35 !== null)
+            const brPresetSel = findChild(brPopup.contentItem, "toolbarBitratePresetSelector")
+            verify(fixedModeBtn !== null && brPresetSel !== null)
             mouseClick(fixedModeBtn)
             compare(pickedBitrates.length, 1)
             compare(pickedBitrates[0].fixed, true)
             bar.bitrateMode = "fixed"
+            mouseClick(brPresetSel)
+            tryVerify(() => brPresetSel.dropdownOpen)
+            waitForRendering(brPresetSel.popupContent)
+            const preset35 = findChild(brPresetSel.popupContent, "toolbarBitratePreset-35000")
+            verify(preset35 !== null)
+            brPresetSel.ensureOptionVisible(preset35)
+            waitForRendering(brPresetSel.popupContent)
             mouseClick(preset35)
+            tryVerify(() => !brPresetSel.dropdownOpen)
             compare(pickedBitrates.length, 2)
             compare(pickedBitrates[1].kbps, 35000)
             compare(pickedBitrates[1].fixed, true)
@@ -594,10 +606,22 @@ Item {
             waitForRendering(bar)
 
             const slider = findChild(brPopup.contentItem, "toolbarBitrateSlider")
-            const preset50 = findChild(brPopup.contentItem, "toolbarBitratePreset-50000")
-            const preset4 = findChild(brPopup.contentItem, "toolbarBitratePreset-4000")
-            verify(slider !== null && preset50 !== null && preset4 !== null)
+            const brPresetSel = findChild(brPopup.contentItem, "toolbarBitratePresetSelector")
+            verify(slider !== null && brPresetSel !== null)
             compare(Math.round(slider.value), 20)
+
+            function pickBitratePreset(itemName) {
+                mouseClick(brPresetSel)
+                tryVerify(() => brPresetSel.dropdownOpen)
+                waitForRendering(brPresetSel.popupContent)
+                const item = findChild(brPresetSel.popupContent, itemName)
+                verify(item !== null, itemName)
+                brPresetSel.ensureOptionVisible(item)
+                waitForRendering(brPresetSel.popupContent)
+                mouseClick(item)
+                tryVerify(() => !brPresetSel.dropdownOpen)
+                verify(brPopup.visible, "Parent bitrate popup must stay open after selecting dropdown preset")
+            }
 
             // Simulate dragging the slider and releasing
             slider.pressed = true
@@ -610,13 +634,13 @@ Item {
             compare(Math.round(slider.value), 28)
 
             // Clicking presets after a manual slider drag must still update the slider value
-            mouseClick(preset50)
+            pickBitratePreset("toolbarBitratePreset-50000")
             waitForRendering(bar)
             compare(emitted.length, 2)
             compare(emitted[1].kbps, 50000)
             compare(Math.round(slider.value), 50)
 
-            mouseClick(preset4)
+            pickBitratePreset("toolbarBitratePreset-4000")
             waitForRendering(bar)
             compare(emitted.length, 3)
             compare(emitted[2].kbps, 4000)

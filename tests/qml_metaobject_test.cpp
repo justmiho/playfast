@@ -188,11 +188,11 @@ int main(int argc, char *argv[])
         }
     }
 
-    // 3. Scan all app/*.qml for direct launcher.<fn>( and packages.<fn>( calls.
+    // 3. Scan all desktop/app/*.qml for direct launcher.<fn>( and packages.<fn>( calls.
     {
-        QDir appDir(repoRoot + QStringLiteral("/app"));
+        QDir appDir(repoRoot + QStringLiteral("/desktop/app"));
         const QStringList qmlFiles = appDir.entryList({QStringLiteral("*.qml")}, QDir::Files);
-        check(!qmlFiles.isEmpty(), QStringLiteral("No QML files found under app/"));
+        check(!qmlFiles.isEmpty(), QStringLiteral("No QML files found under desktop/app/"));
         const QRegularExpression launcherCallRe(QStringLiteral(R"(\blauncher\.([A-Za-z_][A-Za-z0-9_]*)\s*\()"));
         const QRegularExpression packagesCallRe(QStringLiteral(R"(\bpackages\.([A-Za-z_][A-Za-z0-9_]*)\s*\()"));
 

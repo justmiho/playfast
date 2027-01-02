@@ -17,7 +17,7 @@ get_filename_component(PF_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.."
 
 # 指向 vcpkg arm64-android 静态依赖目录（OpenSSL / ngtcp2 / Opus，严禁 Qt/SDL3/FFmpeg）。
 if(NOT DEFINED PF_VCPKG_INSTALLED_DIR OR PF_VCPKG_INSTALLED_DIR STREQUAL "")
-    set(PF_VCPKG_INSTALLED_DIR "${PF_REPO_ROOT}/build/android-deps" CACHE PATH "Android vcpkg installed root")
+    set(PF_VCPKG_INSTALLED_DIR "${PF_REPO_ROOT}/out/cache/vcpkg-android" CACHE PATH "Android vcpkg installed root")
 endif()
 set(_pf_android_deps "${PF_VCPKG_INSTALLED_DIR}/arm64-android")
 

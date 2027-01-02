@@ -1,22 +1,38 @@
 package com.playfast.android.ui.agent
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -24,6 +40,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -39,19 +59,21 @@ import com.playfast.android.ui.components.PfFieldLabel
 import com.playfast.android.ui.components.PfGlassButton
 import com.playfast.android.ui.components.PfHairline
 import com.playfast.android.ui.components.PfIcon
+import com.playfast.android.ui.components.PfIconButton
 import com.playfast.android.ui.components.PfIconName
 import com.playfast.android.ui.components.PfInput
 import com.playfast.android.ui.components.PfLinkButton
 import com.playfast.android.ui.components.PfModalDialog
-import com.playfast.android.ui.components.PfOptionPill
-import com.playfast.android.ui.components.PfOptionPills
 import com.playfast.android.ui.components.PfSectionTitle
 import com.playfast.android.ui.components.PfSegmentedControl
-import com.playfast.android.ui.components.PfSpinner
+import com.playfast.android.ui.components.PfSelect
+import com.playfast.android.ui.components.PfSemanticKind
 import com.playfast.android.ui.components.PfSwitch
 import com.playfast.android.ui.components.PfTagPill
 import com.playfast.android.ui.components.pfGlass
+import com.playfast.android.ui.components.pfInset
 import com.playfast.android.ui.theme.LocalPlayfastGlass
+import com.playfast.android.ui.theme.PfControlRuleTokens
 import com.playfast.android.ui.theme.tabular
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -93,6 +115,68 @@ data class AgentSettingsSaveRequest(
     val playbookEnabled: Boolean = true,
 )
 
+/**
+ * 顶栏「保存」按钮与未保存离开拦截控制器（docs/design-system.md §3.2）。
+ */
+@Stable
+class AgentSettingsFormController {
+    var isDirty: Boolean by mutableStateOf(false)
+        internal set
+    var validationError: String by mutableStateOf("")
+        internal set
+    var savedTick: Boolean by mutableStateOf(false)
+        internal set
+    internal var saveAction: (() -> Boolean)? = null
+
+    fun triggerSave(): Boolean = saveAction?.invoke() ?: false
+}
+
+@Composable
+fun rememberAgentSettingsFormController(): AgentSettingsFormController =
+    remember { AgentSettingsFormController() }
+
+/**
+ * 1:1 复刻原型 `D.aiUnsaved` 未保存修改离开确认弹窗（放弃修改 / 取消 / 保存）。
+ */
+@Composable
+fun UnsavedAiChangesDialog(
+    centered: Boolean = false,
+    saving: Boolean = false,
+    onDiscard: () -> Unit,
+    onCancel: () -> Unit,
+    onSaveAndLeave: () -> Unit,
+) {
+    PfModalDialog(
+        title = "有未保存的修改",
+        subtitle = "离开后当前修改将丢失。",
+        onDismiss = onCancel,
+        dismissEnabled = !saving,
+        centered = centered,
+        actions = {
+            PfGlassButton(
+                text = "放弃修改",
+                size = PfButtonSize.SMALL,
+                danger = true,
+                enabled = !saving,
+                onClick = onDiscard,
+            )
+            PfGlassButton(
+                text = "取消",
+                size = PfButtonSize.SMALL,
+                enabled = !saving,
+                onClick = onCancel,
+            )
+            PfCtaButton(
+                text = "保存",
+                size = PfButtonSize.SMALL,
+                busy = saving,
+                enabled = !saving,
+                onClick = onSaveAndLeave,
+            )
+        },
+    )
+}
+
 private val ALL_EFFORT_OPTIONS: List<Pair<String, String>> = listOf(
     "disabled" to "关闭",
     "default" to "默认",
@@ -106,9 +190,29 @@ private val ALL_EFFORT_OPTIONS: List<Pair<String, String>> = listOf(
 private val CONTEXT_PRESETS_K: List<Int> = listOf(64, 128, 200, 256)
 private val MAX_STEPS_PRESETS: List<Int> = listOf(36, 160, 300)
 
+private fun buildBaselineChannels(settings: AgentSettings): List<AgentProviderChannelItem> =
+    if (settings.channels.isNotEmpty()) {
+        settings.channels
+    } else {
+        listOf(
+            AgentProviderChannelItem(
+                id = "ch_default",
+                name = "默认渠道",
+                dialect = settings.dialect,
+                baseUrl = settings.url,
+                models = if (settings.model.isNotBlank()) listOf(settings.model) else emptyList(),
+                encryptedApiKey = settings.encryptedApiKey,
+                enabled = true,
+            ),
+        )
+    }
+
 /**
- * 1:1 复刻 playfast_c_full_prototype.html `SET.ai1(false)` + `SET.ai2(false)`：
- * 模型渠道 / 模型 / 语音识别 / 行为 四张液态玻璃卡片 + 底部 `.glass.strong.savebar`。
+ * 1:1 复刻 playfast_c_full_prototype.html `SET.ai1` + `SET.ai2`（v2 规范）：
+ * - 废除底部 `.savebar`，统一由顶栏右侧「保存」按钮控制（无变化置灰、有修改高亮）；
+ * - >= 4 项与动态列表全部采用 `PfSelect` 液态玻璃下拉框；
+ * - 模型拉取候选采用固定最大高度内凹滚动列表，完整显示长模型 ID 与勾选框；
+ * - 语音识别「识别方式」严格单行对齐，下方字段复用统一 `.fld` 间距。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -119,7 +223,7 @@ fun AgentSettingsForm(
     saving: Boolean,
     onSave: (AgentSettingsSaveRequest) -> Unit,
     modifier: Modifier = Modifier,
-    saveButtonText: String = "保存",
+    controller: AgentSettingsFormController? = null,
     playbookCount: Int = 0,
     canClearPlaybook: Boolean = false,
     onClearPlaybook: () -> Unit = {},
@@ -128,35 +232,20 @@ fun AgentSettingsForm(
     val g = LocalPlayfastGlass.current
     val scope = rememberCoroutineScope()
 
-    var channels by remember(settings) {
-        mutableStateOf(
-            if (settings.channels.isNotEmpty()) {
-                settings.channels
-            } else {
-                listOf(
-                    AgentProviderChannelItem(
-                        id = "ch_default",
-                        name = "默认渠道",
-                        dialect = settings.dialect,
-                        baseUrl = settings.url,
-                        models = if (settings.model.isNotBlank()) listOf(settings.model) else emptyList(),
-                        encryptedApiKey = settings.encryptedApiKey,
-                        enabled = true,
-                    ),
-                )
-            },
-        )
+    val baselineChannels = remember(settings) { buildBaselineChannels(settings) }
+    val baselineFastProviderId = remember(settings, baselineChannels) {
+        settings.fastProviderId.ifEmpty { baselineChannels.firstOrNull()?.id ?: "ch_default" }
     }
-    var selectedChannelId by remember(settings) {
-        mutableStateOf(
-            settings.fastProviderId.ifEmpty { channels.firstOrNull()?.id ?: "ch_default" },
-        )
-    }
+    val baselineFastModel = remember(settings) { settings.fastModel.ifEmpty { settings.model } }
+    val baselineContextKText = remember(settings) { ((settings.contextMaxTokens + 512) / 1024).toString() }
+
+    var channels by remember(settings) { mutableStateOf(baselineChannels) }
+    var selectedChannelId by remember(settings) { mutableStateOf(baselineFastProviderId) }
     var pendingPlainKeys by remember(settings) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var pendingClearKeys by remember(settings) { mutableStateOf<Set<String>>(emptySet()) }
     var deletedChannelIds by remember(settings) { mutableStateOf<Set<String>>(emptySet()) }
     var showApiKey by remember { mutableStateOf(false) }
-    var newModelInput by remember { mutableStateOf("") }
+    var newModelInput by remember(settings) { mutableStateOf("") }
 
     var fetchingModels by remember { mutableStateOf(false) }
     var fetchStatus by remember { mutableStateOf("") }
@@ -171,12 +260,8 @@ fun AgentSettingsForm(
         }
     }
 
-    var fastProviderId by remember(settings) {
-        mutableStateOf(settings.fastProviderId.ifEmpty { channels.firstOrNull()?.id ?: "ch_default" })
-    }
-    var fastModel by remember(settings) {
-        mutableStateOf(settings.fastModel.ifEmpty { settings.model })
-    }
+    var fastProviderId by remember(settings) { mutableStateOf(baselineFastProviderId) }
+    var fastModel by remember(settings) { mutableStateOf(baselineFastModel) }
     var fastReasoningEffort by remember(settings) { mutableStateOf(settings.fastReasoningEffort) }
     var slowMode by remember(settings) { mutableStateOf(settings.slowMode) }
     var slowProviderId by remember(settings) { mutableStateOf(settings.slowProviderId) }
@@ -196,16 +281,15 @@ fun AgentSettingsForm(
     var routeCaptions by remember(settings) { mutableStateOf(settings.routeRepliesToCaptions) }
     var ttsEnabled by remember(settings) { mutableStateOf(settings.ttsEnabled) }
     var maxStepsValue by remember(settings) { mutableStateOf(settings.maxStepsPerTask) }
-    var contextWindowKText by remember(settings) {
-        mutableStateOf(((settings.contextMaxTokens + 512) / 1024).toString())
-    }
+    var contextWindowKText by remember(settings) { mutableStateOf(baselineContextKText) }
     var remoteEscStop by remember(settings) { mutableStateOf(settings.remoteEscStop) }
-    var validationError by remember { mutableStateOf("") }
+    var validationError by remember(settings) { mutableStateOf("") }
     var localSavedTick by remember(settings) { mutableStateOf(false) }
 
     val activeCh = channels.firstOrNull { it.id == selectedChannelId } ?: channels.first()
     val updateActiveChannel: (AgentProviderChannelItem.() -> AgentProviderChannelItem) -> Unit = { mut ->
         channels = channels.map { if (it.id == activeCh.id) it.mut() else it }
+        localSavedTick = false
     }
 
     val draftSettings = remember(
@@ -262,6 +346,162 @@ fun AgentSettingsForm(
         AgentSettingsLogic.snapEffortToProfile(slowReasoningEffort, slowProfile, isSlowSlot = true)
     }
 
+    val isDirty = remember(
+        channels,
+        baselineChannels,
+        pendingPlainKeys,
+        pendingClearKeys,
+        deletedChannelIds,
+        newModelInput,
+        fastProviderId,
+        baselineFastProviderId,
+        fastModel,
+        baselineFastModel,
+        fastReasoningEffort,
+        slowMode,
+        slowProviderId,
+        slowModel,
+        slowReasoningEffort,
+        playbookEnabled,
+        asrMode,
+        asrProfile,
+        asrEndpoint,
+        asrModel,
+        asrApiKey,
+        clearAsrApiKey,
+        virtualCursor,
+        routeCaptions,
+        ttsEnabled,
+        maxStepsValue,
+        contextWindowKText,
+        baselineContextKText,
+        remoteEscStop,
+        settings,
+    ) {
+        channels != baselineChannels ||
+            pendingPlainKeys.values.any { it.isNotBlank() } ||
+            pendingClearKeys.isNotEmpty() ||
+            deletedChannelIds.isNotEmpty() ||
+            AgentSettingsLogic.cleanAsciiField(newModelInput).isNotEmpty() ||
+            fastProviderId != baselineFastProviderId ||
+            fastModel != baselineFastModel ||
+            fastReasoningEffort != settings.fastReasoningEffort ||
+            slowMode != settings.slowMode ||
+            (slowMode == "custom" && (slowProviderId != settings.slowProviderId || slowModel != settings.slowModel)) ||
+            slowReasoningEffort != settings.slowReasoningEffort ||
+            playbookEnabled != settings.playbookEnabled ||
+            asrMode != settings.asrMode ||
+            asrProfile != settings.asrProfile ||
+            asrEndpoint != settings.asrEndpoint ||
+            asrModel != settings.asrModel ||
+            asrApiKey.isNotBlank() ||
+            clearAsrApiKey ||
+            virtualCursor != settings.virtualCursor ||
+            routeCaptions != settings.routeRepliesToCaptions ||
+            ttsEnabled != settings.ttsEnabled ||
+            maxStepsValue != settings.maxStepsPerTask ||
+            contextWindowKText.trim() != baselineContextKText ||
+            remoteEscStop != settings.remoteEscStop
+    }
+
+    val performSave: () -> Boolean = saveBlock@{
+        val contextK = contextWindowKText.trim().toIntOrNull()
+        if (contextK == null || contextK !in AgentSettingsLogic.MIN_CONTEXT_K..AgentSettingsLogic.MAX_CONTEXT_K) {
+            validationError = "上下文上限范围为 16–1024K"
+            return@saveBlock false
+        }
+        val maxSteps = maxStepsValue.coerceIn(
+            AgentSettingsLogic.MIN_MAX_STEPS,
+            AgentSettingsLogic.MAX_MAX_STEPS,
+        )
+        val typedPendingModel = AgentSettingsLogic.cleanAsciiField(newModelInput)
+        val finalChannels = if (typedPendingModel.isNotEmpty()) {
+            channels.map {
+                if (it.id == activeCh.id && typedPendingModel !in it.models) {
+                    it.copy(models = it.models + typedPendingModel)
+                } else {
+                    it
+                }
+            }
+        } else {
+            channels
+        }
+        val effFastModel = fastModel.ifBlank { typedPendingModel }
+        val primaryCh = finalChannels.firstOrNull { it.id == fastProviderId } ?: finalChannels.first()
+
+        val insecureCh = finalChannels.firstOrNull { ch ->
+            val newKey = AgentSettingsLogic.cleanAsciiField(pendingPlainKeys[ch.id].orEmpty())
+            val chHasKey = ch.id !in pendingClearKeys && (newKey.isNotEmpty() || ch.hasApiKey)
+            AgentSettingsLogic.isInsecurePublicCleartextEndpoint(ch.baseUrl, chHasKey)
+        }
+        if (insecureCh != null) {
+            validationError = "公网接口携带密钥时须使用 HTTPS"
+            return@saveBlock false
+        }
+        val effAsrHasKey = !clearAsrApiKey && (asrApiKey.isNotBlank() || settings.hasAsrApiKey)
+        if (asrMode == AgentSettingsLogic.ASR_MODE_HTTP &&
+            AgentSettingsLogic.isInsecurePublicCleartextEndpoint(asrEndpoint, effAsrHasKey)
+        ) {
+            validationError = "公网语音接口携带密钥时须使用 HTTPS"
+            return@saveBlock false
+        }
+
+        validationError = ""
+        localSavedTick = true
+        onSave(
+            AgentSettingsSaveRequest(
+                dialect = primaryCh.dialect,
+                url = primaryCh.baseUrl,
+                model = effFastModel,
+                apiKey = "",
+                clearApiKey = false,
+                asrMode = asrMode,
+                asrProfile = asrProfile,
+                asrEndpoint = asrEndpoint,
+                asrModel = asrModel,
+                asrApiKey = asrApiKey,
+                clearAsrApiKey = clearAsrApiKey,
+                captureMaxEdge = settings.captureMaxEdge,
+                captureJpegQuality = settings.captureJpegQuality,
+                virtualCursor = virtualCursor,
+                routeRepliesToCaptions = routeCaptions,
+                ttsEnabled = ttsEnabled,
+                deviceTarget = settings.deviceTarget,
+                displayTarget = settings.displayTarget,
+                maxStepsPerTask = maxSteps,
+                contextMaxTokens = AgentSettingsLogic.clampContextMaxTokens(contextK * 1024),
+                remoteEscStop = remoteEscStop,
+                channels = finalChannels,
+                channelPlainKeys = pendingPlainKeys,
+                channelClearKeys = pendingClearKeys + deletedChannelIds,
+                fastProviderId = fastProviderId,
+                fastModel = effFastModel,
+                fastReasoningEffort = highlightedFastEffort,
+                slowMode = slowMode,
+                slowProviderId = slowProviderId,
+                slowModel = slowModel,
+                slowReasoningEffort = highlightedSlowEffort,
+                playbookEnabled = playbookEnabled,
+            ),
+        )
+        newModelInput = ""
+        pendingPlainKeys = emptyMap()
+        pendingClearKeys = emptySet()
+        deletedChannelIds = emptySet()
+        asrApiKey = ""
+        clearAsrApiKey = false
+        true
+    }
+
+    SideEffect {
+        if (controller != null) {
+            controller.isDirty = isDirty
+            controller.validationError = validationError
+            controller.savedTick = localSavedTick && !isDirty
+            controller.saveAction = performSave
+        }
+    }
+
     val addPendingModelToActiveChannel = {
         val m = AgentSettingsLogic.cleanAsciiField(newModelInput)
         if (m.isNotEmpty() && m !in activeCh.models) {
@@ -275,6 +515,31 @@ fun AgentSettingsForm(
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
+        // 顶栏校验/保存错误提示横幅（仅在存在校验或远端保存错误时展示）
+        val activeError = validationError.ifEmpty { if (!saveNoticeOk) saveNotice else "" }
+        if (activeError.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+                    .clip(RoundedCornerShape(g.radii.banner))
+                    .background(g.err.copy(alpha = 0.12f))
+                    .border(1.dp, g.err.copy(alpha = 0.30f), RoundedCornerShape(g.radii.banner))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PfIcon(name = PfIconName.ALERT, tint = g.err, size = 15.dp)
+                Text(
+                    text = activeError,
+                    color = g.err,
+                    fontSize = g.type.label,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
         // ───── 1. 模型渠道 (`SET.ai1(false)`)
         PfSectionTitle(title = "模型渠道", modifier = Modifier.padding(top = 0.dp))
         AiGlassCard {
@@ -284,85 +549,85 @@ fun AgentSettingsForm(
                     .padding(vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(13.dp),
             ) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    channels.forEach { ch ->
-                        PfOptionPill(
-                            label = ch.name.ifBlank { ch.id },
-                            selected = ch.id == activeCh.id,
-                            onClick = {
-                                if (selectedChannelId != ch.id) {
-                                    fetchJob?.cancel()
-                                    fetchJob = null
-                                    fetchingModels = false
-                                    selectedChannelId = ch.id
-                                    fetchedModels = emptyList()
-                                    fetchStatus = ""
+                // 渠道选择：PfSelect 下拉框 + 新建/删除操作
+                Column {
+                    PfFieldLabel(
+                        label = "当前渠道",
+                        trailing = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                if (channels.size > 1) {
+                                    PfLinkButton(
+                                        text = "删除",
+                                        muted = true,
+                                        onClick = {
+                                            val deletedId = activeCh.id
+                                            fetchJob?.cancel()
+                                            fetchJob = null
+                                            fetchingModels = false
+                                            fetchedModels = emptyList()
+                                            fetchStatus = ""
+                                            val remaining = channels.filterNot { it.id == deletedId }
+                                            channels = remaining
+                                            selectedChannelId = remaining.first().id
+                                            pendingPlainKeys = pendingPlainKeys - deletedId
+                                            pendingClearKeys = pendingClearKeys - deletedId
+                                            deletedChannelIds = deletedChannelIds + deletedId
+                                            if (fastProviderId == deletedId) {
+                                                fastProviderId = remaining.first().id
+                                                fastModel = remaining.first().models.firstOrNull().orEmpty()
+                                            }
+                                            if (slowProviderId == deletedId) {
+                                                slowMode = "follow_fast"
+                                                slowProviderId = ""
+                                                slowModel = ""
+                                            }
+                                        },
+                                    )
                                 }
-                            },
-                        )
-                    }
-                    PfLinkButton(
-                        text = "＋ 新增",
-                        onClick = {
-                            fetchJob?.cancel()
-                            fetchJob = null
-                            fetchingModels = false
-                            val displayIdx = channels.size + 1
-                            val nextId = "ch_" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
-                            val created = AgentProviderChannelItem(
-                                id = nextId,
-                                name = "渠道 $displayIdx",
-                                dialect = AgentSettingsLogic.DIALECT_HTTP_VLM,
-                            )
-                            channels = channels + created
-                            selectedChannelId = nextId
-                            fetchedModels = emptyList()
-                            fetchStatus = ""
+                                PfLinkButton(
+                                    text = "+ 新建",
+                                    onClick = {
+                                        fetchJob?.cancel()
+                                        fetchJob = null
+                                        fetchingModels = false
+                                        val displayIdx = channels.size + 1
+                                        val nextId = "ch_" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+                                        val created = AgentProviderChannelItem(
+                                            id = nextId,
+                                            name = "渠道 $displayIdx",
+                                            dialect = AgentSettingsLogic.DIALECT_HTTP_VLM,
+                                        )
+                                        channels = channels + created
+                                        selectedChannelId = nextId
+                                        fetchedModels = emptyList()
+                                        fetchStatus = ""
+                                        localSavedTick = false
+                                    },
+                                )
+                            }
                         },
-                        modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+                    )
+                    PfSelect(
+                        items = channels.map { ch -> ch.id to ch.name.ifBlank { ch.id } },
+                        selected = activeCh.id,
+                        onSelect = { nextId ->
+                            if (selectedChannelId != nextId) {
+                                fetchJob?.cancel()
+                                fetchJob = null
+                                fetchingModels = false
+                                selectedChannelId = nextId
+                                fetchedModels = emptyList()
+                                fetchStatus = ""
+                            }
+                        },
                     )
                 }
 
                 Column {
-                    PfFieldLabel(
-                        label = "名称",
-                        trailing = if (channels.size > 1) {
-                            {
-                                PfLinkButton(
-                                    text = "删除",
-                                    muted = true,
-                                    onClick = {
-                                        val deletedId = activeCh.id
-                                        fetchJob?.cancel()
-                                        fetchJob = null
-                                        fetchingModels = false
-                                        fetchedModels = emptyList()
-                                        fetchStatus = ""
-                                        val remaining = channels.filterNot { it.id == deletedId }
-                                        channels = remaining
-                                        selectedChannelId = remaining.first().id
-                                        pendingPlainKeys = pendingPlainKeys - deletedId
-                                        pendingClearKeys = pendingClearKeys - deletedId
-                                        deletedChannelIds = deletedChannelIds + deletedId
-                                        if (fastProviderId == deletedId) {
-                                            fastProviderId = remaining.first().id
-                                            fastModel = remaining.first().models.firstOrNull().orEmpty()
-                                        }
-                                        if (slowProviderId == deletedId) {
-                                            slowMode = "follow_fast"
-                                            slowProviderId = ""
-                                            slowModel = ""
-                                        }
-                                    },
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                    )
+                    PfFieldLabel(label = "名称")
                     PfInput(
                         value = activeCh.name,
                         onValueChange = { nextName -> updateActiveChannel { copy(name = nextName) } },
@@ -373,7 +638,7 @@ fun AgentSettingsForm(
 
                 Column {
                     PfFieldLabel(label = "协议")
-                    PfOptionPills(
+                    PfSelect(
                         items = listOf(
                             AgentSettingsLogic.DIALECT_HTTP_VLM to "OpenAI 补全",
                             AgentSettingsLogic.DIALECT_OPENAI_RESPONSES to "OpenAI Responses",
@@ -418,11 +683,23 @@ fun AgentSettingsForm(
                                 "none" to "不思考",
                             )
                         }
-                        PfOptionPills(
-                            items = tfOptions,
-                            selected = activeCh.thinkingFormat,
-                            onSelect = { tfId -> updateActiveChannel { copy(thinkingFormat = tfId) } },
-                        )
+                        if (tfOptions.size >= PfControlRuleTokens.SelectMinOptions) {
+                            PfSelect(
+                                items = tfOptions,
+                                selected = activeCh.thinkingFormat,
+                                onSelect = { tfId -> updateActiveChannel { copy(thinkingFormat = tfId) } },
+                            )
+                        } else {
+                            val tfIdx = tfOptions.indexOfFirst { it.first == activeCh.thinkingFormat }.coerceAtLeast(0)
+                            PfSegmentedControl(
+                                options = tfOptions.map { it.second },
+                                selectedIndex = tfIdx,
+                                minItemWidth = 64.dp,
+                                onSelect = { idx ->
+                                    updateActiveChannel { copy(thinkingFormat = tfOptions[idx].first) }
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -458,6 +735,7 @@ fun AgentSettingsForm(
                                 pendingPlainKeys = pendingPlainKeys + (activeCh.id to typed)
                                 if (typed.isNotEmpty()) pendingClearKeys = pendingClearKeys - activeCh.id
                                 validationError = ""
+                                localSavedTick = false
                             },
                             placeholder = if (hasSavedChannelKey) "已保存" else "API 密钥",
                             leadingIcon = PfIconName.KEY,
@@ -475,6 +753,7 @@ fun AgentSettingsForm(
                                     pendingClearKeys = pendingClearKeys + activeCh.id
                                 }
                                 pendingPlainKeys = pendingPlainKeys - activeCh.id
+                                localSavedTick = false
                             },
                             modifier = Modifier.height(46.dp),
                         )
@@ -490,7 +769,10 @@ fun AgentSettingsForm(
                     ) {
                         PfInput(
                             value = newModelInput,
-                            onValueChange = { newModelInput = it },
+                            onValueChange = {
+                                newModelInput = it
+                                localSavedTick = false
+                            },
                             placeholder = "模型 ID",
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                             keyboardActions = KeyboardActions(onDone = { addPendingModelToActiveChannel() }),
@@ -544,10 +826,10 @@ fun AgentSettingsForm(
                         }
                     }
 
-                    if (fetchStatus.isNotEmpty()) {
+                    if (fetchStatus.isNotEmpty() && fetchedModels.isEmpty()) {
                         Text(
                             text = fetchStatus,
-                            style = androidx.compose.ui.text.TextStyle(
+                            style = TextStyle(
                                 color = if (fetchOk) g.ok else g.err,
                                 fontSize = g.type.label,
                             ).tabular(),
@@ -555,28 +837,107 @@ fun AgentSettingsForm(
                         )
                     }
 
+                    // 1:1 复刻原型 `.fetch-box` + `.fetch-list`（内凹纵向滚动列表，完整显示长模型 ID 与勾选态）
                     if (fetchedModels.isNotEmpty()) {
-                        FlowRow(
-                            modifier = Modifier.padding(top = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        val fetchBoxShape = RoundedCornerShape(g.radii.input)
+                        val itemShape = RoundedCornerShape(g.radii.badgeSm)
+                        val checkShape = RoundedCornerShape(5.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 10.dp)
+                                .pfInset(shape = fetchBoxShape)
+                                .padding(8.dp),
                         ) {
-                            fetchedModels.take(40).forEach { mid ->
-                                val enabledInCh = mid in activeCh.models
-                                PfOptionPill(
-                                    label = mid,
-                                    selected = enabledInCh,
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 6.dp, end = 6.dp, top = 2.dp, bottom = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = fetchStatus.ifEmpty { "已拉取 ${fetchedModels.size} 个模型" },
+                                    style = TextStyle(
+                                        color = g.muted,
+                                        fontSize = g.type.label,
+                                    ).tabular(),
+                                )
+                                PfLinkButton(
+                                    text = "收起",
+                                    muted = true,
                                     onClick = {
-                                        updateActiveChannel {
-                                            val next = if (mid in models) models.filterNot { it == mid } else (models + mid)
-                                            copy(models = next)
-                                        }
-                                        if (fastModel.isBlank() && !enabledInCh) {
-                                            fastProviderId = activeCh.id
-                                            fastModel = mid
-                                        }
+                                        fetchedModels = emptyList()
+                                        fetchStatus = ""
                                     },
                                 )
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = PfControlRuleTokens.FetchModelListMaxHeight)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                fetchedModels.forEach { mid ->
+                                    val enabledInCh = mid in activeCh.models
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(itemShape)
+                                            .background(
+                                                if (enabledInCh) g.accent.copy(alpha = 0.14f) else Color.Transparent,
+                                            )
+                                            .clickable {
+                                                updateActiveChannel {
+                                                    val next = if (mid in models) {
+                                                        models.filterNot { it == mid }
+                                                    } else {
+                                                        models + mid
+                                                    }
+                                                    copy(models = next)
+                                                }
+                                                if (fastModel.isBlank() && !enabledInCh) {
+                                                    fastProviderId = activeCh.id
+                                                    fastModel = mid
+                                                }
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(17.dp)
+                                                .clip(checkShape)
+                                                .background(if (enabledInCh) g.accent else g.field)
+                                                .then(
+                                                    if (enabledInCh) {
+                                                        Modifier
+                                                    } else {
+                                                        Modifier.border(1.dp, g.hair, checkShape)
+                                                    },
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (enabledInCh) {
+                                                PfIcon(
+                                                    name = PfIconName.CHECK,
+                                                    tint = g.onAccent,
+                                                    size = 11.dp,
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = mid,
+                                            color = if (enabledInCh) g.accent else g.ink,
+                                            fontSize = g.type.meta,
+                                            fontWeight = if (enabledInCh) FontWeight.SemiBold else FontWeight.Medium,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -601,7 +962,7 @@ fun AgentSettingsForm(
             }
         }
 
-        // ───── 2. 模型 (`SET.ai2(false)` — 执行模型 + 规划模型)
+        // ───── 2. 模型 (`SET.ai2(false)` — 执行模型 + 规划模型，全部走 PfSelect)
         PfSectionTitle(title = "模型")
         AiGlassCard {
             Column(
@@ -630,47 +991,48 @@ fun AgentSettingsForm(
                         fontSize = g.type.label,
                     )
                 } else {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        fastPool.forEach { opt ->
-                            PfOptionPill(
-                                label = opt.label,
-                                selected = fastProviderId == opt.providerId && fastModel == opt.model,
-                                onClick = {
-                                    fastProviderId = opt.providerId
-                                    fastModel = opt.model
-                                    val ch = channels.firstOrNull { it.id == opt.providerId }
-                                    val nextProf = AgentSettingsLogic.inferModelThinkingProfile(
-                                        model = opt.model,
-                                        dialect = ch?.dialect ?: opt.dialect,
-                                        thinkingFormat = ch?.thinkingFormat ?: opt.thinkingFormat,
-                                        baseUrl = ch?.baseUrl.orEmpty(),
-                                    )
-                                    fastReasoningEffort = AgentSettingsLogic.snapEffortToProfile(fastReasoningEffort, nextProf, false)
-                                    if (slowMode != "custom") {
-                                        slowReasoningEffort = AgentSettingsLogic.snapEffortToProfile(slowReasoningEffort, nextProf, true)
-                                    }
-                                },
+                    val selectedFastKey = fastPool.firstOrNull {
+                        it.providerId == fastProviderId && it.model == fastModel
+                    }?.key ?: fastPool.first().key
+                    PfSelect(
+                        items = fastPool.map { it.key to it.label },
+                        selected = selectedFastKey,
+                        onSelect = { pickedKey ->
+                            val opt = fastPool.firstOrNull { it.key == pickedKey } ?: return@PfSelect
+                            fastProviderId = opt.providerId
+                            fastModel = opt.model
+                            localSavedTick = false
+                            val ch = channels.firstOrNull { it.id == opt.providerId }
+                            val nextProf = AgentSettingsLogic.inferModelThinkingProfile(
+                                model = opt.model,
+                                dialect = ch?.dialect ?: opt.dialect,
+                                thinkingFormat = ch?.thinkingFormat ?: opt.thinkingFormat,
+                                baseUrl = ch?.baseUrl.orEmpty(),
                             )
-                        }
-                    }
+                            fastReasoningEffort = AgentSettingsLogic.snapEffortToProfile(fastReasoningEffort, nextProf, false)
+                            if (slowMode != "custom") {
+                                slowReasoningEffort = AgentSettingsLogic.snapEffortToProfile(slowReasoningEffort, nextProf, true)
+                            }
+                        },
+                    )
                 }
 
                 if (!activeFastIsRealtime && fastProfile.supportsThinking) {
                     Text(
-                        text = "思考",
+                        text = "思考强度",
                         color = g.muted,
                         fontSize = g.type.label,
                         modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
                     )
                     val fastEffOptions = ALL_EFFORT_OPTIONS.filter { it.first in fastProfile.supportedEfforts }
                         .ifEmpty { ALL_EFFORT_OPTIONS }
-                    PfOptionPills(
+                    PfSelect(
                         items = fastEffOptions,
                         selected = highlightedFastEffort,
-                        onSelect = { fastReasoningEffort = it },
+                        onSelect = {
+                            fastReasoningEffort = it
+                            localSavedTick = false
+                        },
                     )
                 }
 
@@ -691,149 +1053,179 @@ fun AgentSettingsForm(
                         )
                     }
 
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        slowPool.forEach { opt ->
-                            val picked = if (opt.mode == "follow_fast") {
-                                slowMode != "custom"
-                            } else {
-                                slowMode == "custom" && slowProviderId == opt.providerId && slowModel == opt.model
-                            }
-                            PfOptionPill(
-                                label = opt.label,
-                                selected = picked,
-                                onClick = {
-                                    slowMode = opt.mode
-                                    slowProviderId = opt.providerId
-                                    slowModel = opt.model
-                                    val targetCh = if (opt.mode == "custom" && opt.providerId.isNotBlank()) {
-                                        channels.firstOrNull { it.id == opt.providerId } ?: activeFastChannel
-                                    } else {
-                                        activeFastChannel
-                                    }
-                                    val targetModel = if (opt.mode == "custom" && opt.model.isNotBlank()) opt.model else fastModel
-                                    val nextSlowProf = AgentSettingsLogic.inferModelThinkingProfile(
-                                        model = targetModel,
-                                        dialect = targetCh.dialect,
-                                        thinkingFormat = targetCh.thinkingFormat,
-                                        baseUrl = targetCh.baseUrl,
-                                    )
-                                    slowReasoningEffort = AgentSettingsLogic.snapEffortToProfile(slowReasoningEffort, nextSlowProf, true)
-                                },
-                            )
-                        }
+                    val selectedSlowKey = if (slowMode != "custom") {
+                        slowPool.firstOrNull { it.mode == "follow_fast" }?.key ?: "follow_fast"
+                    } else {
+                        slowPool.firstOrNull {
+                            it.mode == "custom" && it.providerId == slowProviderId && it.model == slowModel
+                        }?.key ?: (slowPool.firstOrNull()?.key ?: "follow_fast")
                     }
+                    PfSelect(
+                        items = slowPool.map { opt ->
+                            val cleanLabel = if (opt.mode == "follow_fast") "同执行模型" else opt.label
+                            opt.key to cleanLabel
+                        },
+                        selected = selectedSlowKey,
+                        onSelect = { pickedKey ->
+                            val opt = slowPool.firstOrNull { it.key == pickedKey } ?: return@PfSelect
+                            slowMode = opt.mode
+                            slowProviderId = opt.providerId
+                            slowModel = opt.model
+                            localSavedTick = false
+                            val targetCh = if (opt.mode == "custom" && opt.providerId.isNotBlank()) {
+                                channels.firstOrNull { it.id == opt.providerId } ?: activeFastChannel
+                            } else {
+                                activeFastChannel
+                            }
+                            val targetModel = if (opt.mode == "custom" && opt.model.isNotBlank()) opt.model else fastModel
+                            val nextSlowProf = AgentSettingsLogic.inferModelThinkingProfile(
+                                model = targetModel,
+                                dialect = targetCh.dialect,
+                                thinkingFormat = targetCh.thinkingFormat,
+                                baseUrl = targetCh.baseUrl,
+                            )
+                            slowReasoningEffort = AgentSettingsLogic.snapEffortToProfile(slowReasoningEffort, nextSlowProf, true)
+                        },
+                    )
 
                     if (slowProfile.supportsThinking) {
                         Text(
-                            text = "思考",
+                            text = "思考强度",
                             color = g.muted,
                             fontSize = g.type.label,
                             modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
                         )
                         val slowEffOptions = ALL_EFFORT_OPTIONS.filter { it.first in slowProfile.supportedEfforts }
                             .ifEmpty { ALL_EFFORT_OPTIONS }
-                        PfOptionPills(
+                        PfSelect(
                             items = slowEffOptions,
                             selected = highlightedSlowEffort,
-                            onSelect = { slowReasoningEffort = it },
+                            onSelect = {
+                                slowReasoningEffort = it
+                                localSavedTick = false
+                            },
                         )
                     }
                 }
             }
         }
 
-        // ───── 3. 语音识别 (`SET.ai2(false)`)
+        // ───── 3. 语音识别 (`SET.ai2(false)` — 修正单行对齐与统一 .fld 间距)
         PfSectionTitle(title = "语音识别")
         AiGlassCard {
-            AiRow(title = "识别方式") {
-                PfSegmentedControl(
-                    options = listOf("本地", "远程"),
-                    selectedIndex = if (asrMode == AgentSettingsLogic.ASR_MODE_HTTP) 1 else 0,
-                    minItemWidth = 60.dp,
-                    onSelect = { idx ->
-                        asrMode = if (idx == 1) AgentSettingsLogic.ASR_MODE_HTTP else AgentSettingsLogic.ASR_MODE_LOCAL
-                        validationError = ""
-                    },
-                )
-            }
-            PfHairline()
-            if (asrMode == AgentSettingsLogic.ASR_MODE_LOCAL) {
-                AiBlockRow(title = "模型") {
-                    PfOptionPills(
-                        items = listOf(
-                            "sensevoice-small" to "SenseVoice",
-                            "paraformer-zh" to "Paraformer",
-                            "whisper-small" to "Whisper",
-                        ),
-                        selected = asrProfile,
-                        onSelect = { asrProfile = it },
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "识别方式",
+                        color = g.ink,
+                        fontSize = g.type.rowTitle,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    PfSegmentedControl(
+                        options = listOf("本地", "远程"),
+                        selectedIndex = if (asrMode == AgentSettingsLogic.ASR_MODE_HTTP) 1 else 0,
+                        minItemWidth = 62.dp,
+                        onSelect = { idx ->
+                            asrMode = if (idx == 1) AgentSettingsLogic.ASR_MODE_HTTP else AgentSettingsLogic.ASR_MODE_LOCAL
+                            validationError = ""
+                            localSavedTick = false
+                        },
                     )
                 }
-            } else {
-                val hasSavedAsrKey = settings.hasAsrApiKey && !clearAsrApiKey
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 12.dp, bottom = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column {
-                        PfFieldLabel(label = "接口地址")
-                        PfInput(
-                            value = asrEndpoint,
-                            onValueChange = {
-                                asrEndpoint = it
-                                validationError = ""
-                            },
-                            placeholder = "https://api.example.com/v1/audio",
-                            tabularNums = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
+                PfHairline()
+                if (asrMode == AgentSettingsLogic.ASR_MODE_LOCAL) {
                     Column {
                         PfFieldLabel(label = "模型")
-                        PfInput(
-                            value = asrModel,
-                            onValueChange = { asrModel = it },
-                            placeholder = "whisper-1",
-                            modifier = Modifier.fillMaxWidth(),
+                        PfSelect(
+                            items = listOf(
+                                "sensevoice-small" to "SenseVoice Small",
+                                "paraformer-zh" to "Paraformer 中文",
+                                "whisper-small" to "Whisper Small",
+                                "whisper-base" to "Whisper Base",
+                            ),
+                            selected = asrProfile,
+                            onSelect = {
+                                asrProfile = it
+                                localSavedTick = false
+                            },
                         )
                     }
-                    Column {
-                        PfFieldLabel(label = "API 密钥")
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                } else {
+                    val hasSavedAsrKey = settings.hasAsrApiKey && !clearAsrApiKey
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(13.dp),
+                    ) {
+                        Column {
+                            PfFieldLabel(label = "接口地址")
                             PfInput(
-                                value = asrApiKey,
+                                value = asrEndpoint,
                                 onValueChange = {
-                                    asrApiKey = it
-                                    if (it.isNotEmpty()) clearAsrApiKey = false
+                                    asrEndpoint = it
                                     validationError = ""
+                                    localSavedTick = false
                                 },
-                                placeholder = if (hasSavedAsrKey) "已保存" else "API 密钥",
-                                leadingIcon = PfIconName.KEY,
-                                isPassword = true,
-                                passwordVisible = showAsrApiKey,
-                                onTogglePasswordVisible = { showAsrApiKey = !showAsrApiKey },
-                                modifier = Modifier.weight(1f),
+                                placeholder = "https://api.example.com/v1/audio",
+                                tabularNums = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                modifier = Modifier.fillMaxWidth(),
                             )
-                            if (hasSavedAsrKey || asrApiKey.isNotEmpty()) {
-                                PfGlassButton(
-                                    text = "清除",
-                                    size = PfButtonSize.SMALL,
-                                    onClick = {
-                                        if (settings.hasAsrApiKey) clearAsrApiKey = true
-                                        asrApiKey = ""
+                        }
+                        Column {
+                            PfFieldLabel(label = "模型")
+                            PfInput(
+                                value = asrModel,
+                                onValueChange = {
+                                    asrModel = it
+                                    localSavedTick = false
+                                },
+                                placeholder = "whisper-1",
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Column {
+                            PfFieldLabel(label = "API 密钥")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PfInput(
+                                    value = asrApiKey,
+                                    onValueChange = {
+                                        asrApiKey = it
+                                        if (it.isNotEmpty()) clearAsrApiKey = false
+                                        validationError = ""
+                                        localSavedTick = false
                                     },
-                                    modifier = Modifier.height(46.dp),
+                                    placeholder = if (hasSavedAsrKey) "已保存" else "API 密钥",
+                                    leadingIcon = PfIconName.KEY,
+                                    isPassword = true,
+                                    passwordVisible = showAsrApiKey,
+                                    onTogglePasswordVisible = { showAsrApiKey = !showAsrApiKey },
+                                    modifier = Modifier.weight(1f),
                                 )
+                                if (hasSavedAsrKey || asrApiKey.isNotEmpty()) {
+                                    PfGlassButton(
+                                        text = "清除",
+                                        size = PfButtonSize.SMALL,
+                                        onClick = {
+                                            if (settings.hasAsrApiKey) clearAsrApiKey = true
+                                            asrApiKey = ""
+                                            localSavedTick = false
+                                        },
+                                        modifier = Modifier.height(46.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -858,6 +1250,7 @@ fun AgentSettingsForm(
                         onSelect = { idx ->
                             contextWindowKText = CONTEXT_PRESETS_K[idx].toString()
                             validationError = ""
+                            localSavedTick = false
                         },
                     )
                     PfInput(
@@ -865,6 +1258,7 @@ fun AgentSettingsForm(
                         onValueChange = {
                             contextWindowKText = it.filter(Char::isDigit).take(4)
                             validationError = ""
+                            localSavedTick = false
                         },
                         placeholder = "128",
                         tabularNums = true,
@@ -885,12 +1279,19 @@ fun AgentSettingsForm(
                     onSelect = { idx ->
                         maxStepsValue = MAX_STEPS_PRESETS[idx]
                         validationError = ""
+                        localSavedTick = false
                     },
                 )
             }
             PfHairline()
             AiRow(title = "被控端 Esc 停止 AI") {
-                PfSwitch(checked = remoteEscStop, onCheckedChange = { remoteEscStop = it })
+                PfSwitch(
+                    checked = remoteEscStop,
+                    onCheckedChange = {
+                        remoteEscStop = it
+                        localSavedTick = false
+                    },
+                )
             }
             PfHairline()
             AiRow(
@@ -908,176 +1309,52 @@ fun AgentSettingsForm(
                             onClick = onClearPlaybook,
                         )
                     }
-                    PfSwitch(checked = playbookEnabled, onCheckedChange = { playbookEnabled = it })
+                    PfSwitch(
+                        checked = playbookEnabled,
+                        onCheckedChange = {
+                            playbookEnabled = it
+                            localSavedTick = false
+                        },
+                    )
                 }
             }
             PfHairline()
             AiRow(title = "显示 AI 光标") {
-                PfSwitch(checked = virtualCursor, onCheckedChange = { virtualCursor = it })
+                PfSwitch(
+                    checked = virtualCursor,
+                    onCheckedChange = {
+                        virtualCursor = it
+                        localSavedTick = false
+                    },
+                )
             }
             PfHairline()
             AiRow(title = "显示字幕") {
-                PfSwitch(checked = routeCaptions, onCheckedChange = { routeCaptions = it })
+                PfSwitch(
+                    checked = routeCaptions,
+                    onCheckedChange = {
+                        routeCaptions = it
+                        localSavedTick = false
+                    },
+                )
             }
             PfHairline()
             AiRow(title = "朗读回复") {
-                PfSwitch(checked = ttsEnabled, onCheckedChange = { ttsEnabled = it })
+                PfSwitch(
+                    checked = ttsEnabled,
+                    onCheckedChange = {
+                        ttsEnabled = it
+                        localSavedTick = false
+                    },
+                )
             }
-        }
-
-        // ───── 5. 底部悬浮保存栏 (`.glass.strong.savebar`)
-        Spacer(Modifier.height(10.dp))
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .pfGlass(shape = RoundedCornerShape(g.radii.pill), strong = true)
-                .padding(start = 20.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                when {
-                    saving -> {
-                        PfSpinner(size = 14.dp)
-                        Text(
-                            text = "正在保存…",
-                            color = g.muted,
-                            fontSize = g.type.meta,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    validationError.isNotEmpty() -> {
-                        PfIcon(name = PfIconName.ALERT, tint = g.err, size = 14.dp)
-                        Text(
-                            text = validationError,
-                            color = g.err,
-                            fontSize = g.type.meta,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    saveNotice.isNotEmpty() && !saveNoticeOk -> {
-                        PfIcon(name = PfIconName.ALERT, tint = g.err, size = 14.dp)
-                        Text(
-                            text = saveNotice,
-                            color = g.err,
-                            fontSize = g.type.meta,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    saveNoticeOk && (saveNotice.isNotEmpty() || localSavedTick || settings.isConfigured) -> {
-                        PfIcon(name = PfIconName.CHECK, tint = g.ok, size = 14.dp)
-                        Text(
-                            text = "已保存",
-                            color = g.ok,
-                            fontSize = g.type.meta,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                }
-            }
-            PfCtaButton(
-                text = saveButtonText,
-                size = PfButtonSize.SMALL,
-                enabled = !saving,
-                onClick = {
-                    val contextK = contextWindowKText.trim().toIntOrNull()
-                    if (contextK == null || contextK !in AgentSettingsLogic.MIN_CONTEXT_K..AgentSettingsLogic.MAX_CONTEXT_K) {
-                        validationError = "上下文上限范围为 16–1024K"
-                        return@PfCtaButton
-                    }
-                    val maxSteps = maxStepsValue.coerceIn(
-                        AgentSettingsLogic.MIN_MAX_STEPS,
-                        AgentSettingsLogic.MAX_MAX_STEPS,
-                    )
-                    val typedPendingModel = AgentSettingsLogic.cleanAsciiField(newModelInput)
-                    val finalChannels = if (typedPendingModel.isNotEmpty()) {
-                        channels.map {
-                            if (it.id == activeCh.id && typedPendingModel !in it.models) {
-                                it.copy(models = it.models + typedPendingModel)
-                            } else {
-                                it
-                            }
-                        }
-                    } else {
-                        channels
-                    }
-                    val effFastModel = fastModel.ifBlank { typedPendingModel }
-                    val primaryCh = finalChannels.firstOrNull { it.id == fastProviderId } ?: finalChannels.first()
-
-                    val insecureCh = finalChannels.firstOrNull { ch ->
-                        val newKey = AgentSettingsLogic.cleanAsciiField(pendingPlainKeys[ch.id].orEmpty())
-                        val chHasKey = ch.id !in pendingClearKeys && (newKey.isNotEmpty() || ch.hasApiKey)
-                        AgentSettingsLogic.isInsecurePublicCleartextEndpoint(ch.baseUrl, chHasKey)
-                    }
-                    if (insecureCh != null) {
-                        validationError = "公网接口携带密钥时须使用 HTTPS"
-                        return@PfCtaButton
-                    }
-                    val effAsrHasKey = !clearAsrApiKey && (asrApiKey.isNotBlank() || settings.hasAsrApiKey)
-                    if (asrMode == AgentSettingsLogic.ASR_MODE_HTTP &&
-                        AgentSettingsLogic.isInsecurePublicCleartextEndpoint(asrEndpoint, effAsrHasKey)
-                    ) {
-                        validationError = "公网语音接口携带密钥时须使用 HTTPS"
-                        return@PfCtaButton
-                    }
-
-                    validationError = ""
-                    localSavedTick = true
-                    onSave(
-                        AgentSettingsSaveRequest(
-                            dialect = primaryCh.dialect,
-                            url = primaryCh.baseUrl,
-                            model = effFastModel,
-                            apiKey = "",
-                            clearApiKey = false,
-                            asrMode = asrMode,
-                            asrProfile = asrProfile,
-                            asrEndpoint = asrEndpoint,
-                            asrModel = asrModel,
-                            asrApiKey = asrApiKey,
-                            clearAsrApiKey = clearAsrApiKey,
-                            captureMaxEdge = settings.captureMaxEdge,
-                            captureJpegQuality = settings.captureJpegQuality,
-                            virtualCursor = virtualCursor,
-                            routeRepliesToCaptions = routeCaptions,
-                            ttsEnabled = ttsEnabled,
-                            deviceTarget = settings.deviceTarget,
-                            displayTarget = settings.displayTarget,
-                            maxStepsPerTask = maxSteps,
-                            contextMaxTokens = AgentSettingsLogic.clampContextMaxTokens(contextK * 1024),
-                            remoteEscStop = remoteEscStop,
-                            channels = finalChannels,
-                            channelPlainKeys = pendingPlainKeys,
-                            channelClearKeys = pendingClearKeys + deletedChannelIds,
-                            fastProviderId = fastProviderId,
-                            fastModel = effFastModel,
-                            fastReasoningEffort = highlightedFastEffort,
-                            slowMode = slowMode,
-                            slowProviderId = slowProviderId,
-                            slowModel = slowModel,
-                            slowReasoningEffort = highlightedSlowEffort,
-                            playbookEnabled = playbookEnabled,
-                        ),
-                    )
-                    newModelInput = ""
-                    pendingPlainKeys = emptyMap()
-                    pendingClearKeys = emptySet()
-                    deletedChannelIds = emptySet()
-                    asrApiKey = ""
-                    clearAsrApiKey = false
-                },
-            )
         }
     }
 }
 
+/**
+ * 会话内唤起的 AI 助手设置模态面板（同样遵循顶栏平级靠右 Dirty 保存 + 未保存关闭拦截）。
+ */
 @Composable
 fun AgentSettingsDialog(
     settings: AgentSettings,
@@ -1090,31 +1367,123 @@ fun AgentSettingsDialog(
     onClearPlaybook: () -> Unit = {},
     onResolveSavedChannelKey: (String) -> String = { "" },
 ) {
-    PfModalDialog(
-        title = "AI 助手",
-        onDismiss = onDismiss,
-        centered = true,
-        maxWidth = 520.dp,
-        actions = {
-            PfGlassButton(
-                text = "关闭",
-                size = PfButtonSize.SMALL,
-                onClick = onDismiss,
+    val g = LocalPlayfastGlass.current
+    val controller = rememberAgentSettingsFormController()
+    var confirmUnsaved by remember { mutableStateOf(false) }
+    val requestDismiss = {
+        if (controller.isDirty && !saving) {
+            confirmUnsaved = true
+        } else if (!saving) {
+            onDismiss()
+        }
+    }
+    BackHandler(onBack = requestDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(g.scrim)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = requestDismiss,
             )
-        },
+            .navigationBarsPadding()
+            .imePadding(),
+        contentAlignment = Alignment.Center,
     ) {
-        Spacer(Modifier.height(10.dp))
-        AgentSettingsForm(
-            settings = settings,
-            saveNotice = saveNotice,
-            saveNoticeOk = saveNoticeOk,
-            saving = saving,
-            onSave = onSave,
-            playbookCount = playbookCount,
-            canClearPlaybook = true,
-            onClearPlaybook = onClearPlaybook,
-            onResolveSavedChannelKey = onResolveSavedChannelKey,
-        )
+        Column(
+            modifier = Modifier
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .widthIn(max = 540.dp)
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .pfGlass(shape = RoundedCornerShape(g.radii.dialog), strong = true)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+        ) {
+            // 顶栏：AI 助手标题 + 右侧平级保存按钮 + 关闭图标
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "AI 助手",
+                    color = g.ink,
+                    fontSize = g.type.dialogTitle,
+                    fontWeight = FontWeight.Bold,
+                )
+                if (!controller.isDirty && (controller.savedTick || (saveNoticeOk && saveNotice.isNotEmpty()))) {
+                    Text(
+                        text = "已保存",
+                        color = g.ok,
+                        fontSize = g.type.label,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                PfCtaButton(
+                    text = if (saving) "保存中…" else "保存",
+                    size = PfButtonSize.SMALL,
+                    busy = saving,
+                    enabled = controller.isDirty && !saving,
+                    onClick = { controller.triggerSave() },
+                )
+                PfIconButton(
+                    icon = PfIconName.X,
+                    onClick = requestDismiss,
+                    buttonSize = 34.dp,
+                    iconSize = 17.dp,
+                    contentDescription = "关闭",
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                AgentSettingsForm(
+                    settings = settings,
+                    saveNotice = saveNotice,
+                    saveNoticeOk = saveNoticeOk,
+                    saving = saving,
+                    onSave = onSave,
+                    controller = controller,
+                    playbookCount = playbookCount,
+                    canClearPlaybook = true,
+                    onClearPlaybook = onClearPlaybook,
+                    onResolveSavedChannelKey = onResolveSavedChannelKey,
+                )
+            }
+        }
+
+        if (confirmUnsaved) {
+            UnsavedAiChangesDialog(
+                centered = true,
+                saving = saving,
+                onDiscard = {
+                    confirmUnsaved = false
+                    onDismiss()
+                },
+                onCancel = { confirmUnsaved = false },
+                onSaveAndLeave = {
+                    if (controller.triggerSave()) {
+                        confirmUnsaved = false
+                        onDismiss()
+                    } else {
+                        confirmUnsaved = false
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -1156,7 +1525,7 @@ private fun AiRow(
             if (subtitle.isNotEmpty()) {
                 Text(
                     text = subtitle,
-                    style = androidx.compose.ui.text.TextStyle(
+                    style = TextStyle(
                         color = g.muted,
                         fontSize = g.type.label,
                     ).tabular(),
@@ -1171,7 +1540,7 @@ private fun AiRow(
 @Composable
 private fun AiBlockRow(
     title: String,
-    content: @Composable () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
     val g = LocalPlayfastGlass.current
     Column(

@@ -1,11 +1,14 @@
 package com.playfast.android.ui.session
 
 import android.content.Context
+import android.graphics.Matrix
+import android.graphics.RectF
+import android.graphics.SurfaceTexture
+import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -52,10 +55,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -64,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -74,12 +81,16 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -102,6 +113,7 @@ import com.playfast.android.ui.agent.AgentSettingsDialog
 import com.playfast.android.ui.components.FrostedGridTile
 import com.playfast.android.ui.components.FrostedKeyPill
 import com.playfast.android.ui.components.FrostedSessionChip
+import com.playfast.android.ui.components.LocalSessionBackdrop
 import com.playfast.android.ui.components.PfButtonSize
 import com.playfast.android.ui.components.PfCtaButton
 import com.playfast.android.ui.components.PfDeviceGlyph
@@ -113,12 +125,17 @@ import com.playfast.android.ui.components.PfInput
 import com.playfast.android.ui.components.PfModalDialog
 import com.playfast.android.ui.components.PfOptionPill
 import com.playfast.android.ui.components.PfSegmentedControl
+import com.playfast.android.ui.components.PfSelect
 import com.playfast.android.ui.components.PfSlider
 import com.playfast.android.ui.components.PfSwitch
 import com.playfast.android.ui.components.PfWallpaper
+import com.playfast.android.ui.components.SessionBackdropState
+import com.playfast.android.ui.components.buildNdFrostedRenderEffect
 import com.playfast.android.ui.components.frostedGlass
 import com.playfast.android.ui.components.pfInset
+import com.playfast.android.ui.components.sessionOverlayShadow
 import com.playfast.android.ui.theme.LocalPlayfastGlass
+import com.playfast.android.ui.theme.PfGlassOptics
 import com.playfast.android.ui.theme.glassLatencyTierColor
 import com.playfast.android.ui.theme.tabular
 import kotlin.math.hypot
@@ -216,31 +233,82 @@ fun SessionScreen(
             .fillMaxSize()
             .background(Color.Black),
     ) {
+        val containerWDp = maxWidth
+        val containerHDp = maxHeight
         val containerWPx = with(density) { maxWidth.toPx() }
         val containerHPx = with(density) { maxHeight.toPx() }
+        val localLandW = maxOf(
+            if (state.localScreenWidth > 0) state.localScreenWidth else containerWPx.roundToInt(),
+            if (state.localScreenHeight > 0) state.localScreenHeight else containerHPx.roundToInt(),
+        ).coerceAtLeast(640)
+        val localLandH = minOf(
+            if (state.localScreenWidth > 0) state.localScreenWidth else containerWPx.roundToInt(),
+            if (state.localScreenHeight > 0) state.localScreenHeight else containerHPx.roundToInt(),
+        ).coerceAtLeast(360)
 
-        // 1) HWC 零拷贝视频层（SurfaceView 始终驻留，确保首帧解码立即可见）
-        AndroidView(
+        val rawVideoLayer = rememberGraphicsLayer()
+        val blurredVideoLayer = rememberGraphicsLayer()
+        var videoRootOffset by remember { mutableStateOf(Offset.Zero) }
+        var videoFrameTick by remember { mutableIntStateOf(0) }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val blurPx = with(density) { PfGlassOptics.SessionOverlayBlur.toPx() }
+            val sat = if (g.isDark) PfGlassOptics.DarkOverlaySaturate else PfGlassOptics.LightOverlaySaturate
+            val bright = if (g.isDark) PfGlassOptics.DarkOverlayBrightness else PfGlassOptics.LightOverlayBrightness
+            val ndEffect = remember(blurPx, sat, bright) {
+                buildNdFrostedRenderEffect(blurPx = blurPx, saturate = sat, brightness = bright)
+            }
+            SideEffect {
+                blurredVideoLayer.renderEffect = ndEffect
+            }
+        }
+
+        // 1) 硬件解码等比居中 TextureView 视频层（Matrix.setRectToRect 严格 AspectFit 绝不拉伸 + 供 GPU RenderEffect 方案 1 采样）
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = state.viewport.scale
-                    scaleY = state.viewport.scale
-                    translationX = state.viewport.offsetX
-                    translationY = state.viewport.offsetY
+                .background(Color.Black)
+                .onGloballyPositioned { coords ->
+                    videoRootOffset = coords.positionInRoot()
+                }
+                .drawWithContent {
+                    val tick = videoFrameTick
+                    if (tick >= 0) {
+                        rawVideoLayer.record {
+                            this@drawWithContent.drawContent()
+                        }
+                        drawLayer(rawVideoLayer)
+                        if (!showConnectingCover && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            blurredVideoLayer.record {
+                                drawLayer(rawVideoLayer)
+                            }
+                        }
+                    }
                 },
-            factory = { ctx ->
-                RemoteTouchSurfaceView(
-                    context = ctx,
-                    onSurfaceReady = { surface, w, h -> viewModel.onSurfaceAvailable(surface, w, h) },
-                    onSurfaceLost = { viewModel.onSurfaceDestroyed() },
-                    touchEngine = viewModel.touchEngine,
-                    onRawRelativeMouse = { dx, dy -> viewModel.sendPointerRelative(dx, dy) },
-                    onRawMouseButton = { btn, down -> viewModel.sendPointerButton(btn, down) },
-                    onRawMouseWheel = { dx, dy -> viewModel.sendPointerWheel(dx, dy) },
-                )
-            },
-        )
+        ) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    RemoteTouchTextureView(
+                        context = ctx,
+                        onSurfaceReady = { surface, w, h -> viewModel.onSurfaceAvailable(surface, w, h) },
+                        onSurfaceLost = { viewModel.onSurfaceDestroyed() },
+                        onFrameUpdated = { videoFrameTick = (videoFrameTick + 1) and 0x3FFFFFFF },
+                        touchEngine = viewModel.touchEngine,
+                        onRawRelativeMouse = { dx, dy -> viewModel.sendPointerRelative(dx, dy) },
+                        onRawMouseButton = { btn, down -> viewModel.sendPointerButton(btn, down) },
+                        onRawMouseWheel = { dx, dy -> viewModel.sendPointerWheel(dx, dy) },
+                    )
+                },
+                update = { view ->
+                    view.updateVideoTransform(
+                        remoteW = state.stats.frameWidth,
+                        remoteH = state.stats.frameHeight,
+                        viewport = state.viewport,
+                    )
+                },
+            )
+        }
 
         if (showConnectingCover) {
             // ───── `r-connecting` 全屏连接加载遮罩 (`.cover`)
@@ -282,6 +350,13 @@ fun SessionScreen(
                 }
             }
         } else {
+            val backdropState = SessionBackdropState(
+                blurredLayer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) blurredVideoLayer else null,
+                sourceRootOffset = videoRootOffset,
+                frameTick = videoFrameTick,
+            )
+            CompositionLocalProvider(LocalSessionBackdrop provides backdropState) {
+            Box(modifier = Modifier.fillMaxSize()) {
             // 2) 远端彩色光标层
             RemoteCursorOverlay(
                 visible = state.cursorVisible,
@@ -353,17 +428,21 @@ fun SessionScreen(
                 }
                 val fpsPart = if (state.stats.fps > 0f) "${state.stats.fps.roundToInt()} fps" else ""
                 val statusShadow = Shadow(
-                    color = Color.Black.copy(alpha = 0.85f),
-                    offset = Offset(0f, 1.dp.value),
-                    blurRadius = 6f,
+                    color = g.overlayTextShadow,
+                    offset = Offset(0f, 1.5f),
+                    blurRadius = 4f,
                 )
                 val statusTextStyle = TextStyle(
-                    color = Color.White,
+                    color = g.sessionInk,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.Monospace,
                     shadow = statusShadow,
                 ).tabular()
+                val statusPillShape = RoundedCornerShape(g.radii.pill)
+                val multiDisplay = state.displays.size > 1
+                val activeDispOrder = (state.displays.indexOfFirst { it.index == state.activeDisplayIndex }
+                    .let { if (it >= 0) it else 0 }) + 1
 
                 Row(
                     modifier = Modifier.graphicsLayer {
@@ -371,47 +450,80 @@ fun SessionScreen(
                         translationY = topStatusShiftYPx
                     },
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    // `.glass.mstat` 顶部毛玻璃状态胶囊
                     Row(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .frostedGlass(shape = statusPillShape, strong = false)
+                            .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        Box(
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .drawBehind {
+                                        drawCircle(
+                                            color = dotColor.copy(alpha = 0.35f),
+                                            radius = size.minDimension * 0.5f + 2.5.dp.toPx(),
+                                        )
+                                    }
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                            Text(
+                                text = if (rttMs >= 0L) "$rttMs ms" else "--",
+                                style = statusTextStyle,
+                            )
+                        }
+                        PipeStatusSep(statusShadow)
+                        Text(connLabel, style = statusTextStyle)
+                        PipeStatusSep(statusShadow)
+                        Text(state.stats.codecLabel, style = statusTextStyle)
+                        if (resPart.isNotEmpty()) {
+                            PipeStatusSep(statusShadow)
+                            Text(resPart, style = statusTextStyle)
+                        }
+                        if (fpsPart.isNotEmpty()) {
+                            PipeStatusSep(statusShadow)
+                            Text(fpsPart, style = statusTextStyle)
+                        }
+                        if (state.stats.privacyScreenEnabled) {
+                            PipeStatusSep(statusShadow)
+                            Text(
+                                text = "隐私屏",
+                                style = statusTextStyle.copy(color = g.activeHighlightInk),
+                            )
+                        }
+                    }
+
+                    // 多屏切换移入顶栏：单击直接循环切换至下一块显示器（单屏隐藏）
+                    if (multiDisplay) {
+                        Row(
                             modifier = Modifier
-                                .size(7.dp)
-                                .drawBehind {
-                                    drawCircle(
-                                        color = dotColor.copy(alpha = 0.35f),
-                                        radius = size.minDimension * 0.5f + 2.5.dp.toPx(),
-                                    )
-                                }
-                                .clip(CircleShape)
-                                .background(dotColor),
-                        )
-                        Text(
-                            text = if (rttMs >= 0L) "$rttMs ms" else "--",
-                            style = statusTextStyle,
-                        )
-                    }
-                    PipeStatusSep(statusShadow)
-                    Text(connLabel, style = statusTextStyle)
-                    PipeStatusSep(statusShadow)
-                    Text(state.stats.codecLabel, style = statusTextStyle)
-                    if (resPart.isNotEmpty()) {
-                        PipeStatusSep(statusShadow)
-                        Text(resPart, style = statusTextStyle)
-                    }
-                    if (fpsPart.isNotEmpty()) {
-                        PipeStatusSep(statusShadow)
-                        Text(fpsPart, style = statusTextStyle)
-                    }
-                    if (state.stats.privacyScreenEnabled) {
-                        PipeStatusSep(statusShadow)
-                        Text(
-                            text = "隐私屏",
-                            style = statusTextStyle.copy(color = Color(0xFF8FC0FF)),
-                        )
+                                .height(30.dp)
+                                .frostedGlass(shape = statusPillShape, strong = false)
+                                .clickable { viewModel.cycleNextDisplay() }
+                                .padding(horizontal = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            PfIcon(
+                                name = PfIconName.MONITOR,
+                                tint = g.sessionInk,
+                                size = 13.dp,
+                            )
+                            Text(
+                                text = "屏 $activeDispOrder/${state.displays.size}",
+                                style = statusTextStyle,
+                            )
+                        }
                     }
                 }
 
@@ -510,9 +622,9 @@ fun SessionScreen(
             val menuEdgeXGapPx = with(density) { 14.dp.toPx() }
             val menuEdgeYGapPx = with(density) { 12.dp.toPx() }
             val menuDragThresholdPx = with(density) { 8.dp.toPx() }
-            val menuPanelWidthDp = minOf(420.dp, maxWidth - 32.dp).coerceAtLeast(280.dp)
+            val menuPanelWidthDp = minOf(420.dp, containerWDp - 32.dp).coerceAtLeast(280.dp)
             val menuPanelWidthPx = with(density) { menuPanelWidthDp.toPx() }
-            val maxMenuHeightDp = (maxHeight - 24.dp).coerceAtLeast(180.dp)
+            val maxMenuHeightDp = (containerHDp - 24.dp).coerceAtLeast(180.dp)
             val desiredMenuHeightDp = when (inlineSection) {
                 "resolution" -> 340.dp
                 "bitrate" -> 320.dp
@@ -714,21 +826,6 @@ fun SessionScreen(
                                     tintOverride = g.sessionInk.copy(alpha = 0.85f),
                                     contentDescription = "拉取远端剪贴板",
                                 )
-                                if (state.stats.privacyScreenSupported) {
-                                    PfIconButton(
-                                        icon = PfIconName.PRIVACY,
-                                        onClick = { viewModel.togglePrivacyScreen() },
-                                        buttonSize = 28.dp,
-                                        iconSize = 15.dp,
-                                        active = state.stats.privacyScreenEnabled,
-                                        tintOverride = if (state.stats.privacyScreenEnabled) {
-                                            if (g.isDark) Color(0xFF8FC0FF) else g.accent
-                                        } else {
-                                            g.sessionInk.copy(alpha = 0.85f)
-                                        },
-                                        contentDescription = "隐私屏",
-                                    )
-                                }
                                 if (!state.agentState.isConfigured) {
                                     PfIconButton(
                                         icon = PfIconName.SPARK,
@@ -753,6 +850,7 @@ fun SessionScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 val resBadgeLabel = when {
+                                    state.resolutionMode == "match_device" -> "本设备"
                                     state.displayModeModified -> "已改"
                                     state.resolutionMode == "adaptive" -> "自适应"
                                     state.resolutionMode == "cap_2160p" -> "4K"
@@ -826,26 +924,20 @@ fun SessionScreen(
                                                 fontSize = g.type.micro,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
-                                            FlowRow(
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                listOf(
+                                            PfSelect(
+                                                items = listOf(
+                                                    "match_device" to "匹配本设备 ${localLandW}×${localLandH}",
                                                     "native" to "原生",
                                                     "adaptive" to "自适应窗口",
                                                     "cap_2160p" to "最高 4K",
                                                     "cap_1440p" to "最高 2K",
                                                     "cap_1080p" to "最高 1080p",
                                                     "cap_720p" to "最高 720p",
-                                                ).forEach { (id, label) ->
-                                                    PfOptionPill(
-                                                        label = label,
-                                                        selected = state.resolutionMode == id,
-                                                        height = 30.dp,
-                                                        onClick = { viewModel.setResolutionMode(id) },
-                                                    )
-                                                }
-                                            }
+                                                ),
+                                                selected = state.resolutionMode,
+                                                height = 38.dp,
+                                                onSelect = { id -> viewModel.setResolutionMode(id) },
+                                            )
                                             if (state.displayModes.isNotEmpty()) {
                                                 val activeDisp = state.displays.firstOrNull { it.index == state.activeDisplayIndex }
                                                 val physW = activeDisp?.width ?: state.stats.frameWidth
@@ -857,42 +949,30 @@ fun SessionScreen(
                                                     fontWeight = FontWeight.SemiBold,
                                                     modifier = Modifier.padding(top = 4.dp),
                                                 )
-                                                FlowRow(
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                                ) {
-                                                    val matchedLocal = state.displayModes.firstOrNull {
-                                                        it.width == state.localScreenWidth && it.height == state.localScreenHeight
-                                                    }
-                                                    if (matchedLocal != null && (matchedLocal.width != physW || matchedLocal.height != physH)) {
-                                                        PfOptionPill(
-                                                            label = "匹配本机 ${matchedLocal.width}×${matchedLocal.height}",
-                                                            selected = false,
-                                                            height = 30.dp,
-                                                            onClick = {
-                                                                viewModel.setRemoteDisplayMode(
-                                                                    matchedLocal.width,
-                                                                    matchedLocal.height,
-                                                                    matchedLocal.refreshHz,
-                                                                )
-                                                            },
-                                                        )
-                                                    }
-                                                    state.displayModes.take(10).forEach { mode ->
-                                                        PfOptionPill(
-                                                            label = "${mode.width}×${mode.height}",
-                                                            selected = mode.width == physW && mode.height == physH,
-                                                            height = 30.dp,
-                                                            onClick = {
-                                                                viewModel.setRemoteDisplayMode(
-                                                                    mode.width,
-                                                                    mode.height,
-                                                                    mode.refreshHz,
-                                                                )
-                                                            },
-                                                        )
-                                                    }
+                                                val remoteModeItems = state.displayModes.map { m ->
+                                                    val key = "${m.width}x${m.height}@${m.refreshHz}"
+                                                    val hzSuffix = if (m.refreshHz > 0) " · ${m.refreshHz} Hz" else ""
+                                                    key to "${m.width}×${m.height}$hzSuffix"
                                                 }
+                                                val selectedRemoteKey = state.displayModes.firstOrNull {
+                                                    it.width == physW && it.height == physH
+                                                }?.let { "${it.width}x${it.height}@${it.refreshHz}" }
+                                                    ?: remoteModeItems.first().first
+                                                PfSelect(
+                                                    items = remoteModeItems,
+                                                    selected = selectedRemoteKey,
+                                                    height = 38.dp,
+                                                    onSelect = { key ->
+                                                        val picked = state.displayModes.firstOrNull {
+                                                            "${it.width}x${it.height}@${it.refreshHz}" == key
+                                                        } ?: return@PfSelect
+                                                        viewModel.setRemoteDisplayMode(
+                                                            picked.width,
+                                                            picked.height,
+                                                            picked.refreshHz,
+                                                        )
+                                                    },
+                                                )
                                             }
                                         }
                                         "bitrate" -> {
@@ -928,29 +1008,26 @@ fun SessionScreen(
                                                     viewModel.setRemoteBitrate(state.bitrateKbps, fixedMode = idx == 1)
                                                 },
                                             )
-                                            FlowRow(
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                listOf(
-                                                    4000 to "4M",
-                                                    8000 to "8M",
-                                                    15000 to "15M",
-                                                    20000 to "20M",
-                                                    35000 to "35M",
-                                                    50000 to "50M",
-                                                ).forEach { (kbps, tag) ->
-                                                    PfOptionPill(
-                                                        label = tag,
-                                                        selected = (state.bitrateKbps / 1000) == (kbps / 1000),
-                                                        height = 30.dp,
-                                                        onClick = {
-                                                            sliderMbps = kbps / 1000f
-                                                            viewModel.setRemoteBitrate(kbps, state.bitrateMode == "fixed")
-                                                        },
-                                                    )
-                                                }
-                                            }
+                                            val brPresets = listOf(
+                                                4000 to "4 Mbps",
+                                                8000 to "8 Mbps",
+                                                15000 to "15 Mbps",
+                                                20000 to "20 Mbps",
+                                                35000 to "35 Mbps",
+                                                50000 to "50 Mbps",
+                                            )
+                                            val activePreset = brPresets.minByOrNull {
+                                                kotlin.math.abs(it.first - state.bitrateKbps)
+                                            }?.first ?: 20000
+                                            PfSelect(
+                                                items = brPresets,
+                                                selected = activePreset,
+                                                height = 38.dp,
+                                                onSelect = { kbps ->
+                                                    sliderMbps = kbps / 1000f
+                                                    viewModel.setRemoteBitrate(kbps, state.bitrateMode == "fixed")
+                                                },
+                                            )
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -981,22 +1058,6 @@ fun SessionScreen(
                                                 },
                                                 valueRange = 2f..100f,
                                             )
-                                        }
-                                        "display" -> FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            state.displays.forEach { disp ->
-                                                PfOptionPill(
-                                                    label = "显示器 ${disp.index + 1}",
-                                                    selected = disp.index == state.activeDisplayIndex,
-                                                    height = 30.dp,
-                                                    onClick = {
-                                                        inlineSection = ""
-                                                        viewModel.selectDisplay(disp.index)
-                                                    },
-                                                )
-                                            }
                                         }
                                         "shortcuts" -> FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1047,9 +1108,9 @@ fun SessionScreen(
                                 }
                             }
 
-                            // `.mgrid` 4 列 × 2 行宫格（严格 1:1 复刻原型 8 枚按钮）
+                            // `.mgrid` 4 列 × 2 行宫格（严格 1:1 复刻原型 8 枚按钮：隐私屏进入第 1 行第 3 格）
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                // Row 1: 触控板 / 键盘 / 屏 X/Y / 1:1
+                                // Row 1: 触控板 / 键盘 / 隐私屏 / 1:1
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     FrostedGridTile(
                                         label = if (state.touchMode == TouchMode.TOUCHPAD) "触控板" else "直触",
@@ -1069,24 +1130,12 @@ fun SessionScreen(
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
-                                    val multiDisplay = state.displays.size > 1
-                                    val zoomed = state.viewport.scale > 1.05f
                                     FrostedGridTile(
-                                        label = when {
-                                            multiDisplay -> "屏 ${state.activeDisplayIndex + 1}/${state.displays.size}"
-                                            zoomed -> "${"%.1f".format(state.viewport.scale)}x"
-                                            else -> "屏 1/1"
-                                        },
-                                        iconName = PfIconName.MONITOR,
-                                        active = if (multiDisplay) inlineSection == "display" else zoomed,
-                                        enabled = multiDisplay || zoomed,
-                                        onClick = {
-                                            if (multiDisplay) {
-                                                inlineSection = if (inlineSection == "display") "" else "display"
-                                            } else {
-                                                viewModel.resetZoom()
-                                            }
-                                        },
+                                        label = "隐私屏",
+                                        iconName = if (state.stats.privacyScreenEnabled) PfIconName.EYE_OFF else PfIconName.PRIVACY,
+                                        active = state.stats.privacyScreenEnabled,
+                                        enabled = state.stats.privacyScreenSupported,
+                                        onClick = { viewModel.togglePrivacyScreen() },
                                         modifier = Modifier.weight(1f),
                                     )
                                     FrostedGridTile(
@@ -1343,6 +1392,8 @@ fun SessionScreen(
                     }
                 }
             }
+            }
+            }
         }
 
         // ───── 横屏居中液态玻璃对话框层
@@ -1540,10 +1591,11 @@ fun SessionScreen(
 
 @Composable
 private fun PipeStatusSep(shadow: Shadow) {
+    val g = LocalPlayfastGlass.current
     Text(
         text = "|",
         style = TextStyle(
-            color = Color.White.copy(alpha = 0.40f),
+            color = g.sessionInk.copy(alpha = 0.36f),
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             shadow = shadow,
@@ -1559,12 +1611,14 @@ private fun MobileSemanticBannerPill(
     kind: String,
     text: String,
 ) {
+    val g = LocalPlayfastGlass.current
     val (bgColor, borderColor, iconName) = when (kind) {
-        "warn" -> Triple(Color(0xB8785A0A), Color(0x66FFCC55), PfIconName.WARN)
-        "ok" -> Triple(Color(0xB8106E46), Color(0x665AD69A), PfIconName.CHECK)
-        else -> Triple(Color(0xB814468C), Color(0x666EB4FF), PfIconName.WIFI)
+        "warn" -> Triple(g.toastWarnBg, g.toastWarnBorder, PfIconName.WARN)
+        "ok" -> Triple(g.toastOkBg, g.toastOkBorder, PfIconName.CHECK)
+        else -> Triple(g.toastInfoBg, g.toastInfoBorder, PfIconName.WIFI)
     }
-    val shape = RoundedCornerShape(999.dp)
+    val textColor = if (g.isDark) g.sessionInk else g.ink
+    val shape = RoundedCornerShape(g.radii.pill)
     Row(
         modifier = Modifier
             .clip(shape)
@@ -1574,10 +1628,10 @@ private fun MobileSemanticBannerPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        PfIcon(name = iconName, tint = Color.White, size = 14.dp)
+        PfIcon(name = iconName, tint = textColor, size = 14.dp)
         Text(
             text = text,
-            color = Color.White,
+            color = textColor,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 2,
@@ -1587,18 +1641,29 @@ private fun MobileSemanticBannerPill(
 }
 
 /**
- * 原生 SurfaceView 封装：绑定 SurfaceHolder.Callback 实现零拷贝与旋转/切后台热换绑。
+ * 硬件解码 TextureView 封装（docs/design-system.md §2 & §3.5）：
+ * - 通过 `Matrix.setRectToRect` 严格按远端真实宽高比 `AspectFit` 等比居中渲染（绝不拉伸，两侧/上下留纯黑边），
+ *   与 `TouchInputEngine.contentRect`、`RemoteCursorOverlay` 及 `AgentCanvasOverlay` 1:1 像素对齐；
+ * - 位于 Compose GPU UI 树内，支持 API 31+ `RenderEffect` 实时高斯模糊与方案 1 乘法减光采样。
  */
-private class RemoteTouchSurfaceView(
+private class RemoteTouchTextureView(
     context: Context,
     private val onSurfaceReady: (Surface, Int, Int) -> Unit,
     private val onSurfaceLost: () -> Unit,
+    private val onFrameUpdated: () -> Unit,
     private val touchEngine: TouchInputEngine,
     private val onRawRelativeMouse: (Float, Float) -> Unit,
     private val onRawMouseButton: (Int, Boolean) -> Unit,
     private val onRawMouseWheel: (Float, Float) -> Unit,
-) : SurfaceView(context), SurfaceHolder.Callback {
+) : TextureView(context), TextureView.SurfaceTextureListener {
 
+    private var boundSurface: Surface? = null
+    private var remoteVideoW: Int = 0
+    private var remoteVideoH: Int = 0
+    private var activeViewport: ViewportTransform = ViewportTransform()
+    private val transformMatrix = Matrix()
+    private val srcRect = RectF()
+    private val dstRect = RectF()
     private var lastMouseButtons = 0
     private val longPressCheck = Runnable {
         touchEngine.checkLongPress(System.currentTimeMillis())
@@ -1608,27 +1673,69 @@ private class RemoteTouchSurfaceView(
     init {
         isFocusable = true
         isFocusableInTouchMode = true
-        holder.addCallback(this)
+        isOpaque = false
+        surfaceTextureListener = this
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        val surface = holder.surface
+    fun updateVideoTransform(remoteW: Int, remoteH: Int, viewport: ViewportTransform) {
+        if (remoteVideoW == remoteW && remoteVideoH == remoteH && activeViewport == viewport) return
+        remoteVideoW = remoteW
+        remoteVideoH = remoteH
+        activeViewport = viewport
+        applyViewportMatrix()
+    }
+
+    private fun applyViewportMatrix() {
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        val rect = activeViewport.contentRect(vw, vh, remoteVideoW, remoteVideoH)
+        srcRect.set(0f, 0f, vw, vh)
+        dstRect.set(rect[0], rect[1], rect[2], rect[3])
+        transformMatrix.reset()
+        transformMatrix.setRectToRect(srcRect, dstRect, Matrix.ScaleToFit.FILL)
+        setTransform(transformMatrix)
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        applyViewportMatrix()
+        val s = boundSurface
+        if (s != null && s.isValid && w > 0 && h > 0) {
+            onSurfaceReady(s, w, h)
+        }
+    }
+
+    override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        boundSurface?.release()
+        val surface = Surface(surfaceTexture)
+        boundSurface = surface
         if (surface.isValid) {
             runCatching { surface.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+            applyViewportMatrix()
             onSurfaceReady(surface, width.coerceAtLeast(1), height.coerceAtLeast(1))
         }
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        val surface = holder.surface
-        if (surface.isValid && width > 0 && height > 0) {
+    override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        applyViewportMatrix()
+        val surface = boundSurface
+        if (surface != null && surface.isValid && width > 0 && height > 0) {
             onSurfaceReady(surface, width, height)
         }
     }
 
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
+    override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
         removeCallbacks(longPressCheck)
         onSurfaceLost()
+        boundSurface?.release()
+        boundSurface = null
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) {
+        onFrameUpdated()
     }
 
     override fun onCapturedPointerEvent(event: MotionEvent): Boolean {

@@ -1,3 +1,0 @@
-// playfast_ui.dll Windows 托盘多分辨率图标资源（彩色在线 / 灰色离线）
-101 ICON "../assets/playfast.ico"
-102 ICON "../assets/playfast_tray_gray.ico"

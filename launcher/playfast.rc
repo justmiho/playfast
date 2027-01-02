@@ -1,5 +1,0 @@
-// playfast.exe Windows 图标资源
-// 101 作为排在首位的主程序图标（Explorer / 桌面快捷方式 / 任务栏 / 会话窗口默认使用）
-// 102 为中转服务器未连接时的系统托盘灰度图标
-101 ICON "../assets/playfast.ico"
-102 ICON "../assets/playfast_tray_gray.ico"

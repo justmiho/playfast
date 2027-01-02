@@ -1,3 +1,0 @@
-// playfast 单文件安装器资源定义（复用客户端主程序图标与高清 PNG 徽标）
-101 ICON "../assets/playfast.ico"
-102 RCDATA "../assets/ios_icon_1024.png"

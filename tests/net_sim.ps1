@@ -3,7 +3,7 @@
 # 参考帧窗口默认由编码器定（12）；-RefWindow 1 = 不留旧帧，丢了帧只能发关键帧（对比用）。
 #
 # 用法：pwsh net_sim.ps1 [-Seconds 10] [-Pattern stress] [-Sims 'loss=0.1','loss=1'] [-RefWindow 1] [-Fec 0]
-#                        [-Codec h264] [-Full] [-BuildDir build\dev-release]
+#                        [-Codec h264] [-Full] [-BuildDir out\build\win-release]
 #   -Full  把 loopback_smoke 的输出全部打出来（默认只挑要看的几行）。
 param(
     [int]$Seconds = 10,
@@ -14,7 +14,7 @@ param(
     [int]$Fec = -1,
     [string]$Codec = '',
     [switch]$Full,
-    [string]$BuildDir = (Join-Path $PSScriptRoot '..\build\dev')
+    [string]$BuildDir = (Join-Path $PSScriptRoot '..\out\build\win-release')
 )
 $ErrorActionPreference = 'Stop'
 $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path

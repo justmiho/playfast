@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtTest
-import "../../app" as Client
+import "../../desktop/app" as Client
 
 Item {
     id: stage
@@ -120,21 +120,21 @@ Item {
             mouseClick(clearServerBtn)
             waitForRendering(summaryCard)
             compare(backend.serverAddress, "")
-            compare(statusText.text, "未填写中转服务器")
+            compare(statusText.text, "未填写")
             compare(summaryLabel.text, "请先填写中转服务器")
             verify(!openAuthBtn.visible)
             verify(!openWebBtn.visible)
             verify(!logoutBtn.visible)
 
-            // 填写中转服务器并保存 -> 状态变为“已配置 · 未登录”，登录按钮出现
+            // 填写中转服务器并保存 -> 状态变为“未登录”，登录按钮出现
             serverInput.text = "pf.example.com"
             waitForRendering(serverInput)
             verify(saveServerBtn.enabled)
             mouseClick(saveServerBtn)
             waitForRendering(summaryCard)
             compare(backend.serverAddress, "pf.example.com")
-            compare(statusText.text, "已配置 · 未登录")
-            compare(summaryLabel.text, "尚未登录服务器账号")
+            compare(statusText.text, "未登录")
+            compare(summaryLabel.text, "未登录")
             verify(openAuthBtn.visible)
             verify(!logoutBtn.visible)
             verify(openWebBtn.visible)
@@ -161,12 +161,12 @@ Item {
             mouseClick(forceRelayToggle)
             compare(backend.forceRelay, true)
 
-            // 点击退出登录 -> 保留中转服务器地址，状态切回“已配置 · 未登录”
+            // 点击退出登录 -> 保留中转服务器地址，状态切回“未登录”
             mouseClick(logoutBtn)
             compare(backend.logoutCalls, 1)
             verify(!backend.serverLoggedIn)
             compare(backend.serverAddress, "pf.example.com")
-            compare(statusText.text, "已配置 · 未登录")
+            compare(statusText.text, "未登录")
 
             // 管理员登录时隐藏自助“注销账号”按钮；普通用户登录时显示并可校验密码注销
             const deleteBtn = control("deleteServerAccountButton")
@@ -205,7 +205,7 @@ Item {
             verify(!backend.serverLoggedIn)
             verify(!deletePopup.opened)
             compare(backend.serverAddress, "pf.example.com")
-            compare(statusText.text, "已配置 · 未登录")
+            compare(statusText.text, "未登录")
         }
 
         function test_aboutTabInfoUpdateAndQtLicense() {
@@ -239,18 +239,18 @@ Item {
             verify(!applyBtn.visible)
             verify(!cancelBtn.visible)
             verify(!progressBar.visible)
-            compare(updateStatus.text, "当前版本 v0.1.0")
+            compare(updateStatus.text, "v0.1.0")
             mouseClick(updateBtn)
             verify(updateStatus.text.indexOf("最新") >= 0)
 
-            // 模拟手动检查发现新版本 -> 显示“立即更新”按钮 -> 点击下载 -> 取消并清理
+            // 模拟手动检查发现新版本 -> 显示“更新”按钮 -> 点击下载 -> 取消并清理
             backend.updateAvailable = true
             backend.updateAvailableVersion = "0.2.0"
             backend.updateCheckStatus = "发现新版本 v0.2.0（便携版，24.0 MB）"
             waitForRendering(aboutPanel)
             verify(applyBtn.visible)
-            compare(applyBtn.text, "立即更新 v0.2.0")
-            compare(updateBtn.text, "重新检查")
+            compare(applyBtn.text, "更新")
+            compare(updateBtn.text, "检查更新")
 
             mouseClick(applyBtn)
             compare(backend.startUpdateCalls, 1)
@@ -315,35 +315,35 @@ Item {
             mouseClick(svcTab)
             waitForRendering(svcPanel)
             verify(svcPanel.visible)
-            compare(statusText.text, "当前为普通用户模式")
-            compare(primaryBtn.text, "安装并启用服务")
+            compare(statusText.text, "未启用")
+            compare(primaryBtn.text, "启用")
             verify(!uninstallBtn.visible)
 
             // 一键安装并启动服务
             mouseClick(primaryBtn)
             compare(svcBackend.installServiceCalls, 1)
-            compare(statusText.text, "系统服务运行中")
-            compare(primaryBtn.text, "停止服务")
+            compare(statusText.text, "运行中")
+            compare(primaryBtn.text, "停止")
             verify(uninstallBtn.visible)
             verify(feedback.text.indexOf("完成") >= 0)
 
             // 停止服务 -> 切换为可再次启动或卸载
             mouseClick(primaryBtn)
             compare(svcBackend.stopServiceCalls, 1)
-            compare(statusText.text, "系统服务已停止")
-            compare(primaryBtn.text, "启动服务")
+            compare(statusText.text, "已停止")
+            compare(primaryBtn.text, "启动")
             verify(uninstallBtn.visible)
 
             // 再次启动服务
             mouseClick(primaryBtn)
             compare(svcBackend.startServiceCalls, 1)
-            compare(statusText.text, "系统服务运行中")
+            compare(statusText.text, "运行中")
 
             // 卸载服务
             mouseClick(uninstallBtn)
             compare(svcBackend.uninstallServiceCalls, 1)
-            compare(statusText.text, "当前为普通用户模式")
-            compare(primaryBtn.text, "安装并启用服务")
+            compare(statusText.text, "未启用")
+            compare(primaryBtn.text, "启用")
             verify(!uninstallBtn.visible)
         }
 

@@ -173,7 +173,7 @@ jobs:
                 --arch aarch64 --initdb --no-cache --no-scripts add \
                 musl-dev g++ linux-headers openssl-dev openssl-libs-static zlib-static
 
-              tr -d "\r" < /work/packaging/server/build_linux_wsl.sh \
+              tr -d "\r" < /work/scripts/packaging/server/build_linux_wsl.sh \
                 | /bin/sh -s /work /work/dist-server "${VERSION}"
 
               chown -R "${HOST_UID}:${HOST_GID}" /work/dist-server
@@ -230,7 +230,7 @@ jobs:
         id: cache-android-deps
         uses: actions/cache@v4
         with:
-          path: build/android-deps/arm64-android
+          path: out/cache/vcpkg-android/arm64-android
           key: android-vcpkg-arm64-${{ hashFiles('android/vcpkg.json') }}
 
       - name: Build vcpkg arm64-android static dependencies (OpenSSL / ngtcp2 / Opus)
@@ -255,9 +255,9 @@ jobs:
           "${VCPKG_DIR}/vcpkg" install \
             --triplet arm64-android \
             --x-manifest-root="${GITHUB_WORKSPACE}/android" \
-            --x-install-root="${GITHUB_WORKSPACE}/build/android-deps"
+            --x-install-root="${GITHUB_WORKSPACE}/out/cache/vcpkg-android"
 
-          rm -rf "${GITHUB_WORKSPACE}/build/android-deps/vcpkg"
+          rm -rf "${GITHUB_WORKSPACE}/out/cache/vcpkg-android/vcpkg"
 
       - name: Prepare Android release keystore
         env:
@@ -307,6 +307,7 @@ jobs:
           chmod +x android/gradlew
           GRADLE_ARGS=(
             "--no-daemon"
+            "--project-cache-dir" "${GITHUB_WORKSPACE}/out/build/android/gradle-project-cache"
             "-PPF_VERSION_NAME=${VERSION}"
             "-PPF_VERSION_CODE=${VERSION_CODE}"
           )
@@ -317,7 +318,7 @@ jobs:
 
           (cd android && ./gradlew "${GRADLE_ARGS[@]}")
 
-          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
+          RELEASE_APK="out/build/android/app/outputs/apk/release/app-release.apk"
           if [[ ! -f "${RELEASE_APK}" ]]; then
             echo "::error::未找到 Release APK: ${RELEASE_APK}"
             exit 1
@@ -408,7 +409,7 @@ jobs:
         id: cache-win-vcpkg
         uses: actions/cache/restore@v4
         with:
-          path: build/pf-deps/x64-windows
+          path: out/cache/vcpkg-win64/x64-windows
           key: win64-vcpkg-${{ hashFiles('vcpkg.json') }}
 
       - name: Install vcpkg x64-windows dependencies
@@ -438,16 +439,16 @@ jobs:
           }
 
           $env:VCPKG_DISABLE_METRICS = "1"
-          & "$vcpkgDir\vcpkg.exe" install --triplet x64-windows --x-install-root="$env:GITHUB_WORKSPACE\build\pf-deps"
+          & "$vcpkgDir\vcpkg.exe" install --triplet x64-windows --x-install-root="$env:GITHUB_WORKSPACE\out\cache\vcpkg-win64"
           if ($LASTEXITCODE -ne 0) { throw "vcpkg x64-windows 构建失败（exit=$LASTEXITCODE）" }
 
-          Remove-Item -Recurse -Force "$env:GITHUB_WORKSPACE\build\pf-deps\vcpkg" -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force "$env:GITHUB_WORKSPACE\out\cache\vcpkg-win64\vcpkg" -ErrorAction SilentlyContinue
 
       - name: Save vcpkg x64-windows dependencies cache immediately
         if: steps.cache-win-vcpkg.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: build/pf-deps/x64-windows
+          path: out/cache/vcpkg-win64/x64-windows
           key: ${{ steps.cache-win-vcpkg.outputs.cache-primary-key }}
 
       - name: Build Windows targets & run headless CTest suite
@@ -476,21 +477,21 @@ jobs:
           $cmakeText = $cmakeText -replace 'project\(\s*playfast\s+VERSION\s+[^\s\)]+', "project(playfast VERSION $env:VERSION"
           [System.IO.File]::WriteAllText((Join-Path $PWD "CMakeLists.txt"), $cmakeText, (New-Object System.Text.UTF8Encoding($false)))
 
-          cmake -S . -B build/release -G Ninja `
+          cmake -S . -B out/build/win-release -G Ninja `
             -DCMAKE_BUILD_TYPE=RelWithDebInfo `
             -DVCPKG_MANIFEST_INSTALL=OFF `
-            "-DVCPKG_INSTALLED_DIR=$PWD/build/pf-deps" `
+            "-DVCPKG_INSTALLED_DIR=$PWD/out/cache/vcpkg-win64" `
             "-DCMAKE_TOOLCHAIN_FILE=$vcpkgDir/scripts/buildsystems/vcpkg.cmake" `
             "-DCMAKE_PREFIX_PATH=$qtPrefix"
           if ($LASTEXITCODE -ne 0) { throw "CMake configure 失败（exit=$LASTEXITCODE）" }
 
-          cmake --build build/release --parallel
+          cmake --build out/build/win-release --parallel
           if ($LASTEXITCODE -ne 0) { throw "CMake build 失败（exit=$LASTEXITCODE）" }
 
-          $env:TEMP = (New-Item -ItemType Directory -Force "$PWD\build\release\temp").FullName
+          $env:TEMP = (New-Item -ItemType Directory -Force "$PWD\out\build\win-release\temp").FullName
           $env:TMP = $env:TEMP
           $testRegex = '^(core_smoke|client_common_test|qml_metaobject_test|device_history_test|agent_settings_test|auto_update_test|media_packet_test|quic_control_test|media_crypto_test|wan_protocol_test|server_auth_admin_test|agent_session_test|agent_frame_test|home_page_test)$'
-          ctest --test-dir build/release -R $testRegex --output-on-failure --no-tests=error
+          ctest --test-dir out/build/win-release -R $testRegex --output-on-failure --no-tests=error
           if ($LASTEXITCODE -ne 0) { throw "Windows CTest 单测未通过（exit=$LASTEXITCODE）" }
 
       - name: Set up Python 3.13 for AI Core & Voice Pack preparation
@@ -504,7 +505,7 @@ jobs:
         id: cache-ai-runtime
         uses: actions/cache/restore@v4
         with:
-          path: build/ai-runtime
+          path: out/cache/ai-runtime
           key: win64-ai-runtime-py313-${{ hashFiles('third_party/miniskydive/pyproject.toml') }}
 
       - name: Prepare embedded Python 3.13 runtime & offline voice models
@@ -512,12 +513,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $autoPyDir = Join-Path $PWD "build\ai-runtime\python"
-          $modelsDir = Join-Path $PWD "build\ai-runtime\models"
+          $autoPyDir = Join-Path $PWD "out\cache\ai-runtime\python"
+          $modelsDir = Join-Path $PWD "out\cache\ai-runtime\models"
           New-Item -ItemType Directory -Force -Path $autoPyDir, $modelsDir | Out-Null
 
           $embedVer = "3.13.3"
-          $embedZip = Join-Path $PWD "build\ai-runtime\python-$embedVer-embed-amd64.zip"
+          $embedZip = Join-Path $PWD "out\cache\ai-runtime\python-$embedVer-embed-amd64.zip"
           Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$embedVer/python-$embedVer-embed-amd64.zip" -OutFile $embedZip -UseBasicParsing
           Expand-Archive -Path $embedZip -DestinationPath $autoPyDir -Force
           Remove-Item $embedZip -Force -ErrorAction SilentlyContinue
@@ -554,7 +555,7 @@ jobs:
         if: needs.prepare.outputs.skip_ai_packs != 'true' && steps.cache-ai-runtime.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: build/ai-runtime
+          path: out/cache/ai-runtime
           key: ${{ steps.cache-ai-runtime.outputs.cache-primary-key }}
 
       - name: Package Windows release artifacts
@@ -569,7 +570,7 @@ jobs:
 
           $params = @{
               Version        = $env:VERSION
-              BuildDir       = (Join-Path $PWD "build\release")
+              BuildDir       = (Join-Path $PWD "out\build\win-release")
               QtBinDir       = $env:PF_QT_BIN_DIR
               OutDir         = $outDir
               CleanManifest  = $true
@@ -578,11 +579,11 @@ jobs:
               $params["SkipAiCore"] = $true
               $params["SkipVoicePack"] = $true
           } else {
-              $params["AiPythonDir"] = (Join-Path $PWD "build\ai-runtime\python")
-              $params["VoiceModelsDir"] = (Join-Path $PWD "build\ai-runtime\models")
+              $params["AiPythonDir"] = (Join-Path $PWD "out\cache\ai-runtime\python")
+              $params["VoiceModelsDir"] = (Join-Path $PWD "out\cache\ai-runtime\models")
           }
 
-          & .\packaging\windows\release_windows.ps1 @params
+          & .\scripts\packaging\windows\release_windows.ps1 @params
           if ($LASTEXITCODE -ne 0) { throw "release_windows.ps1 失败（exit=$LASTEXITCODE）" }
 
           Remove-Item (Join-Path $outDir "manifest.json") -Force -ErrorAction SilentlyContinue

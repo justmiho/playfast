@@ -1,6 +1,6 @@
 import QtQuick
 import QtTest
-import "../../app" as Client
+import "../../desktop/app" as Client
 
 Item {
     id: stage

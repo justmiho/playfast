@@ -58,6 +58,27 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+internal fun pickBestMatchingDisplayMode(
+    modes: List<DisplayModeItem>,
+    targetW: Int,
+    targetH: Int,
+): DisplayModeItem? {
+    if (modes.isEmpty() || targetW <= 0 || targetH <= 0) return null
+    modes.firstOrNull { it.width == targetW && it.height == targetH }?.let { return it }
+    val targetAspect = targetW.toDouble() / targetH.toDouble()
+    val targetArea = targetW.toLong() * targetH.toLong()
+    return modes.minWithOrNull(
+        compareBy<DisplayModeItem> { mode ->
+            val aspect = mode.width.toDouble() / mode.height.coerceAtLeast(1).toDouble()
+            val diff = kotlin.math.abs(aspect - targetAspect)
+            if (diff < 0.035) 0.0 else diff
+        }.thenBy { mode ->
+            val area = mode.width.toLong() * mode.height.toLong()
+            kotlin.math.abs(area - targetArea)
+        },
+    )
+}
+
 data class SessionUiState(
     val active: Boolean = false,
     val targetLabel: String = "",
@@ -200,6 +221,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var lastDisplayModesSerial: Int = 0
     @Volatile private var lastUnlockResultSerial: Int = 0
     @Volatile private var autoUnlockAttemptedForLockCycle: Boolean = false
+    @Volatile private var autoMatchDeviceAppliedForSession: Boolean = false
     @Volatile private var currentPeerDeviceId: String = ""
     @Volatile private var currentPeerFingerprint: String = ""
     private val accountWatchLock = Any()
@@ -427,7 +449,28 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             val eff = computeEffectiveView(norm, touchEngine.viewport.scale)
             lastAppliedEffectiveView = eff
             PlayfastNative.nativeSetViewSize(h, eff.first, eff.second)
+            if (norm == "match_device") {
+                applyMatchDeviceDisplayMode(_sessionState.value.displayModes)
+            }
         }
+    }
+
+    fun applyMatchDeviceDisplayMode(modesOverride: List<DisplayModeItem>? = null) {
+        val h = sessionHandle
+        if (h == 0L) return
+        val rawW = if (lastViewW > 0) lastViewW else _sessionState.value.localScreenWidth
+        val rawH = if (lastViewH > 0) lastViewH else _sessionState.value.localScreenHeight
+        val targetW = maxOf(rawW, rawH)
+        val targetH = minOf(rawW, rawH)
+        if (targetW <= 0 || targetH <= 0) return
+        val modes = modesOverride ?: _sessionState.value.displayModes
+        val picked = pickBestMatchingDisplayMode(modes, targetW, targetH)
+        if (picked != null) {
+            PlayfastNative.nativeSetDisplayMode(h, picked.width, picked.height, picked.refreshHz.coerceAtLeast(0))
+        } else {
+            PlayfastNative.nativeSetDisplayMode(h, targetW, targetH, 0)
+        }
+        autoMatchDeviceAppliedForSession = true
     }
 
     fun setRemoteBitrate(bitrateKbps: Int, fixedMode: Boolean) {
@@ -454,6 +497,12 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
         val h = sessionHandle
         if (h != 0L) {
             PlayfastNative.nativeSetDisplayMode(h, 0, 0, 0)
+        }
+        if (_sessionState.value.resolutionMode == "match_device") {
+            val curPrefs = prefsRepo.load()
+            val saved = prefsRepo.saveStreamDefaults("native", curPrefs.bitrateMode, curPrefs.bitrateKbps)
+            _homeState.update { it.copy(serverPrefs = saved) }
+            _sessionState.update { it.copy(resolutionMode = "native") }
         }
     }
 
@@ -1762,6 +1811,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                             lastDisplayModesSerial = 0
                             lastUnlockResultSerial = 0
                             autoUnlockAttemptedForLockCycle = false
+                            autoMatchDeviceAppliedForSession = false
                             currentPeerDeviceId = if (serverMode) target else ""
                             currentPeerFingerprint = effectiveFp
                             true
@@ -2022,6 +2072,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
             lastUnlockResultSerial = 0
             lastAppliedEffectiveView = -1 to -1
             autoUnlockAttemptedForLockCycle = false
+            autoMatchDeviceAppliedForSession = false
             j to h
         }
     }
@@ -2214,6 +2265,13 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
                         val dm = PlayfastNative.getDisplayModes(handle)
                         lastDisplayModesSerial = stats.displayModesSerial
                         nextModesSnap = Triple(dm.modes, dm.modified, dm.originalWidth to dm.originalHeight)
+                        if (!autoMatchDeviceAppliedForSession &&
+                            !dm.modified &&
+                            _sessionState.value.resolutionMode == "match_device" &&
+                            dm.modes.isNotEmpty()
+                        ) {
+                            applyMatchDeviceDisplayMode(dm.modes)
+                        }
                     }
                     var unlockTransition: Triple<Boolean, Boolean, String>? = null
                     if (!stats.remoteLocked) {
@@ -2481,6 +2539,17 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
     fun selectDisplay(index: Int) {
         val h = sessionHandle
         if (h != 0L) PlayfastNative.nativeSelectDisplay(h, index)
+    }
+
+    fun cycleNextDisplay() {
+        val list = _sessionState.value.displays
+        if (list.size <= 1) return
+        val curPos = list.indexOfFirst { it.index == _sessionState.value.activeDisplayIndex }
+            .let { if (it >= 0) it else 0 }
+        val nextPos = (curPos + 1) % list.size
+        val nextDisp = list[nextPos]
+        selectDisplay(nextDisp.index)
+        showToast("已切换至屏 ${nextPos + 1}/${list.size}", "info")
     }
 
     fun selectCodec(codec: Int) {

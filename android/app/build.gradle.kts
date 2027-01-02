@@ -9,7 +9,7 @@ plugins {
 
 val pfServerAddress: String = (project.findProperty("PF_DEFAULT_SERVER_ADDRESS") as String?) ?: ""
 val pfVcpkgInstalledDir: String = (project.findProperty("PF_VCPKG_INSTALLED_DIR") as String?)
-    ?: rootProject.file("../build/android-deps").absolutePath
+    ?: rootProject.file("../out/cache/vcpkg-android").absolutePath
 
 val pfVersionName: String = ((project.findProperty("PF_VERSION_NAME") as String?) ?: "0.1.0")
     .trim()
@@ -170,6 +170,7 @@ android {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
             version = "3.31.6"
+            buildStagingDirectory = rootProject.file("../out/build/android/cxx")
         }
     }
 
@@ -183,7 +184,7 @@ android {
 val hostIsWindows = System.getProperty("os.name").lowercase().contains("win")
 val hostIsMac = System.getProperty("os.name").lowercase().contains("mac")
 val hostJniSourceDir = file("src/main/cpp/host_jni")
-val hostJniBuildDir = rootProject.file("../build/host-client-jni")
+val hostJniBuildDir = rootProject.file("../out/build/host-jni")
 val hostJniOutputFile = when {
     hostIsWindows -> File(hostJniBuildDir, "Release/playfast_client_jni.dll")
     hostIsMac -> File(hostJniBuildDir, "libplayfast_client_jni.dylib")

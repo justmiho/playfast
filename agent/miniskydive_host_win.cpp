@@ -477,8 +477,8 @@ std::wstring locate_bridge_script(const fs::path &exe_dir)
     }
     // 3) Development/source checkout walk-up
     fs::path cur = exe_dir;
-    for (int depth = 0; depth <= 4 && !cur.empty(); ++depth) {
-        const fs::path dev_bridge = cur / L"integrations" / L"miniskydive" / L"host_bridge.py";
+    for (int depth = 0; depth <= 6 && !cur.empty(); ++depth) {
+        const fs::path dev_bridge = cur / L"agent" / L"miniskydive" / L"host_bridge.py";
         if (file_exists(dev_bridge)) {
             return dev_bridge.wstring();
         }
@@ -549,17 +549,18 @@ MiniSkydivePaths locate_miniskydive_runtime()
         }
     }
 
-    // 3) Walk up to 4 parent directories for development/source layouts.
+    // 3) Walk up to 6 parent directories for development/source layouts (e.g. out/build/win-release/bin).
     fs::path cur = exe_dir;
-    for (int depth = 0; depth <= 4 && !cur.empty(); ++depth) {
-        const fs::path bridge = cur / L"integrations" / L"miniskydive" / L"host_bridge.py";
+    for (int depth = 0; depth <= 6 && !cur.empty(); ++depth) {
+        const fs::path bridge = cur / L"agent" / L"miniskydive" / L"host_bridge.py";
         const fs::path up = cur / L"third_party" / L"miniskydive" / L"src";
         if (file_exists(bridge) && dir_exists(up / L"skydive_agent")) {
             res.bridge_script = bridge.wstring();
             res.upstream_src = up.wstring();
             // Prefer packaged/venv Python first, then PATH python.exe.
-            const std::array<fs::path, 4> py_candidates = {
+            const std::array<fs::path, 5> py_candidates = {
                 exe_dir / L"components" / L"miniskydive" / L"python" / L"python.exe",
+                cur / L"out" / L"cache" / L"ai-runtime" / L"python" / L"python.exe",
                 cur / L"third_party" / L"miniskydive" / L".venv" / L"Scripts" / L"python.exe",
                 cur / L"components" / L"miniskydive" / L"python" / L"python.exe",
                 cur / L".venv" / L"Scripts" / L"python.exe",

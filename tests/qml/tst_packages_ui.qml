@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtTest
-import "../../app" as Client
+import "../../desktop/app" as Client
 
 Item {
     id: stage
@@ -117,10 +117,15 @@ Item {
 
         function test_sourceSelectionAndCustomUrl() {
             verify(control("agentPackagesCard").visible)
-            mouseClick(control("pkgSource-ghfast"))
+            const srcSel = control("pkgSourceSelector")
+            mouseClick(srcSel)
+            tryVerify(() => srcSel.dropdownOpen)
+            mouseClick(findChild(srcSel.popupContent, "pkgSource-ghfast"))
             compare(pkgs.sourceId, "ghfast")
 
-            mouseClick(control("pkgSource-custom"))
+            mouseClick(srcSel)
+            tryVerify(() => srcSel.dropdownOpen)
+            mouseClick(findChild(srcSel.popupContent, "pkgSource-custom"))
             compare(pkgs.sourceId, "custom")
             const input = control("pkgCustomSourceInput")
             verify(input.visible)

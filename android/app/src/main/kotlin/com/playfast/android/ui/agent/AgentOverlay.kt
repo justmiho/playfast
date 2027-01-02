@@ -189,25 +189,25 @@ fun AgentCanvasOverlay(
                 val cx = rect[0] + ripple.nx * rw
                 val cy = rect[1] + ripple.ny * rh
                 drawCircle(
-                    color = Color(0xFFA0D2FF).copy(alpha = (1f - progress) * 0.80f),
+                    color = g.aiCursorRipple.copy(alpha = (1f - progress) * 0.80f),
                     radius = (9.dp.toPx()) + progress * (32.dp.toPx()),
                     center = Offset(cx, cy),
                     style = Stroke(width = 2.dp.toPx()),
                 )
             }
 
-            // AI 虚拟光标准星环 (`.aicur .rg`: 26.dp 直径，2.5.dp `#7CC8FF` 描边 + 7.dp 白色中心点)
+            // AI 虚拟光标准星环 (`.aicur .rg`: 26.dp 直径，2.5.dp g.aiCursorRing 描边 + 7.dp 白色中心点)
             if (showCursor) {
                 val cx = rect[0] + agentState.cursorNx * rw
                 val cy = rect[1] + agentState.cursorNy * rh
                 val ringRadius = 13.dp.toPx()
                 drawCircle(
-                    color = Color(0xFF7CC8FF).copy(alpha = 0.28f),
+                    color = g.aiCursorRing.copy(alpha = 0.28f),
                     radius = ringRadius + 4.dp.toPx(),
                     center = Offset(cx, cy),
                 )
                 drawCircle(
-                    color = Color(0xFF7CC8FF),
+                    color = g.aiCursorRing,
                     radius = ringRadius,
                     center = Offset(cx, cy),
                     style = Stroke(width = 2.5.dp.toPx()),
@@ -238,7 +238,7 @@ fun AgentCanvasOverlay(
                     .clip(RoundedCornerShape(999.dp))
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color(0xF2FFFFFF), Color(0xEBE1F0FF)),
+                            listOf(g.aiCursorBadgeA, g.aiCursorBadgeB),
                         ),
                     )
                     .padding(horizontal = 9.dp),
@@ -246,7 +246,7 @@ fun AgentCanvasOverlay(
             ) {
                 Text(
                     text = verbLabel,
-                    color = Color(0xFF0B2A4A),
+                    color = g.aiCursorBadgeInk,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -417,25 +417,23 @@ fun AgentFloatingOrbAndCapsule(
                     val isBusy = agentState.busy
 
                     val discTint = when {
-                        isRecordingVisual -> Color(0xC716B076)
-                        isGoalRun -> Color(0x940E4A68)
-                        isGoalPaused -> Color(0x8F5C3E0E)
-                        g.isDark -> Color(0x470C101A)
-                        else -> Color(0xC7FFFFFF)
+                        isRecordingVisual -> g.aiOrbRecBg
+                        isGoalRun -> g.aiOrbGoalRunBg
+                        isGoalPaused -> g.aiOrbGoalPausedBg
+                        else -> null
                     }
                     val discRim = when {
                         isRecordingVisual -> Brush.verticalGradient(
-                            listOf(Color.White.copy(alpha = 0.32f), Color(0xFF34D399).copy(alpha = 0.45f)),
+                            listOf(Color.White.copy(alpha = 0.32f), g.aiOrbRecAccent.copy(alpha = 0.45f)),
                         )
-                        isGoalRun -> SolidColor(Color(0xA667E8F9))
-                        isGoalPaused -> SolidColor(Color(0x99FBBF24))
-                        g.isDark -> SolidColor(Color(0x38FFFFFF))
-                        else -> SolidColor(Color(0xBFFFFFFF))
+                        isGoalRun -> SolidColor(g.goalCyan.copy(alpha = 0.65f))
+                        isGoalPaused -> SolidColor(g.goalAmber.copy(alpha = 0.60f))
+                        else -> null
                     }
                     val discGlow = when {
-                        isRecordingVisual -> Color(0xFF34D399)
-                        isGoalRun -> Color(0xFF38BDF8)
-                        isBusy -> Color(0xFF96C3FF)
+                        isRecordingVisual -> g.aiOrbRecAccent
+                        isGoalRun -> g.captionAiDot
+                        isBusy -> g.aiOrbBusyInk
                         else -> null
                     }
 
@@ -534,18 +532,6 @@ fun AgentFloatingOrbAndCapsule(
                                     borderBrush = discRim,
                                     tintOverride = discTint,
                                     glowColor = discGlow,
-                                )
-                                .then(
-                                    if (!isRecordingVisual && !isGoalRun && !isGoalPaused && g.isDark) {
-                                        Modifier.background(
-                                            Brush.verticalGradient(
-                                                listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.10f)),
-                                            ),
-                                            CircleShape,
-                                        )
-                                    } else {
-                                        Modifier
-                                    },
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -553,37 +539,27 @@ fun AgentFloatingOrbAndCapsule(
                                 isRecordingVisual -> RecordingWaveformBars()
                                 isGoalRun -> PfIcon(
                                     name = PfIconName.TARGET,
-                                    tint = Color(0xFF67E8F9),
+                                    tint = g.goalCyan,
                                     size = 20.dp,
                                 )
                                 isGoalPaused -> PfIcon(
                                     name = PfIconName.TARGET,
-                                    tint = Color(0xFFFBBF24),
+                                    tint = g.goalAmber,
                                     size = 20.dp,
                                 )
                                 else -> PfIcon(
                                     name = PfIconName.SPARK,
-                                    tint = if (g.isDark) Color.White else g.ink,
+                                    tint = g.sessionInk,
                                     size = 20.dp,
                                 )
                             }
                         }
                     }
                 } else {
-                    val keyboard = LocalSoftwareKeyboardController.current
+                    // docs/design-system.md §3.8：展开 AI 聊天胶囊或持续目标条时绝不默认抢焦点、不自动拉起软键盘；
+                    // 仅当用户主动点按文本输入区域时才由系统自然聚焦并弹出输入法。
                     DisposableEffect(Unit) {
                         onDispose { onInputFocusChanged(false) }
-                    }
-                    LaunchedEffect(editingGoal) {
-                        if (editingGoal) {
-                            delay(60)
-                            runCatching { goalFocusRequester.requestFocus() }
-                            keyboard?.show()
-                        } else {
-                            delay(80)
-                            runCatching { focusRequester.requestFocus() }
-                            keyboard?.show()
-                        }
                     }
 
                     val sendAndCollapse = {
@@ -883,7 +859,7 @@ fun AgentFloatingOrbAndCapsule(
                             )
 
                             val showSend = prompt.trim().isNotEmpty() || !agentState.busy
-                            val btnBase = if (showSend) g.accent else Color(0xFFE5484D)
+                            val btnBase = if (showSend) g.accent else g.aiStopFill
                             Box(
                                 modifier = Modifier
                                     .size(34.dp)
@@ -919,7 +895,7 @@ fun AgentFloatingOrbAndCapsule(
 
 /**
  * 1:1 复刻原型无框双行悬浮字幕 `.mcap`（`docs/design-system.md` §2 规则 3：
- * 零背景底板、零边框、零模糊、100% 点击穿透；上行 `.sub-prev` 轻显用户话，下行 `.sub-line` 发光圆点 + 正文，零前缀词）。
+ * 零背景底板、零边框、零模糊、100% 点击穿透；我方文字与上行历史统一薄荷翠绿，AI 文字统一清澈冰蓝，告警暖琥珀色，零前缀词）。
  */
 @Composable
 fun AgentFloatingSubtitle(
@@ -927,6 +903,7 @@ fun AgentFloatingSubtitle(
     lastUserUtterance: String = "",
     modifier: Modifier = Modifier,
 ) {
+    val g = LocalPlayfastGlass.current
     val activeText: String
     val activeRole: String
     val activeSeq: Int
@@ -959,13 +936,14 @@ fun AgentFloatingSubtitle(
     }
 
     val dotColor = when (activeRole) {
-        "warning" -> Color(0xFFFBBF24)
-        "user" -> Color(0xFF34D399)
-        else -> Color(0xFF7CC8FF)
+        "warning" -> g.captionWarnDot
+        "user" -> g.captionUserDot
+        else -> g.captionAiDot
     }
     val textColor = when (activeRole) {
-        "warning" -> Color(0xFFFDE68A)
-        else -> Color.White
+        "warning" -> g.captionWarnInk
+        "user" -> g.captionUserInk
+        else -> g.captionAiInk
     }
 
     AnimatedVisibility(
@@ -1002,13 +980,13 @@ fun AgentFloatingSubtitle(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = TextStyle(
-                        color = Color(0xC7E8F0FF),
+                        color = g.captionUserPrevInk,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
                         lineHeight = 16.sp,
                         textAlign = TextAlign.Center,
                         shadow = Shadow(
-                            color = Color(0xEB000000),
+                            color = g.captionShadowAmbient,
                             offset = Offset(0f, 1.5f),
                             blurRadius = 8f,
                         ),
@@ -1043,7 +1021,7 @@ fun AgentFloatingSubtitle(
                         lineHeight = 20.sp,
                         textAlign = TextAlign.Center,
                         shadow = Shadow(
-                            color = Color(0xF5000000),
+                            color = g.captionShadowCore,
                             offset = Offset(0f, 1.5f),
                             blurRadius = 10f,
                         ),
@@ -1059,6 +1037,7 @@ private fun CometHaloRing(
     cyanTheme: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val g = LocalPlayfastGlass.current
     val transition = rememberInfiniteTransition(label = "aiComet")
     val angleDeg by transition.animateFloat(
         initialValue = 0f,
@@ -1069,23 +1048,23 @@ private fun CometHaloRing(
         ),
         label = "aiCometAngle",
     )
-    val sweepColors = remember(cyanTheme) {
+    val sweepColors = remember(cyanTheme, g) {
         if (cyanTheme) {
             listOf(
                 Color.Transparent,
                 Color.Transparent,
-                Color(0x0038BDF8),
-                Color(0xA638BDF8),
-                Color(0xFF67E8F9),
+                g.captionAiDot.copy(alpha = 0f),
+                g.captionAiDot.copy(alpha = 0.65f),
+                g.goalCyan,
                 Color.White,
             )
         } else {
             listOf(
                 Color.Transparent,
                 Color.Transparent,
-                Color(0x00AACDFF),
-                Color(0x8CAACDFF),
-                Color(0xF2FFFFFF),
+                g.aiOrbCometMid.copy(alpha = 0f),
+                g.aiOrbCometMid,
+                Color.White.copy(alpha = 0.95f),
                 Color.White,
             )
         }

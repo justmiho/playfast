@@ -1,7 +1,9 @@
 package com.playfast.android.ui.settings
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +54,8 @@ import com.playfast.android.nativebridge.PlayfastClientNative
 import com.playfast.android.ui.PlatformCapabilities
 import com.playfast.android.ui.agent.AgentSettingsForm
 import com.playfast.android.ui.agent.AgentSettingsSaveRequest
+import com.playfast.android.ui.agent.UnsavedAiChangesDialog
+import com.playfast.android.ui.agent.rememberAgentSettingsFormController
 import com.playfast.android.ui.components.PfAvatar
 import com.playfast.android.ui.components.PfBrandMark
 import com.playfast.android.ui.components.PfButtonSize
@@ -64,10 +68,10 @@ import com.playfast.android.ui.components.PfIconButton
 import com.playfast.android.ui.components.PfIconName
 import com.playfast.android.ui.components.PfInput
 import com.playfast.android.ui.components.PfModalDialog
-import com.playfast.android.ui.components.PfOptionPills
 import com.playfast.android.ui.components.PfProgressBar
 import com.playfast.android.ui.components.PfSectionTitle
 import com.playfast.android.ui.components.PfSegmentedControl
+import com.playfast.android.ui.components.PfSelect
 import com.playfast.android.ui.components.PfSemanticKind
 import com.playfast.android.ui.components.PfSpinner
 import com.playfast.android.ui.components.PfStatusDot
@@ -81,6 +85,14 @@ import com.playfast.android.ui.theme.LocalPlayfastGlass
 import com.playfast.android.ui.theme.ThemeMode
 import com.playfast.android.ui.theme.tabular
 import kotlin.math.roundToInt
+
+internal fun resolveLocalDeviceLandscapePixels(context: Context): Pair<Int, Int> {
+    val wm = context.getSystemService(WindowManager::class.java)
+    val bounds = wm?.currentWindowMetrics?.bounds
+    val rawW = bounds?.width()?.takeIf { it > 0 } ?: context.resources.displayMetrics.widthPixels
+    val rawH = bounds?.height()?.takeIf { it > 0 } ?: context.resources.displayMetrics.heightPixels
+    return maxOf(rawW, rawH).coerceAtLeast(640) to minOf(rawW, rawH).coerceAtLeast(360)
+}
 
 internal data class MobileSettingsCategory(
     val id: String,
@@ -266,8 +278,19 @@ fun SettingsSubPageContent(
     onInstallDownloadedUpdate: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    BackHandler(onBack = onBack)
     val g = LocalPlayfastGlass.current
+    val isAiSubPage = subPageId == "agent" || subPageId == "ai"
+    val aiController = rememberAgentSettingsFormController()
+    var showAiUnsavedDialog by remember { mutableStateOf(false) }
+    val guardedBack = {
+        if (isAiSubPage && aiController.isDirty && !agentSaving) {
+            showAiUnsavedDialog = true
+        } else {
+            onBack()
+        }
+    }
+    BackHandler(onBack = guardedBack)
+
     val title = when (subPageId) {
         "display" -> "显示"
         "control" -> "控制"
@@ -277,7 +300,8 @@ fun SettingsSubPageContent(
         else -> "显示"
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
         // .m-back
         Row(
             modifier = Modifier
@@ -288,7 +312,7 @@ fun SettingsSubPageContent(
         ) {
             PfIconButton(
                 icon = PfIconName.BACK,
-                onClick = onBack,
+                onClick = guardedBack,
                 buttonSize = 34.dp,
                 iconSize = 20.dp,
                 tintOverride = g.ink,
@@ -301,7 +325,27 @@ fun SettingsSubPageContent(
                 fontSize = g.type.subPageTitle,
                 fontWeight = FontWeight.Bold,
             )
+            if (isAiSubPage && !aiController.isDirty &&
+                (aiController.savedTick || (agentSaveNoticeOk && agentSaveNotice.isNotEmpty()))
+            ) {
+                Text(
+                    text = "已保存",
+                    color = g.ok,
+                    fontSize = g.type.label,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
             Spacer(Modifier.weight(1f))
+            if (isAiSubPage) {
+                PfCtaButton(
+                    text = if (agentSaving) "保存中…" else "保存",
+                    size = PfButtonSize.SMALL,
+                    busy = agentSaving,
+                    enabled = aiController.isDirty && !agentSaving,
+                    onClick = { aiController.triggerSave() },
+                )
+            }
             if (subPageId == "network") {
                 when {
                     serverProbeBusy || serverAuthBusy -> PfChip(
@@ -367,6 +411,7 @@ fun SettingsSubPageContent(
                     saveNoticeOk = agentSaveNoticeOk,
                     saving = agentSaving,
                     onSave = onSaveAgentSettings,
+                    controller = aiController,
                     playbookCount = playbookCount,
                     canClearPlaybook = sessionActive,
                     onClearPlaybook = onClearAgentPlaybook,
@@ -384,6 +429,27 @@ fun SettingsSubPageContent(
                     onInstallDownloadedUpdate = onInstallDownloadedUpdate,
                 )
             }
+        }
+        }
+
+        if (showAiUnsavedDialog) {
+            UnsavedAiChangesDialog(
+                centered = false,
+                saving = agentSaving,
+                onDiscard = {
+                    showAiUnsavedDialog = false
+                    onBack()
+                },
+                onCancel = { showAiUnsavedDialog = false },
+                onSaveAndLeave = {
+                    if (aiController.triggerSave()) {
+                        showAiUnsavedDialog = false
+                        onBack()
+                    } else {
+                        showAiUnsavedDialog = false
+                    }
+                },
+            )
         }
     }
 }
@@ -582,6 +648,8 @@ private fun DisplaySettingsSubPage(
     onUpdateStreamDefaults: (String, String, Int) -> Unit,
 ) {
     val g = LocalPlayfastGlass.current
+    val context = LocalContext.current
+    val (deviceLandW, deviceLandH) = remember(context) { resolveLocalDeviceLandscapePixels(context) }
     val activeMode = ThemeMode.fromId(prefs.themeMode)
 
     SettingsGlassCard {
@@ -607,8 +675,9 @@ private fun DisplaySettingsSubPage(
     PfSectionTitle(title = "远程画面")
     SettingsGlassCard {
         SettingsBlockRow(title = "默认分辨率") {
-            PfOptionPills(
+            PfSelect(
                 items = listOf(
+                    "match_device" to "匹配本设备 ${deviceLandW}×${deviceLandH}",
                     "native" to "原生",
                     "adaptive" to "自适应窗口",
                     "cap_2160p" to "最高 4K",
@@ -631,19 +700,22 @@ private fun DisplaySettingsSubPage(
                     onUpdateStreamDefaults(prefs.resolutionMode, nextMode, prefs.bitrateKbps)
                 },
             )
-            val currentMbps = (prefs.bitrateKbps / 1000) * 1000
-            PfOptionPills(
-                items = listOf(
+            if (prefs.bitrateMode == "fixed") {
+                val presetOptions = listOf(
                     4000 to "4 Mbps",
                     8000 to "8 Mbps",
                     15000 to "15 Mbps",
                     20000 to "20 Mbps",
                     35000 to "35 Mbps",
                     50000 to "50 Mbps",
-                ),
-                selected = currentMbps,
-                onSelect = { kbps -> onUpdateStreamDefaults(prefs.resolutionMode, prefs.bitrateMode, kbps) },
-            )
+                )
+                val currentMbps = presetOptions.minByOrNull { kotlin.math.abs(it.first - prefs.bitrateKbps) }?.first ?: 20000
+                PfSelect(
+                    items = presetOptions,
+                    selected = currentMbps,
+                    onSelect = { kbps -> onUpdateStreamDefaults(prefs.resolutionMode, "fixed", kbps) },
+                )
+            }
         }
     }
 }
@@ -1110,7 +1182,7 @@ private fun AboutSettingsSubPage(
                 fontSize = g.type.label,
                 modifier = Modifier.padding(top = 14.dp, bottom = 8.dp),
             )
-            PfOptionPills(
+            PfSelect(
                 items = AppUpdateLogic.SOURCE_PRESETS.map { it.id to it.label },
                 selected = prefs.updateSourceId,
                 enabled = !updateState.checking && !updateState.downloading,

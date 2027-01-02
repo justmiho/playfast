@@ -58,6 +58,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -90,6 +92,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -101,8 +105,12 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import com.playfast.android.ui.theme.LocalPlayfastGlass
+import com.playfast.android.ui.theme.PfMobileTabBarTokens
 import com.playfast.android.ui.theme.ThemeMode
 import com.playfast.android.ui.theme.tabular
 
@@ -202,7 +210,11 @@ fun Modifier.pfGlass(
 ): Modifier = composed {
     val g = LocalPlayfastGlass.current
     val fillBrush = when {
-        menuSurface -> Brush.linearGradient(listOf(g.menuBg, g.menuBg))
+        menuSurface -> Brush.linearGradient(
+            colors = listOf(lerp(g.menuBg, g.menuA, 0.14f), lerp(g.menuBg, g.menuB, 0.05f)),
+            start = Offset.Zero,
+            end = Offset(300f, 520f),
+        )
         strong -> Brush.linearGradient(
             colors = listOf(g.gs1, g.gs2),
             start = Offset.Zero,
@@ -236,7 +248,7 @@ fun Modifier.pfGlass(
             val shadowBlurPx = if (strong) 22.dp.toPx() else 16.dp.toPx()
             val shadowOffsetY = if (strong) 10.dp.toPx() else 7.dp.toPx()
             val shadowAlpha = if (g.isDark) (if (strong) 0.46f else 0.34f) else (if (strong) 0.18f else 0.12f)
-            val shadowColor = (if (g.isDark) Color.Black else Color(0xFF283C6E)).copy(alpha = shadowAlpha).toArgb()
+            val shadowColor = g.shadowTint.copy(alpha = shadowAlpha).toArgb()
 
             runCatching {
                 val androidPath = outerPath.asAndroidPath()
@@ -268,21 +280,20 @@ fun Modifier.pfGlass(
         .clip(shape)
         .background(fillBrush)
         .drawBehind {
-            // Top-left subtle radial specular sheen (.glass::after)
-            val r = maxOf(size.width, size.height) * 0.85f
-            if (r > 1f) {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = if (g.isDark) 0.08f else 0.24f),
-                            Color.Transparent,
+            // Top-left radial specular sheen (.glass::after — 方案 1 深色模式 sheen alpha = 0，零乳白雾面)
+            if (!menuSurface && g.sheen.alpha > 0.001f) {
+                val r = maxOf(size.width, size.height) * 0.85f
+                if (r > 1f) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(g.sheen, Color.Transparent),
+                            center = Offset(size.width * 0.18f, 0f),
+                            radius = r,
                         ),
-                        center = Offset(size.width * 0.18f, 0f),
                         radius = r,
-                    ),
-                    radius = r,
-                    center = Offset(size.width * 0.18f, 0f),
-                )
+                        center = Offset(size.width * 0.18f, 0f),
+                    )
+                }
             }
         }
         .border(width = 1.dp, brush = rimBrush, shape = shape)
@@ -1016,6 +1027,141 @@ fun <T> PfOptionPills(
 }
 
 /**
+ * 液态玻璃下拉选择框（1:1 复刻原型 `.sel-wrap` / `.sel-btn` / `.sel-pop` / `.sel-opt`）：
+ * - docs/design-system.md §3.1：所有 >= 4 项或动态长度列表一律采用单行 `PfSelect` 下拉框。
+ */
+@Composable
+fun <T> PfSelect(
+    items: List<Pair<T, String>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    placeholder: String = "请选择",
+    height: Dp = 42.dp,
+) {
+    val g = LocalPlayfastGlass.current
+    val density = LocalDensity.current
+    var expanded by remember { mutableStateOf(false) }
+    var triggerWidthPx by remember { mutableIntStateOf(0) }
+    var triggerHeightPx by remember { mutableIntStateOf(0) }
+
+    val selectedLabel = items.firstOrNull { it.first == selected }?.second
+        ?: items.firstOrNull()?.second
+        ?: placeholder
+    val hasSelection = items.any { it.first == selected } || items.isNotEmpty()
+    val btnShape = RoundedCornerShape(g.radii.task)
+    val chevronDeg by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        label = "pfSelectChevron",
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .onSizeChanged { sz ->
+                triggerWidthPx = sz.width
+                triggerHeightPx = sz.height
+            },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(height)
+                .pfInset(shape = btnShape, focused = expanded, disabled = !enabled)
+                .clickable(enabled = enabled && items.isNotEmpty()) {
+                    expanded = !expanded
+                }
+                .padding(start = 14.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = selectedLabel,
+                color = if (hasSelection) g.ink else g.faint,
+                fontSize = g.type.panelTitle,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            PfIcon(
+                name = PfIconName.CHEV_DOWN,
+                tint = if (expanded) g.accent else g.muted,
+                size = 15.dp,
+                modifier = Modifier.graphicsLayer { rotationZ = chevronDeg },
+            )
+        }
+
+        if (expanded && items.isNotEmpty()) {
+            val gapPx = with(density) { 6.dp.roundToPx() }
+            val popWidthDp = with(density) { triggerWidthPx.toDp() }.coerceAtLeast(180.dp)
+            val popShape = RoundedCornerShape(g.radii.banner)
+            val optShape = RoundedCornerShape(g.radii.badgeSm)
+            Popup(
+                alignment = Alignment.TopStart,
+                offset = IntOffset(0, triggerHeightPx + gapPx),
+                onDismissRequest = { expanded = false },
+                properties = PopupProperties(focusable = true),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(popWidthDp)
+                        .heightIn(max = 268.dp)
+                        .pfGlass(shape = popShape, strong = true, menuSurface = true)
+                        .verticalScroll(rememberScrollState())
+                        .padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    items.forEach { (value, label) ->
+                        val isSelected = value == selected
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 35.dp)
+                                .clip(optShape)
+                                .background(
+                                    if (isSelected) g.accent.copy(alpha = 0.13f) else Color.Transparent,
+                                )
+                                .clickable {
+                                    expanded = false
+                                    onSelect(value)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier.size(15.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (isSelected) {
+                                    PfIcon(
+                                        name = PfIconName.CHECK,
+                                        tint = g.accent,
+                                        size = 14.dp,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = label,
+                                color = if (isSelected) g.accent else g.ink,
+                                fontSize = g.type.body,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * 可移除模型标签（`.tag` — 高 28.dp，等宽字体 + 18.dp 圆形关闭钮）。
  */
 @Composable
@@ -1507,7 +1653,7 @@ fun PfDeviceGlyph(
 }
 
 /**
- * 移动端底部三 Tab 悬浮液态胶囊栏（`.glass.tabbar` — 设备 / 连接 / 设置）。
+ * 移动端底部三 Tab 悬浮纯图标液态胶囊栏（`.glass.tabbar` — 设备 / 连接 / 设置，docs/design-system.md §4 纯图标居中放大 23dp）。
  */
 @Composable
 fun PfBottomTabBar(
@@ -1528,8 +1674,10 @@ fun PfBottomTabBar(
         animationSpec = spring(dampingRatio = 0.74f, stiffness = Spring.StiffnessMediumLow),
         label = "tabThumb",
     )
-    val barWidth = 270.dp
-    val pad = 6.dp
+    val barWidth = PfMobileTabBarTokens.Width
+    val barHeight = PfMobileTabBarTokens.Height
+    val pad = PfMobileTabBarTokens.Padding
+    val thumbHeight = barHeight - pad * 2
     val itemWidth = (barWidth - pad * 2) / 3
 
     Box(
@@ -1537,13 +1685,14 @@ fun PfBottomTabBar(
             .navigationBarsPadding()
             .padding(bottom = 14.dp)
             .width(barWidth)
+            .height(barHeight)
             .pfGlass(shape = outerShape, strong = false)
             .padding(pad),
     ) {
         Box(
             modifier = Modifier
                 .width(itemWidth)
-                .height(50.dp)
+                .height(thumbHeight)
                 .offset(x = itemWidth * animTab)
                 .pfGlass(shape = outerShape, strong = true),
         )
@@ -1551,25 +1700,19 @@ fun PfBottomTabBar(
             tabs.forEachIndexed { idx, (icon, label) ->
                 val selected = idx == safeTab
                 val color = if (selected) g.accent else g.muted
-                Column(
+                Box(
                     modifier = Modifier
                         .width(itemWidth)
-                        .height(50.dp)
+                        .height(thumbHeight)
                         .clip(outerShape)
+                        .semantics { contentDescription = label }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) { onSelectTab(idx) },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    PfIcon(name = icon, tint = color, size = 19.dp)
-                    Text(
-                        text = label,
-                        color = color,
-                        fontSize = g.type.micro,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    PfIcon(name = icon, tint = color, size = PfMobileTabBarTokens.IconSize)
                 }
             }
         }
@@ -1805,10 +1948,10 @@ fun PfThemePreviewPicker(
 ) {
     val g = LocalPlayfastGlass.current
     val lightBrush = Brush.linearGradient(
-        listOf(Color(0xFFF4F1FF), Color(0xFFFFE1EC), Color(0xFFFFE6D2)),
+        listOf(g.themeThumbLightA, g.themeThumbLightB, g.themeThumbLightC),
     )
     val darkBrush = Brush.linearGradient(
-        listOf(Color(0xFF0A0F1E), Color(0xFF0F2240), Color(0xFF0B2A30)),
+        listOf(g.themeThumbDarkA, g.themeThumbDarkB, g.themeThumbDarkC),
     )
 
     Row(

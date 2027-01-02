@@ -189,41 +189,41 @@ ctest --preset dev
 
 ### 打包发布
 
-全平台统一打包与发布总控脚本为 `packaging/release.ps1`（产物统一收敛到 `build\dist\<版本>\` 并合并写入**同一份** `schema: 1` 的 `manifest.json`，也可分别单独调用子脚本 `packaging/windows/release_windows.ps1` 与 `packaging/android/release_android.ps1`）：
+全平台统一打包与发布总控脚本为 `scripts/packaging/release.ps1`（产物统一收敛到 `out\dist\<版本>\` 并合并写入**同一份** `schema: 1` 的 `manifest.json`，也可分别单独调用子脚本 `scripts/packaging/windows/release_windows.ps1`、`scripts/packaging/android/release_android.ps1` 与 `scripts/packaging/server/release_server.ps1`）：
 
 ```powershell
-# 一键打包 Windows（portable + setup + ai-core + voice-pack）+ Android 正式签名 APK 到 build\dist\0.1.0\
-.\packaging\release.ps1 -Version 0.1.0 -WindowsBuildDir build\verify-ai
+# 一键打包 Windows（portable + setup + ai-core + voice-pack）+ Android 正式签名 APK + Linux Server 到 out\dist\0.1.0\
+.\scripts\packaging\release.ps1 -Version 0.1.0 -WindowsBuildDir out\build\win-release
 
 # 追加 -Publish 一次性发布全平台正式产物与统一 manifest.json 到 GitHub Releases
 # （强校验 Android APK 为正式签名并排除 *-debug.apk；若 OutDir 内含 Linux server .tar.gz 也会自动纳入清单）
-.\packaging\release.ps1 -Version 0.1.0 -Publish
+.\scripts\packaging\release.ps1 -Version 0.1.0 -Publish
 ```
 
-#### Android 正式签名与红线门禁（`packaging/android/release_android.ps1`）
+#### Android 正式签名与红线门禁（`scripts/packaging/android/release_android.ps1`）
 
 - **私有签名库**：Android 正式签名 Keystore（`RSA 4096-bit` PKCS12，`alias=playfast`）保存在独立私有仓库 `<your-account>/playfast-signing`，本地克隆至仓库根 `.signing/`（已加入主库 `.gitignore`，严禁入主库）。新机器克隆私有签名库到 `.signing` 后，Gradle 自动加载 `../.signing/keystore.properties`；CI 亦支持 `PF_ANDROID_KEYSTORE_PATH / PASSWORD / KEY_ALIAS / KEY_PASSWORD` 环境变量。
 - **版本号自动同步**：`-Version` 与可选 `-VersionCode` 会透传至 Gradle（`versionName` / `versionCode`）及 C++ `PF_VERSION_STRING`。
 - **双门禁审计**：每次打包强制运行 NDK `llvm-readelf --dynamic`（确认 `libplayfast_jni.so` 仅依赖 Android NDK 系统库，零 FFmpeg / SDL3 / Qt 依赖）以及 `apksigner verify --verbose --print-certs`；`-RequireReleaseSigning` 或 `-Publish` 模式下若仍为 Debug 签名将直接拦截。
 - **单文件清单与端内更新**：Android 正式产物在统一 `manifest.json` 中登记为 `packages["android-arm64"]`（`kind: "client-android"`、`signed_release: true`），供客户端「设置 → 关于」选源（GitHub / `ghfast` / `gh-proxy` / 自定义源）手动检查更新、SHA-256 校验下载并调起系统安装器。
 
-#### Windows 双形态主包 + 独立 AI/语音数据包（`packaging/windows/release_windows.ps1`）
+#### Windows 双形态主包 + 独立 AI/语音数据包（`scripts/packaging/windows/release_windows.ps1`）
 
 一条命令支持两个核心能力：
-1. **打包到本地 `build\dist\<版本>\`**：从编译产物自动执行 `windeployqt`（保留 `--no-system-dxc-compiler` / `--no-system-d3d-compiler` / `--no-compiler-runtime` 裁剪）与 app-local VC143 CRT 组装，一次产出：
+1. **打包到本地 `out\dist\<版本>\`**：从编译产物自动执行 `windeployqt`（保留 `--no-system-dxc-compiler` / `--no-system-d3d-compiler` / `--no-compiler-runtime` 裁剪）与 app-local VC143 CRT 组装，一次产出：
    - **携带版主包**：`playfast-win64-<版本>-portable.zip`（纯净主体 + 32 KB `bridge\host_bridge.py`，无 `.playfast_manifest`，首次运行弹出权限引导并持久化记忆）
-   - **安装版主包**：`playfast-win64-<版本>-setup.exe`（基于原生 Win32/Direct2D 安装器 `installer/` 的 `playfast-setup` 目标，安装默认注册并启动 `PlayfastService`、写入 `.playfast_manifest` 并预建可写的 `%ProgramData%\playfast\packages`）
+   - **安装版主包**：`playfast-win64-<版本>-setup.exe`（基于原生 Win32/Direct2D 安装器 `desktop/installer/` 的 `playfast-setup` 目标，安装默认注册并启动 `PlayfastService`、写入 `.playfast_manifest` 并预建可写的 `%ProgramData%\playfast\packages`）
    - **AI Core 数据包**：`playfast-ai-core-win64-<版本>.zip`（纯数据包：嵌入式 Python + 核心视觉/执行依赖 + `upstream/src`，剥离离线语音引擎）
    - **离线语音数据包**：`playfast-voice-pack-win64-<版本>.zip`（纯数据包：`sherpa_onnx` 引擎 + 预置离线语音模型）
    - **`manifest.json`**：记录各包文件名、字节大小与 SHA-256，供客户端「设置 → AI 助手」选源（GitHub 官方 / 国内镜像 / 自定义源）按需下载与校验。
 2. **发布到 GitHub Releases**：追加 `-Publish` 自动调用 `gh release create/upload` 将全套产物与 `manifest.json` 发布到 `justmiho/playfast`。
 
 ```powershell
-# 仅打包到本地 build\dist\0.1.0\
-.\packaging\windows\release_windows.ps1 -Version 0.1.0 -BuildDir build\dev-release
+# 仅打包到本地 out\dist\0.1.0\
+.\scripts\packaging\windows\release_windows.ps1 -Version 0.1.0 -BuildDir out\build\win-release
 
 # 打包并发布到 GitHub Releases（支持 -Draft / -Prerelease）
-.\packaging\windows\release_windows.ps1 -Version 0.1.0 -BuildDir build\dev-release -Publish
+.\scripts\packaging\windows\release_windows.ps1 -Version 0.1.0 -BuildDir out\build\win-release -Publish
 ```
 
 要点：
@@ -748,7 +748,7 @@ M2 传输层至此全部收官并通过双机局域网实测。
 
 ## 5. 杂项待办
 
-- [ ] `git init`。工程现在还不是 git 仓库；`.gitignore` 已经写好。`vcpkg-overlay/` 和 `vcpkg-configuration.json` 要入库。
+- [x] `git init`。工程已是 git 仓库；`.gitignore`、`cmake/vcpkg-overlay/` 和 `vcpkg-configuration.json` 已入库。
 - [ ] 加 `windeployqt` 步骤，让 `playfast.exe` 能直接双击运行。
 - [ ] 发布时的 DLL：`avcodec-61.dll`、`avutil-59.dll`、`libvpl.dll`（调试版叫 `libvpld.dll`）、`SDL3.dll`、`opus.dll`、`ngtcp2.dll`、`ngtcp2_crypto_ossl.dll`、`libssl-3-x64.dll`、`libcrypto-3-x64.dll` 与 Qt 6 DLL 要和可执行文件放在一起。FFmpeg 与 Qt 是 LGPL，发布时要附许可证文本并说明用的是哪个版本、怎么换；Opus 为 BSD-3-Clause。
 - [ ] design.md §8 的未决和待核实清单。

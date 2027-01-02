@@ -314,8 +314,8 @@ int main()
         tr.finish_push_to_talk(2500, false);
         CHECK(tr.state().awaiting_voice_deadline_ms == 2500 + expected_asr_timeout);
 
-        const std::string home_qml = read_utf8_file(repo_root / "app" / "HomePage.qml");
-        const std::string theme_qml = read_utf8_file(repo_root / "app" / "Theme.qml");
+        const std::string home_qml = read_utf8_file(repo_root / "desktop" / "app" / "HomePage.qml");
+        const std::string theme_qml = read_utf8_file(repo_root / "desktop" / "app" / "Theme.qml");
         CHECK(!home_qml.empty());
         CHECK(!theme_qml.empty());
         const std::string theme_qml_lower = to_lower_str(theme_qml);
@@ -341,7 +341,7 @@ int main()
             CHECK(!term.empty() && home_qml.find(term) != std::string::npos);
         }
 
-        const std::string settings_qml = read_utf8_file(repo_root / "app" / "SettingsPage.qml");
+        const std::string settings_qml = read_utf8_file(repo_root / "desktop" / "app" / "SettingsPage.qml");
         CHECK(!settings_qml.empty());
         const auto *tabs = contract->find("settings_tabs");
         CHECK(tabs != nullptr && tabs->is_array());
@@ -351,7 +351,7 @@ int main()
             CHECK(!id.empty() && settings_qml.find(needle) != std::string::npos);
         }
 
-        const std::string toolbar_qml = read_utf8_file(repo_root / "app" / "RemoteToolbar.qml");
+        const std::string toolbar_qml = read_utf8_file(repo_root / "desktop" / "app" / "RemoteToolbar.qml");
         CHECK(!toolbar_qml.empty());
         const std::string good_prop =
             "latencyGoodBelowMs: " + std::to_string(thresholds->get_int("latency_good_below_ms"));
@@ -363,8 +363,8 @@ int main()
 
         CHECK(thresholds->get_int("server_default_port") == 36881);
         CHECK(thresholds->get_int("server_default_https_port") == 443);
-        const std::string auth_dlg_qml = read_utf8_file(repo_root / "app" / "ServerAuthDialog.qml");
-        const std::string main_qml = read_utf8_file(repo_root / "app" / "Main.qml");
+        const std::string auth_dlg_qml = read_utf8_file(repo_root / "desktop" / "app" / "ServerAuthDialog.qml");
+        const std::string main_qml = read_utf8_file(repo_root / "desktop" / "app" / "Main.qml");
         CHECK(!auth_dlg_qml.empty() && !main_qml.empty());
         const auto *auth_terms = contract->find("server_auth_terms");
         CHECK(auth_terms != nullptr && auth_terms->is_array());
@@ -428,7 +428,7 @@ int main()
         CHECK(sanitize_model_display_text("正在点击<｜DSML|invoke name=\"click\">按钮") == "正在点击按钮");
         CHECK(sanitize_model_display_text("正在点击按钮<｜｜DSML｜｜ invoke name=\"click") == "正在点击按钮");
 
-        const std::string agent_settings_qml = read_utf8_file(repo_root / "app" / "AgentSettingsPanel.qml");
+        const std::string agent_settings_qml = read_utf8_file(repo_root / "desktop" / "app" / "AgentSettingsPanel.qml");
         CHECK(!agent_settings_qml.empty());
         CHECK(agent_settings_qml.find("打开记忆文件") != std::string::npos);
         CHECK(toolbar_qml.find("隐私屏") != std::string::npos);
@@ -443,7 +443,26 @@ int main()
         }
         CHECK(theme_qml_lower.find("#ff05070c") != std::string::npos);
         CHECK(theme_qml_lower.find("#ffeef1f8") != std::string::npos);
+        CHECK(theme_qml.find("captionUserInk:") != std::string::npos);
+        CHECK(theme_qml.find("captionAiInk:") != std::string::npos);
+        CHECK(theme_qml.find("overlayBrightness: dark ? 0.68") != std::string::npos);
+        CHECK(theme_qml.find("overlaySaturate: dark ? 1.85") != std::string::npos);
+        CHECK(theme_qml.find("accentInk:") != std::string::npos);
+        CHECK(theme_qml.find("property color onAccent") == std::string::npos);
+        CHECK(theme_qml.find("property color onSecondary") == std::string::npos);
         CHECK(settings_qml.find("Theme") != std::string::npos);
+        CHECK(settings_qml.find("有未保存的修改") != std::string::npos);
+
+        const std::string pf_glass_qml = read_utf8_file(repo_root / "desktop" / "app" / "PfGlass.qml");
+        CHECK(!pf_glass_qml.empty());
+        CHECK(pf_glass_qml.find("maskThresholdMin: 0.5") != std::string::npos);
+        CHECK(pf_glass_qml.find("maskSpreadAtMin: 1.0") != std::string::npos);
+
+        const std::string proto_html =
+            read_utf8_file(repo_root / "docs" / "design" / "playfast_c_full_prototype.html");
+        CHECK(!proto_html.empty());
+        CHECK(proto_html.find("GLASS_MODES") == std::string::npos);
+        CHECK(proto_html.find("data-glass") == std::string::npos);
     }
 #endif
 
@@ -451,6 +470,8 @@ int main()
     {
         CHECK(normalize_resolution_mode("") == "native");
         CHECK(normalize_resolution_mode("NATIVE") == "native");
+        CHECK(normalize_resolution_mode("match_device") == "match_device");
+        CHECK(normalize_resolution_mode("MATCH_DEVICE") == "match_device");
         CHECK(normalize_resolution_mode("window") == "adaptive");
         CHECK(normalize_resolution_mode("4k") == "cap_2160p");
         CHECK(normalize_resolution_mode("2K") == "cap_1440p");
@@ -468,6 +489,8 @@ int main()
 
         const auto v_native = compute_effective_view_size("native", 1280, 720, 2560, 1440);
         CHECK(v_native.width == 0 && v_native.height == 0);
+        const auto v_match = compute_effective_view_size("match_device", 1280, 720, 2560, 1440);
+        CHECK(v_match.width == 0 && v_match.height == 0);
         const auto v_adapt = compute_effective_view_size("adaptive", 1280, 720, 2560, 1440);
         CHECK(v_adapt.width == 1280 && v_adapt.height == 720);
         const auto v_1080 = compute_effective_view_size("cap_1080p", 1280, 720, 2560, 1440);

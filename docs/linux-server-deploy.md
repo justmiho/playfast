@@ -37,10 +37,10 @@ curl -fsSL https://github.com/justmiho/playfast/releases/latest/download/install
 
 ### Docker Compose 部署（可选）
 
-使用仓库 `packaging/server/docker-compose.yml` 启动：
+使用仓库 `scripts/packaging/server/docker-compose.yml` 启动：
 
 ```bash
-cd packaging/server
+cd scripts/packaging/server
 docker compose up -d
 ```
 

@@ -29,12 +29,14 @@
 
 ## 2. 目录结构与模块职责边界
 
-桌面端现有的顶层模块（`launcher/`、`app/`、`host/`、`session/`、`service/`、`server/`、`installer/`、`tools/`）保持原位不动；通过将 `core/` 公共状态机上浮、平台实现下沉，并在顶层并列新增 `android/` 工程实现多端协同：
+桌面端各子模块统一归拢于 `desktop/`（`launcher/`、`app/`、`host/`、`session/`、`service/`、`installer/`），与 `core/`、`agent/`、`server/`、`android/`、`scripts/` 并列；所有构建缓存、编译中间目录（含 Android Gradle / `.cxx`）与发版产物集中输出至 `.gitignore` 排除的 `out/{cache,build,dist}`：
 
 ```text
 playfast/
 ├── CMakeLists.txt                # 桌面/服务端根构建（抽离 builtin_server 生成逻辑供桌面与 Android 共用）
-├── launcher/ app/ host/ session/ service/ server/ installer/ tools/ ...  # 桌面与服务端模块保持原位
+├── desktop/                      # Windows 桌面端模块归拢（app/ launcher/ host/ session/ service/ installer/）
+├── server/                       # 跨平台信令/中继/账号网关（playfast-server）
+├── agent/                        # MiniSkydive C++ 宿主与 Python 桥接/插件（agent/miniskydive/）
 │
 ├── core/
 │   ├── CMakeLists.txt            # 按 WIN32 / ANDROID 分支挂载平台后端；Android 控制端不拉入 host_core 与 FFmpeg
@@ -86,10 +88,16 @@ playfast/
 │                   ├── session/          # 会话页（SurfaceView 视频画布、远端彩色光标层、触控手势引擎、悬浮办公快捷键栏）
 │                   └── agent/            # AI 语音悬浮胶囊、实时字幕回复卡片、AI 虚拟光标与点击波纹层
 │
-└── packaging/
-    ├── release.ps1                       # 全平台统一打包发布总控入口（合并输出 build/dist/<Version>/manifest.json）
-    ├── windows/release_windows.ps1       # Windows 双形态主包与 AI/语音数据包构建脚本
-    └── android/release_android.ps1       # Android 依赖构建、双门禁审计（ELF + apksigner）与签名 APK 打包脚本
+├── scripts/
+│   ├── check-all.ps1 / check-win.ps1     # 双端联合编译与单测门禁脚本
+│   ├── gen_ui_theme.py                   # UI 设计令牌跨端代码生成器
+│   └── packaging/
+│       ├── release.ps1                   # 全平台统一打包发布总控入口（合并输出 out/dist/<Version>/manifest.json）
+│       ├── windows/release_windows.ps1   # Windows 双形态主包与 AI/语音数据包构建脚本
+│       ├── android/release_android.ps1   # Android 依赖构建、双门禁审计（ELF + apksigner）与签名 APK 打包脚本
+│       └── server/release_server.ps1     # Linux Server 双架构静态二进制构建打包脚本
+│
+└── out/                          # 全仓唯一构建输出目录（.gitignore 排除：cache/ build/ dist/）
 ```
 
 ### 跨层职责速查表
@@ -97,7 +105,7 @@ playfast/
 | 功能点 | 必须放置的位置 | 禁止事项 |
 |---|---|---|
 | QUIC / SPAKE2 / 打洞 / 4B 中继 / FEC / RFI / Opus 解码缓冲 | `core/src/` + `core/src/net/` | 禁止在 `android/` 里另写一套网络或协议逻辑 |
-| AI 协议状态机与配置清洗、设备历史与路由决策、控制码/指纹/`server_key` 校验、更新清单解析与 SHA-256 | `core/src/client/`（`playfast::client_common`） | 禁止在 `app/`（Qt）或 `android/`（Kotlin）另写或分叉同类逻辑 |
+| AI 协议状态机与配置清洗、设备历史与路由决策、控制码/指纹/`server_key` 校验、更新清单解析与 SHA-256 | `core/src/client/`（`playfast::client_common`） | 禁止在 `desktop/app/`（Qt）或 `android/`（Kotlin）另写或分叉同类逻辑 |
 | `AMediaCodec` 硬解配置、NAL/OBU 喂帧、`ANativeWindow` 释放送显 | `core/src/android/` | 禁止在此层使用 `JNIEnv*` 或回调 Kotlin 方法 |
 | `Surface` 转 `ANativeWindow*`、`AAudio` 播放与麦克风设备流、JNI 导出 | `android/app/src/main/cpp/` | 禁止在 `AAudio` 实时音频线程做 JNI 反射、阻塞锁或堆分配；任意 UTF-8 文本/JSON 跨 JNI 必须走 `jbyteArray`（禁用 `NewStringUTF` 防 4 字节 Emoji CheckJNI 崩溃） |
 | 触控状态机、软键盘/中文粘贴、Keystore 加密存储、UI 与前后台生命周期 | `android/app/src/main/kotlin/` | 禁止明文落盘配对码或 `server.key` |
@@ -157,9 +165,9 @@ playfast/
    - 严禁将历史设备的 8 位配对码（`access_code`）、账号会话凭据（`session_token` / `signal_token`）或本地派生的零知识密钥（`account_e2ee_key_hex`）明文存入磁盘或打印进 Logcat；全部使用 **Android Keystore（AES-256-GCM）** 加密保存。
    - **裸 IP 防中间人（SSH 式 TOFU + 指纹变更硬阻断）**：`core/src/net/server_https_client` 在发送任何 HTTP 凭据字节前提取 TLS 1.3 证书 64 位 SPKI SHA-256 指纹；首次裸 IP 连接自动钉扎（或按接入串 `#fp=` 首包校验），后续指纹一旦变化立即硬阻断并展示安全告警横幅，需用户显式点击「确认是管理员更换证书，信任并继续」方可更新钉扎。
    - **同服同号免密直控 vs 同服异号配对隔离**：登录账号后后台协程通过 `GET /api/v1/devices/mine` 长轮询实时发现同账号新绑定及冷启动上线主机，并在本地用 `account_e2ee_key` 解封出 32 位专属 `owner_secret`（`pfo_...`），在「我的设备」展示在线状态圆点并支持一键免配对端到端加密直控；同服异号仍须提供 9 位控制码 + 8 位配对码完成 SPAKE2 校验。编译期仅保留可选默认服务器地址 `-DPF_DEFAULT_SERVER_ADDRESS`。
-   - **正式签名与更新安全门禁**：正式 Release Keystore 保存于独立私有仓库（本地 `.signing/`，主仓库 `.gitignore` 严格排除）；`packaging/android/release_android.ps1` 通过 `apksigner` 强校验并在 `-Publish` / `-RequireReleaseSigning` 下拦截 Debug 签名。端内更新仅从统一 `manifest.json` 的 `packages["android-arm64"]` 读取元数据，流式下载强制校验 64 位 SHA-256，校验失败或取消立即删除 `.part` 临时文件，再通过 `FileProvider` 调起系统安装器。
+   - **正式签名与更新安全门禁**：正式 Release Keystore 保存于独立私有仓库（本地 `.signing/`，主仓库 `.gitignore` 严格排除）；`scripts/packaging/android/release_android.ps1` 通过 `apksigner` 强校验并在 `-Publish` / `-RequireReleaseSigning` 下拦截 Debug 签名。端内更新仅从统一 `manifest.json` 的 `packages["android-arm64"]` 读取元数据，流式下载强制校验 64 位 SHA-256，校验失败或取消立即删除 `.part` 临时文件，再通过 `FileProvider` 调起系统安装器。
 2. **双端联合回归要求**：
-   - 凡涉及 `core/` 公共层（`core.h`、`decoder.h`、`stream_client.cpp`、`core/src/net/*`、`core/CMakeLists.txt`）、`core/src/client/` 共享控制端逻辑或跨端 UI/设置的改动，提交前**必须运行 `.\build\check-all.ps1`**（串联 Windows `build\check-win.ps1 -Variant ai` 含 `client_common_test` / `home_page_test` 与 Android `:app:testDebugUnitTest` 含宿主机 JNI + `UiParityContractTest` 双向契约校验）；涉及视频/音频/JNI 改动时，还需额外验证 Android NDK `arm64-v8a` 构建与真机/模拟器连通测试。
+   - 凡涉及 `core/` 公共层（`core.h`、`decoder.h`、`stream_client.cpp`、`core/src/net/*`、`core/CMakeLists.txt`）、`core/src/client/` 共享控制端逻辑或跨端 UI/设置的改动，提交前**必须运行 `.\scripts\check-all.ps1`**（串联 Windows `scripts\check-win.ps1` 含 `client_common_test` / `home_page_test` 与 Android `:app:testDebugUnitTest` 含宿主机 JNI + `UiParityContractTest` 双向契约校验）；涉及视频/音频/JNI 改动时，还需额外验证 Android NDK `arm64-v8a` 构建与真机/模拟器连通测试。
 
 ---
 

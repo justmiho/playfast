@@ -568,7 +568,8 @@ struct StreamViewTarget {
 };
 
 // 规范化推流分辨率模式：
-//   "native"（默认：原生物理分辨率，不降采样）、"adaptive"（自适应客户端窗口）、
+//   "match_device"（匹配本设备屏幕分辨率）、"native"（默认：原生物理分辨率，不降采样）、
+//   "adaptive"（自适应客户端窗口）、
 //   "cap_2160p" / "cap_1440p" / "cap_1080p" / "cap_720p"（最高编码分辨率上限）。
 std::string normalize_resolution_mode(std::string_view raw);
 

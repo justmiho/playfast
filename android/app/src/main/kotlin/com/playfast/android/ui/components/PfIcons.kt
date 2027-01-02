@@ -431,7 +431,7 @@ fun PfBrandMark(
             .clip(shape)
             .background(
                 Brush.linearGradient(
-                    colors = listOf(Color(0xFF6CBCFF), g.accent, g.accent2),
+                    colors = listOf(g.brandSparkTop, g.accent, g.accent2),
                     start = Offset.Zero,
                     end = Offset.Infinite,
                 ),

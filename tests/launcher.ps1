@@ -1,6 +1,6 @@
-# Windows launcher regression: pwsh -File tests/launcher.ps1 [-BuildDir build\dev-release]
+# Windows launcher regression: pwsh -File tests/launcher.ps1 [-BuildDir out\build\win-release]
 param(
-    [string]$BuildDir = (Join-Path $PSScriptRoot '..\build\dev'),
+    [string]$BuildDir = (Join-Path $PSScriptRoot '..\out\build\win-release'),
     [switch]$Isolated
 )
 $ErrorActionPreference = 'Stop'
