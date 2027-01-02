@@ -32,7 +32,7 @@ struct HttpServerLiveStats {
 struct HttpAdminServerConfig {
     std::string bind_ip = "127.0.0.1";
     uint16_t port = 36882; // 0 = 系统自动分配空闲 TCP 端口
-    std::string server_version = "0.1.0";
+    std::string server_version = "0.1.1";
 };
 
 class HttpAdminServer {

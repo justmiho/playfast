@@ -193,7 +193,7 @@ object AppUpdateClient {
     fun fetchManifestText(
         manifestUrl: String,
         cancelFlag: AtomicBoolean,
-        currentVersion: String = "0.1.0",
+        currentVersion: String = "0.1.1",
     ): String {
         val conn = openConnectionWithRedirects(manifestUrl, "Playfast-Android/$currentVersion")
         try {
@@ -229,7 +229,7 @@ object AppUpdateClient {
         expectedSha256: String,
         declaredSize: Long,
         cancelFlag: AtomicBoolean,
-        currentVersion: String = "0.1.0",
+        currentVersion: String = "0.1.1",
         onProgress: (Float) -> Unit,
     ): File {
         val safeName = AppUpdateLogic.sanitizeApkFileName(fileName)

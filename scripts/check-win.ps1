@@ -59,7 +59,7 @@ try {
 
     $targets = @()
     if ($Quick) {
-        $targets = @('--target', 'quic_control_test', 'agent_session_test', 'agent_frame_test')
+        $targets = @('--target', 'quic_control_test', 'agent_tunnel_test', 'client_common_test')
     }
     $compileLog = Join-Path $buildDir 'compile.log'
     cmake --build $buildDir -j 4 @targets *> $compileLog
@@ -74,9 +74,9 @@ try {
         $env:TEMP = (New-Item -ItemType Directory -Force (Join-Path $buildDir 'temp')).FullName
         $env:TMP = $env:TEMP
         $run = if ($Quick) {
-            '^(quic_control_test|agent_session_test|agent_frame_test)$'
+            '^(quic_control_test|agent_tunnel_test|client_common_test)$'
         } else {
-            '^(core_smoke|client_common_test|qml_metaobject_test|device_history_test|agent_settings_test|auto_update_test|media_packet_test|quic_control_test|media_crypto_test|wan_protocol_test|server_auth_admin_test|agent_session_test|agent_frame_test|home_page_test)$'
+            '^(agent_tunnel_test|core_smoke|client_common_test|qml_metaobject_test|device_history_test|agent_settings_test|auto_update_test|installer_test|uninstaller_test|media_packet_test|quic_control_test|media_crypto_test|input_channel_test|cursor_and_arbiter_test|wan_protocol_test|server_auth_admin_test|home_page_test)$'
         }
         ctest --test-dir $buildDir -R $run --output-on-failure --no-tests=error
         exit $LASTEXITCODE

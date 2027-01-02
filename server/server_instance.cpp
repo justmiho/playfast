@@ -6,7 +6,7 @@
 #include <cstring>
 
 #ifndef PF_VERSION_STRING
-#  define PF_VERSION_STRING "0.1.0"
+#  define PF_VERSION_STRING "0.1.1"
 #endif
 
 namespace pf::srv {

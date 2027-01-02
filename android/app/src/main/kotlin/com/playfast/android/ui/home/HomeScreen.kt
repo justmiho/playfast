@@ -132,7 +132,7 @@ data class HomeUiState(
     val agentFetchedModels: List<String> = emptyList(),
     val settingsOpen: Boolean = false,
     val settingsTab: String = "display",
-    val appVersion: String = "0.1.0",
+    val appVersion: String = "0.1.1",
     val appUpdate: AppUpdateUiState = AppUpdateUiState(),
 ) {
     val filteredAccountDevices: List<SavedDevice>

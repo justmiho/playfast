@@ -266,7 +266,7 @@ FocusScope {
             Item { Layout.fillHeight: true }
 
             Text {
-                text: "Playfast v" + (root.backend && root.backend.coreVersion ? String(root.backend.coreVersion) : "0.1.0")
+                text: "Playfast v" + (root.backend && root.backend.coreVersion ? String(root.backend.coreVersion) : "0.1.1")
                     + " · " + ((root.backend && root.backend.installedBuild) ? qsTr("安装版") : qsTr("便携版"))
                 color: theme.faint
                 font.family: theme.uiFont
@@ -1186,7 +1186,7 @@ FocusScope {
 
                             Text {
                                 objectName: "aboutVersionBadge"
-                                text: "v" + (root.backend && root.backend.coreVersion ? String(root.backend.coreVersion) : "0.1.0")
+                                text: "v" + (root.backend && root.backend.coreVersion ? String(root.backend.coreVersion) : "0.1.1")
                                 color: theme.muted
                                 font.family: theme.uiFont
                                 font.pixelSize: 12
@@ -1268,7 +1268,7 @@ FocusScope {
                                         return updCol.updRawStatus
                                     if (updCol.updAvail && updCol.updVer.length > 0)
                                         return qsTr("新版本 v") + updCol.updVer
-                                    return "v" + (root.backend && root.backend.coreVersion ? String(root.backend.coreVersion) : "0.1.0")
+                                    return "v" + (root.backend && root.backend.coreVersion ? String(root.backend.coreVersion) : "0.1.1")
                                 }
                                 color: {
                                     if (updCol.updErr) return theme.err

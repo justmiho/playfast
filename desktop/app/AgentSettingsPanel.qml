@@ -697,7 +697,7 @@ ColumnLayout {
                                 if (panel.pkgs.aiCoreError)
                                     return qsTr("校验失败")
                                 if (panel.pkgs.aiCoreInstalled)
-                                    return "v" + String(panel.pkgs.aiCoreVersion || "0.1.0")
+                                    return "v" + String(panel.pkgs.aiCoreVersion || "0.1.1")
                                 return qsTr("未安装")
                             }
                         }
@@ -818,7 +818,7 @@ ColumnLayout {
                                 if (panel.pkgs.voicePackError)
                                     return qsTr("校验失败")
                                 if (panel.pkgs.voicePackInstalled)
-                                    return "v" + String(panel.pkgs.voicePackVersion || "0.1.0")
+                                    return "v" + String(panel.pkgs.voicePackVersion || "0.1.1")
                                 return qsTr("未安装")
                             }
                         }

@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
 
-set(PF_APP_VERSION "0.1.0" CACHE STRING "Playfast application version string")
+set(PF_APP_VERSION "0.1.1" CACHE STRING "Playfast application version string")
 string(REGEX MATCH "^[0-9]+(\\.[0-9]+){0,3}" _pf_cmake_ver "${PF_APP_VERSION}")
 if(_pf_cmake_ver STREQUAL "")
-    set(_pf_cmake_ver "0.1.0")
+    set(_pf_cmake_ver "0.1.1")
 endif()
 project(playfast_android_jni VERSION ${_pf_cmake_ver} LANGUAGES C CXX)
 

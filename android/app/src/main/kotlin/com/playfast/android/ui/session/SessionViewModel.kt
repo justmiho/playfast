@@ -150,7 +150,7 @@ class MainSessionViewModel(app: Application) : AndroidViewModel(app) {
 
     private val codecReport: HardwareCodecReport = runCatching { CodecProber.probeAndRegister() }.getOrDefault(HardwareCodecReport())
     private val appVersion: String = BuildConfig.VERSION_NAME.ifBlank {
-        runCatching { PlayfastNative.nativeVersionString() }.getOrDefault("0.1.0")
+        runCatching { PlayfastNative.nativeVersionString() }.getOrDefault("0.1.1")
     }
     private val updatesDir: File = File(app.cacheDir, "updates")
     private var appUpdateCancelFlag: AtomicBoolean? = null

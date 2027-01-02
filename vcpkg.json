@@ -1,6 +1,6 @@
 {
   "name": "playfast",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "builtin-baseline": "9c147d5304087fe85104b776b019c45745fa9c11",
   "dependencies": [
     "sdl3",

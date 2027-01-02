@@ -11,11 +11,11 @@ val pfServerAddress: String = (project.findProperty("PF_DEFAULT_SERVER_ADDRESS")
 val pfVcpkgInstalledDir: String = (project.findProperty("PF_VCPKG_INSTALLED_DIR") as String?)
     ?: rootProject.file("../out/cache/vcpkg-android").absolutePath
 
-val pfVersionName: String = ((project.findProperty("PF_VERSION_NAME") as String?) ?: "0.1.0")
+val pfVersionName: String = ((project.findProperty("PF_VERSION_NAME") as String?) ?: "0.1.1")
     .trim()
     .removePrefix("v")
     .removePrefix("V")
-    .ifEmpty { "0.1.0" }
+    .ifEmpty { "0.1.1" }
 
 fun deriveVersionCode(ver: String): Int {
     val core = ver.substringBefore('+').substringBefore('-').trim()
